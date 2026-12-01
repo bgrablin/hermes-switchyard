@@ -562,6 +562,13 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     abstention_reasons = Counter(
         str(r["abstention_reason"]) for r in receipts if not r.get("selected") and r.get("abstention_reason")
     )
+    gate_reasons: Counter[str] = Counter()
+    for r in receipts:
+        gate = r.get("hosted_gate")
+        if isinstance(gate, Mapping):
+            for reason in gate.get("reasons") or ():
+                if isinstance(reason, str) and reason:
+                    gate_reasons[reason] += 1
     consumer = Counter(str(r["consumer_status"]) for r in receipts if r.get("consumer_status"))
     consumer_total = sum(consumer.values())
     latencies = [
@@ -597,6 +604,7 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         "abstentions": abstentions,
         "abstention_rate": _rate(abstentions, turns),
         "abstention_reasons": dict(sorted(abstention_reasons.items())),
+        "hosted_gate_reasons": dict(sorted(gate_reasons.items())),
         "hosted_attempts": hosted_attempts,
         "hosted_attempt_rate": _rate(hosted_attempts, turns),
         "hosted_successes": hosted_successes,

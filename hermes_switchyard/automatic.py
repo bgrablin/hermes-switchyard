@@ -27,6 +27,7 @@ or hosted selection and suppress routing with zero provider requests.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import os
 import json
@@ -63,7 +64,13 @@ from .egress import (
     is_routing_mode,
 )
 from .reasoning_effort_adapter import _effort_scan_reason
-from .routing import select_skill
+from .routing import (
+    _CHOICE_MAX_OPTIONS,
+    _SKILL_NONE,
+    _SKILL_PARTITION_SIZE,
+    _skill_direct_request_fits,
+    select_skill,
+)
 from .trivial_turn import (  # noqa: F401 -- the limits stay importable from automatic
     LIGHT_NO_SKILL_REASON,
     TRIVIAL_ACK_MAX_WORDS,
@@ -75,6 +82,7 @@ from .trivial_turn import (  # noqa: F401 -- the limits stay importable from aut
 from .two_stage_routing import (
     TwoStageConfig,
     detect_kanban_worker,
+    plan_two_stage,
     platform_decision,
     run_two_stage,
 )
@@ -92,6 +100,7 @@ MAX_CACHE_SECONDS = 300.0
 DEFAULT_CACHE_SIZE = 32
 # Hosted prefilter (issue #20): fail closed to full catalog when margin is weak.
 DEFAULT_PREFILTER_SHORTLIST_SIZE = 32
+DEFAULT_PREFILTER_MIN_SHORTLIST_SIZE = 16
 DEFAULT_PREFILTER_NO_SKILL_THRESHOLD = 0.05
 DEFAULT_PREFILTER_MIN_SCORE = 0.15
 DEFAULT_PREFILTER_CUTOFF_MARGIN = 0.03
@@ -689,8 +698,11 @@ def plan_hosted_prefilter(
     catalog_size: int,
     no_skill_threshold: float = DEFAULT_PREFILTER_NO_SKILL_THRESHOLD,
     shortlist_size: int = DEFAULT_PREFILTER_SHORTLIST_SIZE,
+    min_shortlist_size: int = DEFAULT_PREFILTER_MIN_SHORTLIST_SIZE,
     min_score: float = DEFAULT_PREFILTER_MIN_SCORE,
     cutoff_margin: float = DEFAULT_PREFILTER_CUTOFF_MARGIN,
+    single_request_limit: int = _CHOICE_MAX_OPTIONS,
+    single_request_fits: bool | None = None,
 ) -> tuple[str, tuple[dict[str, str], ...] | None]:
     """Plan a fail-closed hosted candidate subset.
 
@@ -700,14 +712,22 @@ def plan_hosted_prefilter(
     - ``local_prefilter_shortlist`` with a non-empty subset: host only the subset.
     - ``full_partition_fan_out`` with ``None``: host the complete catalog.
 
-    The shortlist path requires a clear score cutoff so recall is preserved when
-    local evidence is weak or ambiguous. Catalogs that already fit the shortlist
-    bound pass through to full recall without rewriting policy.
+    Catalogs that fit inside a single hosted Choice request (both option-count
+    limit ``single_request_limit``—255 for names-only or 200 when detail
+    exceeds names—and the provider request-size bound when checked) always pass
+    through in full because shortlisting saves zero requests. On larger
+    catalogs, the shortlist path enforces a minimum floor padded by local rank
+    and requires a clear score cutoff so recall is preserved when local
+    evidence is weak or ambiguous.
     """
     if catalog_size < 0:
         raise ValueError("catalog_size must be non-negative")
     if shortlist_size < 1:
         raise ValueError("shortlist_size must be positive")
+    if type(min_shortlist_size) is not int or min_shortlist_size < 1:
+        raise ValueError("min_shortlist_size must be positive")
+    if type(single_request_limit) is not int or single_request_limit < 1:
+        raise ValueError("single_request_limit must be positive")
     no_skill_threshold = _config_float(
         no_skill_threshold, DEFAULT_PREFILTER_NO_SKILL_THRESHOLD, minimum=0.0, maximum=1.0
     )
@@ -720,14 +740,22 @@ def plan_hosted_prefilter(
     top_score = ranked[0][0]
     if top_score < no_skill_threshold:
         return SHORTLIST_POLICY_NO_SKILL_GATE, ()
-    if catalog_size <= shortlist_size:
-        # Already within the cheap bound; leave select_skill's policy untouched.
+    fits_single_request = (
+        single_request_fits
+        if single_request_fits is not None
+        else catalog_size <= single_request_limit
+    )
+    if catalog_size <= shortlist_size or fits_single_request:
+        # Already fits in one hosted request; leave full-catalog recall intact.
         return SHORTLIST_POLICY_FULL_FAN_OUT, None
     if top_score < min_score:
         return SHORTLIST_POLICY_FULL_FAN_OUT, None
     eligible = [item for item in ranked if item[0] >= min_score][:shortlist_size]
     if not eligible:
         return SHORTLIST_POLICY_FULL_FAN_OUT, None
+    floor_count = min(min_shortlist_size, shortlist_size, len(ranked))
+    if len(eligible) < floor_count:
+        eligible = ranked[:floor_count]
     if len(ranked) > len(eligible):
         floor = eligible[-1][0]
         next_score = ranked[len(eligible)][0]
@@ -944,13 +972,13 @@ class AutomaticSkillRecommender:
                 self._cache.pop(key, None)
                 return None
             self._cache.move_to_end(key)
-            return {**result, "cache_hit": True}
+            return {**copy.deepcopy(dict(result)), "cache_hit": True}
 
     def _store(self, key: str, result: dict[str, Any]) -> None:
         if self.cache_seconds <= 0:
             return
         with self._lock:
-            self._cache[key] = (time.monotonic() + self.cache_seconds, dict(result))
+            self._cache[key] = (time.monotonic() + self.cache_seconds, copy.deepcopy(dict(result)))
             self._cache.move_to_end(key)
             while len(self._cache) > self.cache_size:
                 self._cache.popitem(last=False)
@@ -1144,6 +1172,45 @@ class AutomaticSkillRecommender:
         hosted_candidates = [{"name": item["name"]} for item in candidate_set]
         prefilter_policy = SHORTLIST_POLICY_FULL_FAN_OUT
         if should_host and self.routing_mode == "hosted_sanitized":
+            two_stage_partition_mode = (
+                self.two_stage is not None
+                and self.two_stage.enabled
+                and self.two_stage.hosted_detail != "names"
+            )
+            single_request_limit = (
+                _SKILL_PARTITION_SIZE if two_stage_partition_mode else _CHOICE_MAX_OPTIONS
+            )
+            if len(hosted_candidates) <= self.prefilter_shortlist_size:
+                single_request_fits: bool | None = True
+            elif self.adoption_capable is False or (evaluation is not None and not evaluation.allowed):
+                single_request_fits = None
+            else:
+                fit_task = (
+                    evaluation.allowed_payload
+                    if evaluation is not None
+                    and evaluation.allowed
+                    and isinstance(evaluation.allowed_payload, str)
+                    else task_text
+                )[:MAX_TASK_CHARS]
+                try:
+                    if two_stage_partition_mode:
+                        single_request_fits = (
+                            len(hosted_candidates) <= _SKILL_PARTITION_SIZE
+                            and len(
+                                plan_two_stage(
+                                    fit_task, hosted_candidates, config=self.two_stage
+                                ).partitions
+                            )
+                            == 1
+                        )
+                    else:
+                        single_request_fits = (
+                            len(hosted_candidates) <= _CHOICE_MAX_OPTIONS
+                            and _skill_direct_request_fits(fit_task, hosted_candidates)
+                        )
+                except (TypeError, ValueError):
+                    # Sizing errors fail safe to permitting shortlist trimming.
+                    single_request_fits = False
             prefilter_policy, prefilter_subset = plan_hosted_prefilter(
                 ranked,
                 catalog_size=len(candidate_set),
@@ -1151,6 +1218,8 @@ class AutomaticSkillRecommender:
                 shortlist_size=self.prefilter_shortlist_size,
                 min_score=self.prefilter_min_score,
                 cutoff_margin=self.prefilter_cutoff_margin,
+                single_request_limit=single_request_limit,
+                single_request_fits=single_request_fits,
             )
             # ``always`` historically forced full fan-out even on near-zero local
             # overlap (opaque identifiers). Default honor_no_skill_gate=False keeps
@@ -1288,6 +1357,10 @@ class AutomaticSkillRecommender:
                 result["excluded_count"] = excluded
                 result["jev_offered_count"] = offered
                 result["jev_excluded_count"] = excluded
+                result["offered_names"] = [
+                    item["name"]
+                    for item in hosted_candidates[: receipt_state.MAX_OFFERED_NAMES]
+                ]
             offered_names = {item["name"] for item in hosted_candidates}
             if isinstance(hosted, dict) and hosted.get("selected") in offered_names:
                 result.update(
@@ -1338,6 +1411,97 @@ class AutomaticSkillRecommender:
         return result
 
 
+def _bounded_unit_prob(value: Any) -> float | None:
+    prob = receipt_state.unit_probability(value)
+    return round(prob, 4) if prob is not None else None
+
+
+def _extract_hosted_gate(hosted: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Extract sanitized hosted gate scores and closed-set reasons."""
+    if not isinstance(hosted, Mapping):
+        return None
+    if not any(
+        key in hosted
+        for key in (
+            "selected",
+            "abstention_reason",
+            "probabilities",
+            "needs_skill_noul",
+            "needs_skill_probability",
+        )
+    ):
+        return None
+    reasons: list[str] = []
+    seen_reasons: set[str] = set()
+    raw_reason = hosted.get("abstention_reason")
+    if isinstance(raw_reason, str) and raw_reason.strip():
+        for part in raw_reason.split(";"):
+            part = part.strip()
+            if part in receipt_state.HOSTED_GATE_REASONS and part not in seen_reasons:
+                seen_reasons.add(part)
+                reasons.append(part)
+
+    raw_valid_probs: dict[str, float] = {}
+    raw_probs = hosted.get("probabilities")
+    if isinstance(raw_probs, Mapping):
+        for name, value in raw_probs.items():
+            if not isinstance(name, str) or not name or name == _SKILL_NONE:
+                continue
+            prob = receipt_state.unit_probability(value)
+            if prob is not None and name not in raw_valid_probs:
+                raw_valid_probs[name] = prob
+
+    raw_selected = hosted.get("selected")
+    raw_selected_str = raw_selected if isinstance(raw_selected, str) and raw_selected else None
+    sorted_probs = sorted(raw_valid_probs.items(), key=lambda item: (-item[1], item[0]))
+    if raw_selected_str is not None:
+        raw_top: str | None = raw_selected_str
+    elif sorted_probs:
+        raw_top = sorted_probs[0][0]
+    else:
+        raw_top = None
+
+    top_candidate = _safe_identifier(raw_top) if raw_top is not None else None
+
+    if raw_top is not None and raw_top in raw_valid_probs:
+        winning_name: str | None = raw_top
+        raw_winning: float | None = raw_valid_probs[raw_top]
+    elif sorted_probs:
+        winning_name = sorted_probs[0][0]
+        raw_winning = sorted_probs[0][1]
+    else:
+        winning_name = None
+        raw_winning = None
+
+    if raw_valid_probs:
+        other_probs = [prob for name, prob in raw_valid_probs.items() if name != winning_name]
+        raw_runner_up: float | None = max(other_probs) if other_probs else 0.0
+    else:
+        raw_runner_up = None
+
+    winning_probability = round(raw_winning, 4) if raw_winning is not None else None
+    runner_up_probability = round(raw_runner_up, 4) if raw_runner_up is not None else None
+
+    if raw_valid_probs or raw_selected_str is not None or "choice_confidence_below_threshold" in seen_reasons:
+        confidence = _bounded_unit_prob(hosted.get("confidence"))
+    else:
+        confidence = None
+
+    raw_needs = hosted.get("needs_skill_noul")
+    if raw_needs is None:
+        raw_needs = hosted.get("needs_skill_probability")
+    needs_skill = _bounded_unit_prob(raw_needs)
+
+    return {
+        "reasons": reasons,
+        "top_candidate": top_candidate,
+        "confidence": confidence,
+        "needs_skill": needs_skill,
+        "winning_probability": winning_probability,
+        "runner_up_probability": runner_up_probability,
+    }
+
+
 def _copy_redacted_jev_metadata(result: dict[str, Any], hosted: Mapping[str, Any]) -> None:
     """Copy only bounded non-payload Jev metadata into an internal result."""
     for field in (
@@ -1356,6 +1520,9 @@ def _copy_redacted_jev_metadata(result: dict[str, Any], hosted: Mapping[str, Any
             bounded_usage = receipt_state.safe_usage(usage)
             if bounded_usage:
                 result[f"jev_{field}"] = bounded_usage
+    hosted_gate = _extract_hosted_gate(hosted)
+    if hosted_gate is not None:
+        result["jev_hosted_gate"] = hosted_gate
 
 
 def _partial_accounting_metadata(partial: Any) -> dict[str, Any]:
@@ -1572,6 +1739,8 @@ def build_routing_receipt(result: dict) -> dict:
     ) if hosted_error is not None else None
     terminal_state = _terminal_state(result)
     source = result.get("source") if result.get("source") in {"local", "jev", "none"} else "none"
+    hosted_gate: dict[str, Any] | None = None
+    offered_names: list[str] | None = None
     if result.get("cache_hit") is True:
         hosted_attempted = False
         hosted_error = None
@@ -1598,6 +1767,34 @@ def build_routing_receipt(result: dict) -> dict:
         total_usage = receipt_state.safe_usage(
             _result_value(result, "total_usage") or _result_value(result, "usage") or {}
         )
+        raw_gate = _result_value(result, "hosted_gate")
+        if hosted_attempted and hosted_error is None and isinstance(raw_gate, Mapping):
+            candidate_gate = dict(raw_gate)
+            top_candidate = candidate_gate.get("top_candidate")
+            if top_candidate is not None:
+                candidate_gate["top_candidate"] = _safe_identifier(top_candidate)
+            hosted_gate = receipt_state.normalize_hosted_gate(candidate_gate)
+        raw_offered = result.get("offered_names")
+        offered_count_value = receipt_state.nonnegative_int(_result_value(result, "offered_count"))
+        excluded_count_value = receipt_state.nonnegative_int(_result_value(result, "excluded_count"))
+        shortlist_policy_value = _safe_identifier(_result_value(result, "shortlist_policy"))
+        if (
+            hosted_attempted
+            and excluded_count_value > 0
+            and offered_count_value > 0
+            and shortlist_policy_value == SHORTLIST_POLICY_PREFILTER
+            and isinstance(raw_offered, (list, tuple))
+        ):
+            name_cap = min(receipt_state.MAX_OFFERED_NAMES, offered_count_value)
+            deduped_offered: list[str] = []
+            seen_offered: set[str] = set()
+            for item in raw_offered[:name_cap]:
+                safe_name = _safe_identifier(item)
+                if safe_name is not None and safe_name not in seen_offered:
+                    seen_offered.add(safe_name)
+                    deduped_offered.append(safe_name)
+            if deduped_offered:
+                offered_names = deduped_offered
     bypass_reason = "cache_hit" if result.get("cache_hit") is True else result.get("bypass_reason")
     if bypass_reason not in receipt_state.BYPASS_REASONS:
         bypass_reason = None
@@ -1611,7 +1808,7 @@ def build_routing_receipt(result: dict) -> dict:
     )
     identity = receipt_state.plugin_identity()
 
-    return {
+    receipt = {
         "terminal_state": terminal_state,
         "source": source,
         "selected": selected,
@@ -1638,6 +1835,11 @@ def build_routing_receipt(result: dict) -> dict:
         "plugin_identity": identity,
         "source_sha": identity["source_sha"],
     }
+    if hosted_gate is not None:
+        receipt["hosted_gate"] = hosted_gate
+    if offered_names is not None:
+        receipt["offered_names"] = offered_names
+    return receipt
 
 
 
@@ -1989,10 +2191,9 @@ def build_pre_llm_call_hook(
                     turn_egress_policy=turn_egress_policy,
                     egress_policy=egress_policy,
                 )
+                turn_receipt = build_routing_receipt(result)
                 setattr(on_pre_llm_call, "last_result", dict(result))
-                setattr(
-                    on_pre_llm_call, "last_receipt", dict(recommender.last_receipt or {})
-                )
+                setattr(on_pre_llm_call, "last_receipt", dict(turn_receipt))
                 metadata = redacted_routing_metadata(result)
                 setattr(on_pre_llm_call, "last_metadata", dict(metadata))
                 setattr(on_pre_llm_call, "last_routing_metadata", dict(metadata))
@@ -2000,9 +2201,7 @@ def build_pre_llm_call_hook(
                     delivery_status="not_delivered",
                     adoption_status="not_applicable",
                 )
-                receipt = _attach_consumption_contract(
-                    dict(recommender.last_receipt or {}), contract
-                )
+                receipt = _attach_consumption_contract(dict(turn_receipt), contract)
                 recommender.last_receipt = receipt
                 persist_failed = not _persist_receipt(receipt)
                 record_history(receipt)
@@ -2115,8 +2314,9 @@ def build_pre_llm_call_hook(
             turn_egress_policy=turn_egress_policy,
             egress_policy=egress_policy,
         )
+        turn_receipt = build_routing_receipt(result)
         setattr(on_pre_llm_call, "last_result", dict(result))
-        setattr(on_pre_llm_call, "last_receipt", dict(recommender.last_receipt or {}))
+        setattr(on_pre_llm_call, "last_receipt", dict(turn_receipt))
         metadata = redacted_routing_metadata(result)
         setattr(on_pre_llm_call, "last_metadata", dict(metadata))
         setattr(on_pre_llm_call, "last_routing_metadata", dict(metadata))
@@ -2126,7 +2326,7 @@ def build_pre_llm_call_hook(
                 delivery_status="not_delivered",
                 adoption_status="not_applicable",
             )
-            receipt = _attach_consumption_contract(dict(recommender.last_receipt or {}), contract)
+            receipt = _attach_consumption_contract(dict(turn_receipt), contract)
             recommender.last_receipt = receipt
             persist_failed = not _persist_receipt(receipt)
             record_history(receipt)
@@ -2145,7 +2345,7 @@ def build_pre_llm_call_hook(
                 delivery_status="delivered",
                 adoption_status="not_adopted",
             )
-            receipt = _attach_consumption_contract(dict(recommender.last_receipt or {}), contract)
+            receipt = _attach_consumption_contract(dict(turn_receipt), contract)
             recommender.last_receipt = receipt
             persist_failed = not _persist_receipt(receipt)
             record_history(receipt)
@@ -2193,7 +2393,7 @@ def build_pre_llm_call_hook(
                 "loaded_once": loaded_once,
                 **contract,
             }
-            receipt = dict(recommender.last_receipt or {})
+            receipt = dict(turn_receipt)
             receipt.update(
                 {
                     "consumer_status": status,

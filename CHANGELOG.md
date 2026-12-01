@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- Routing receipts can include optional `hosted_gate` diagnostics (`reasons`, `top_candidate`, `confidence`, `needs_skill`, `winning_probability`, `runner_up_probability`) and `hermes switchyard stats` aggregates `hosted_gate_reasons`. Older receipts remain valid; downgrading drops records with new optional fields on the next history compaction. (Refs #224)
+- Routing receipts record capped `offered_names` (first 32 names kept) when `local_prefilter_shortlist` trims a large catalog on a hosted attempt, and `hermes switchyard receipt --human` shows gate reasons, top candidate (when not equal to the selected skill), and shortlist size when present. (Refs #224)
+
 ### Changed
 
 - `adaptive_reasoning_effort_exclude_models` now defaults to `["typesafe/jev-router*"]` when unset so Switchyard does not stack a second adaptive-effort Jev call in front of OpenRouter's `typesafe/jev-router` (its handling of client-sent effort is unverified live). Setting `adaptive_reasoning_effort_exclude_models` explicitly (including `[]` to include every model) replaces the default. (fixes #220)
@@ -12,6 +17,7 @@
 - Adaptive reasoning effort now reads and rewrites top-level `verbosity` on OpenRouter Chat Completions routes for reasoning-mandatory Claude models (Claude 4.6+, 5, 5.5, Fable/Mythos, and newer) without adding any `reasoning` or `extra_body.reasoning` field, clamping `none` / `minimal` to `low`, `ultra` to `max`, and `xhigh` on Claude 4.6 to `high`. Top-level `verbosity` on OpenAI/non-Claude Chat Completions, legacy optional-reasoning Claude models, non-OpenRouter routes, and Responses API `text.verbosity` remain untouched. Verified offline with synthetic fixtures; no live OpenRouter run was executed. (fixes #220)
 - Admitted `typesafe/jev-1.14` and `typesafe/jev-1.14-20261014` on OpenRouter as opt-in `jev_model` choices, replaced the flat model allowlist with a per-endpoint, per-alias resolution table so requested versions cannot drift across checkpoints, kept the OpenRouter default at `typesafe/jev-1.13` (no 1.13-vs-1.14 evaluation has been run), improved the rejected-model error message without echoing input, and shared the OpenRouter allowlist with the opt-in approval provider. (fixes #229)
 - Admitted `jev-1.14` and `jev-1.14.0` on the direct TypeSafe endpoint so `jev-latest` can resolve to `jev-1.14.0` while unknown versions stay rejected. (#227, fixes #226)
+- Bypass `local_prefilter_shortlist` for catalogs that fit one hosted Choice request (`<= 255` skills for `names` detail, `<= 200` for `descriptions` or `excerpt`, where 33–200 runs one stage-one partition plus stage-two recheck, subject to the serialized request-size bound) and enforce a rank-padded `min(16, shortlist_size)` floor with post-pad margin check on larger catalogs. Turning off shortlisting for 33–255 `names` catalogs (33–200 with detail) increases hosted input tokens on turns that previously trimmed, and the post-pad margin check may fall back to full fan-out (more hosted requests) more often on larger catalogs; the floor is an uncalibrated policy bound checked only on synthetic fixtures, and live abstention recall has not been re-measured. (Refs #224)
 
 ## 0.6.0 (2026-10-04)
 

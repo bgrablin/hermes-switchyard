@@ -85,6 +85,23 @@ def format_routing_receipt(
     reason = canonical.get("abstention_reason") or canonical.get("hosted_error")
     if reason and not selected:
         lines.append(f"Reason: {_humanize_code(reason)}")
+    gate = canonical.get("hosted_gate")
+    if isinstance(gate, Mapping):
+        gate_reasons = [
+            _humanize_code(item)
+            for item in (gate.get("reasons") or ())
+            if isinstance(item, str) and item
+        ]
+        if gate_reasons and not selected:
+            lines.append(f"Gate reasons: {', '.join(gate_reasons)}")
+        top_candidate = gate.get("top_candidate")
+        if isinstance(top_candidate, str) and top_candidate and top_candidate != selected:
+            lines.append(f"Top candidate: {top_candidate}")
+    offered_names = canonical.get("offered_names")
+    if isinstance(offered_names, list) and offered_names:
+        offered_count = canonical["offered_count"]
+        suffix = f" (first {len(offered_names)} names kept)" if len(offered_names) < offered_count else ""
+        lines.append(f"Offered shortlist: {offered_count} of {canonical['candidate_count']}{suffix}")
     lines.append("Task outcome: Unverified")
     return "\n".join(lines)
 
