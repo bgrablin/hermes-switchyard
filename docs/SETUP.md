@@ -28,7 +28,7 @@ Install and enable from the reviewed Hermes catalog:
 hermes plugins install hermes-switchyard --enable
 ```
 
-Or use the Desktop one-click link: `hermes://plugin/install?catalog=hermes-switchyard` (installs the latest reviewed catalog release; newer changes on `main` arrive on the next catalog update). To inspect before enabling, install disabled first, then enable without allowing built-in tool overrides:
+Or use the Desktop one-click link: `hermes://plugin/install?catalog=hermes-switchyard` (installs the latest reviewed catalog release). To inspect before enabling, install disabled first, then enable without allowing built-in tool overrides:
 
 ```text
 hermes plugins install hermes-switchyard --no-enable
@@ -60,11 +60,11 @@ hermes switchyard setup --provider typesafe
 hermes switchyard setup --provider openrouter
 ```
 
-On Hermes 0.21.6+, you can also save `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` in Desktop **Settings → Plugins** or `hermes plugins config hermes-switchyard` (both write to your profile `.env`, never `config.yaml`). When you set a key outside `setup`, also run `hermes switchyard ensure-toolsets` and start a fresh session (and restart any running gateway).
-
 Setup also runs `hermes switchyard ensure-toolsets`, which adds the `computer_use` and `hermes_switchyard` toolsets to your CLI toolset list (`platform_toolsets.cli`) without enabling anything else. If Hermes' coding focus mode (`agent.coding_context: focus`) is active, it takes precedence for sessions started without `-t`. In that case, pin the toolsets with `-t`, or leave focus mode, and confirm with `hermes switchyard status --json` (it reports `source: coding_posture`).
 
-If another installed plugin (such as `nvidia-switchyard`) also claims `hermes switchyard`, run `hermes hermes-switchyard <subcommand>` instead (for example `hermes hermes-switchyard status --json` or `hermes hermes-switchyard setup --provider typesafe`; if you installed the current catalog release before the next catalog update, install from the GitHub source above to get this alias).
+On Hermes 0.21.6+, you can also save `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` in Desktop **Settings → Plugins** or `hermes plugins config hermes-switchyard` (both write to your profile `.env`, never `config.yaml`). When you save a key outside `setup`, run `hermes switchyard ensure-toolsets` yourself, then start a fresh session (and restart any running gateway).
+
+If another installed plugin (such as `nvidia-switchyard`) also claims `hermes switchyard`, run `hermes hermes-switchyard <subcommand>` instead (for example `hermes hermes-switchyard status --json` or `hermes hermes-switchyard setup --provider typesafe`; available in `0.6.1+` — if your catalog install predates `0.6.1`, update or install from the GitHub source above).
 
 Never put a key in `hermes auth add`, a command argument, a URL, a test fixture, a repository file, or an issue report.
 
@@ -191,7 +191,14 @@ With the default `jev_provider: auto`, TypeSafe is preferred when its key exists
 hermes config set plugins.entries.hermes-switchyard.settings.jev_provider auto
 ```
 
-Leave `jev_model` empty to get each provider's default: `jev-latest` on TypeSafe, and `typesafe/jev-1.13` on OpenRouter (held at the frozen baseline measured in [the benchmark notes](BENCHMARKS.md)). OpenRouter also accepts `typesafe/jev-1.14` (or `typesafe/jev-1.14-20261014`) when set explicitly; if you also have a `TYPESAFE_API_KEY` saved, set `jev_provider` to `openrouter` alongside a `typesafe/...` model because `auto` prefers TypeSafe and rejects OpenRouter slugs. If an older setup pinned the TypeSafe-only alias while using `auto`, clear it:
+Leave `jev_model` empty to use each provider's default. Admitted `jev_model` values are endpoint-specific:
+
+| Provider | Endpoint | Default (`jev_model: ""`) | Admitted `jev_model` aliases / pins |
+| --- | --- | --- | --- |
+| Direct TypeSafe | `https://api.typesafe.ai/v1/systemone` | `jev-latest` (resolves to admitted concrete slugs, including `jev-1.14.0`) | `jev-latest`, `jev-1.13`, `jev-1.13.0`, `jev-1.14`, `jev-1.14.0` |
+| OpenRouter | `https://openrouter.ai/api/alpha/decisions` | `typesafe/jev-1.13` (evaluated baseline in [BENCHMARKS.md](BENCHMARKS.md)) | `typesafe/jev-1.13`, `typesafe/jev-1.13-20260917`, `typesafe/jev-1.14`, `typesafe/jev-1.14-20261014` |
+
+No 1.13-vs-1.14 evaluation has been run on either provider. If you have `TYPESAFE_API_KEY` saved and set an OpenRouter `typesafe/...` model explicitly, also set `jev_provider` to `openrouter`, because `auto` prefers TypeSafe and rejects OpenRouter slugs. If an older setup pinned a provider-specific alias while using `auto`, clear it:
 
 ```text
 hermes config unset plugins.entries.hermes-switchyard.settings.jev_model
@@ -209,12 +216,13 @@ After install, adaptive effort is **on** in `auto` mode:
 - **What Jev sees:** a bounded, scrubbed excerpt of your **current message** only. It never sees history, memory, plugin context, or tool results.
 - **Timing:** Jev gets 0.4 s by default (adjustable from 0.1 to 1.5 s). On timeout or any failure, your level is sent unchanged.
 - **Changing `/reasoning` mid-session** sets a new cap. It does not pin the session.
-- **Prompt caching is unaffected:** only the effort field of each request changes, never the messages.
+- **Excluded models and OpenRouter Claude verbosity:** `adaptive_reasoning_effort_exclude_models` defaults to `["typesafe/jev-router*"]` (set `[]` to include every model). On OpenRouter Chat Completions routes for reasoning-mandatory Claude models (Claude 4.6+, 5, 5.5, Fable/Mythos, and newer), Switchyard reads and rewrites top-level `verbosity` without adding `reasoning` keys (verified offline with synthetic fixtures; no live OpenRouter run yet).
+- **Prompt caching is unaffected:** only the effort (or `verbosity`) field of each request changes, never the messages.
 
 Session commands:
 
 ```text
-/switchyard effort status | pin | auto
+/switchyard effort status | summary | pin | auto | receipt auto|always|off
 ```
 
 Common settings:
@@ -230,9 +238,12 @@ On a Hermes without `register_middleware`, the feature records `noop_seam_unavai
 
 ## What each tool does
 
-- **`jev_assess`** asks Jev typed questions, Choice (pick one), Score (rate on a scale), or Noul (yes/no), and validates the answers. Large sets of independent questions are split into bounded batches.
-- **`jev_skill_select`** searches the whole catalog you give it and returns the best skill. It does **not** load the skill.
-- **`jev_model_route`** filters and ranks model candidates you supply. It does **not** change the active model or use a fallback provider.
+- **`jev_assess`** asks Jev typed questions—Choice (pick one), Score (rate on a scale), or Noul (yes/no)—and validates the answers. Large sets of independent questions are split into bounded batches.
+- **`jev_skill_select`** searches the catalog you give it and returns the single best skill (or abstains). It does **not** load the skill.
+- **`jev_skill_select_many`** selects multiple relevant skills for a multi-part task using a threshold and optional `max_selections`. It does **not** load the skills.
+- **`jev_model_route`** filters and ranks explicit model candidates you supply. It is advisory only and does **not** change the active model or use a fallback provider.
+- **`jev_model_route_approved`** routes against your profile's versioned, unexpired `approved_model_registry` with fail-closed empty/stale/budget outcomes. It is also advisory only (`applied: false`).
+- **`jev_session_search_rerank`** re-ranks a compact, redacted shortlist of Hermes `session_search` cards for past-session recall questions, failing open to stock FTS order if Jev is unavailable or below confidence thresholds.
 - **`jev_computer_use`** runs bounded steps toward a goal: in a fresh browser for public web pages, or through Hermes' Cua Driver for desktop apps. It rechecks targets before acting. A finished run is a *completion candidate* with `verified: false`, until something else independently checks the result. Desktop receipts are always unverified. The browser receipt's dual-gate verified state isn't reached by the current loop; see [Action evidence](DOM-BROWSER-BACKEND.md#action-evidence).
 
 Jev may abstain. A confidence number is not a correctness guarantee.
@@ -253,8 +264,8 @@ The tools still appear, but every call fails safely until you add a key. Install
 
 To fix it:
 
-1. Run `hermes switchyard setup --provider typesafe` (or `--provider openrouter`) and enter the key in the masked prompt.
-2. Start a fresh Hermes session.
+1. Run `hermes switchyard setup --provider typesafe` (or `--provider openrouter`) and enter the key in the masked prompt — or, on Hermes 0.21.6+, save the key in Desktop **Settings → Plugins** or `hermes plugins config hermes-switchyard` and then run `hermes switchyard ensure-toolsets`.
+2. Start a fresh Hermes session (and run `hermes gateway restart` if you use the gateway).
 3. Run `hermes plugins list --enabled`.
 4. If discovery still looks wrong, run `hermes plugins doctor . --ci` from the plugin folder.
 
@@ -262,7 +273,7 @@ A Codex login, a different `jev_model`, or a key for the *other* provider won't 
 
 ## Limits
 
-- Automatic skill routing is on by default (`hosted_sanitized` + `load`). It loads at most one accepted skill per turn through Hermes' normal `skill_view` loader. Naming a skill yourself, an abstention, an invalid answer, or a loader rejection all prevent the automatic load. For more privacy, switch to `local_only` or `advisory`.
+- Automatic skill routing is on by default (`hosted_sanitized` + `load`). It loads at most one accepted skill per turn through Hermes' normal `skill_view` loader. Naming a skill yourself, an abstention, an invalid answer, or a loader rejection all prevent the automatic load. If a framed `SKILL.md` would exceed Hermes' `hooks.output_spill.max_chars` limit (10,000 characters by default), Switchyard sends a short pointer instead and records `load_deferred`; skills that still need setup are not pre-loaded and fall back to advisory context. For more privacy, switch to `local_only` or `advisory`.
 - Switchyard never changes your active Hermes model, never uses provider fallback, and doesn't claim calibrated correctness or independently certify that a GUI task finished.
 - For desktop work, Cua Driver remains Hermes' own executor. Switchyard adds the decision layer on top and does not bypass Cua Driver's approvals or platform limits.
 

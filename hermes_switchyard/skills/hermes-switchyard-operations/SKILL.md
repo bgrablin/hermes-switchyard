@@ -1,7 +1,7 @@
 ---
 name: hermes-switchyard-operations
 description: Use when operating or diagnosing Switchyard.
-version: 0.6.0
+version: 0.6.1
 author: bgrablin
 license: MIT
 platforms: [linux, macos, windows]
@@ -38,7 +38,9 @@ terminal(command="hermes switchyard guide")
 ```
 
 Compare `plugin_version`, `plugin_loaded`, `effective_provider`, credential-presence
-booleans, and `tool_exposure`. The decision tools require `hermes_switchyard`;
+booleans, and `tool_exposure`. If another installed plugin claims `hermes switchyard`,
+use the secondary alias `hermes hermes-switchyard <subcommand>` (available in `0.6.1+`).
+The decision tools require `hermes_switchyard`;
 `jev_computer_use` requires `computer_use`. A registered tool can still be hidden
 by session toolset selection or disabled toolsets. Do not silently change them.
 These commands make no Jev request. `status --browser` is different: it launches
@@ -111,10 +113,18 @@ keeps the request valid. It is not an adaptive raise. If the host already suppli
 stays unknown. Token savings are estimates from measured baselines, not
 guaranteed savings or evidence of equal answer quality.
 
-On timeout, invalid output, missing acknowledgment, or an unsupported route,
-effort stays at the host-requested value. The default never raises it. The
-explicit `adaptive_reasoning_effort_allow_raise` opt-in permits one level above
-the cap after a failed tool call. See the [effort guide](../../../docs/ADAPTIVE-REASONING-EFFORT.md).
+On timeout, invalid output, missing acknowledgment, an excluded model, or an
+unsupported route, effort stays at the host-requested value. By default,
+`adaptive_reasoning_effort_exclude_models` is `["typesafe/jev-router*"]` (set an
+explicit list such as `[]` to replace it). On OpenRouter Chat Completions routes
+for reasoning-mandatory Claude models (Claude 4.6+, 5, 5.5, Fable/Mythos, and
+newer), Switchyard reads and rewrites top-level `verbosity` without adding
+`reasoning` keys (clamping `none`/`minimal` → `low`, `ultra` → `max`, and
+`xhigh` on Claude 4.6 → `high`; verified offline with synthetic fixtures, no
+live OpenRouter run yet). The default never raises effort. The explicit
+`adaptive_reasoning_effort_allow_raise` opt-in permits one level above the cap
+after a failed tool call. See the
+[effort guide](../../../docs/ADAPTIVE-REASONING-EFFORT.md).
 
 ## Privacy, providers, and failure handling
 
@@ -122,8 +132,16 @@ Jev requests can be billed separately from the conversation model. `jev_provider
 `auto` selects TypeSafe when its profile key exists, otherwise OpenRouter;
 explicit `typesafe` or `openrouter` selects that route. This is initial selection,
 not failover permission. The client accepts only the fixed provider endpoints,
-rejects redirects, and disables OpenRouter provider fallback. Never change
-provider, model, keys, or billing route to hide a failure.
+rejects redirects, and disables OpenRouter provider fallback. Admitted `jev_model`
+values are endpoint-specific:
+
+- **Direct TypeSafe:** `jev-latest` (default when `jev_model` is empty; resolves to admitted concrete slugs including `jev-1.14.0`), `jev-1.13`, `jev-1.13.0`, `jev-1.14`, `jev-1.14.0`.
+- **OpenRouter:** `typesafe/jev-1.13` (default when `jev_model` is empty), `typesafe/jev-1.13-20260917`, `typesafe/jev-1.14`, `typesafe/jev-1.14-20261014`.
+
+If `TYPESAFE_API_KEY` is saved and you explicitly choose an OpenRouter `typesafe/...`
+model, also set `jev_provider` to `openrouter`; under `auto`, TypeSafe is preferred
+and rejects OpenRouter slugs. Never change provider, model, keys, or billing route
+to hide a failure.
 
 `public_or_sanitized_data_ack` defaults true for explicit tools and effort.
 Omitting it uses the standing setting; passing `false` refuses that tool call.
@@ -174,6 +192,13 @@ Routing receipts and effort receipts describe different operations. Use
 when correlating routing history. Distinguish cache reuse, local selection,
 hosted selection, hosted abstention, hosted failure/local fallback, and hosting
 skipped. `selected` does not alone prove that the skill loaded or helped.
+Inspect these `0.6.1+` receipt and history fields when diagnosing skill routing:
+
+- `consumer_status: load_deferred` means the framed `SKILL.md` exceeded Hermes' `hooks.output_spill.max_chars` limit, so Switchyard sent a short pointer instead of letting Hermes spill it.
+- `consumer_status: already_loaded` appears only with opt-in `automatic_skill_record_skill_view: true` when a later turn selects the same unchanged skill.
+- `hosted_gate` records gate `reasons`, `top_candidate`, and scores when hosted selection ran or abstained (`stats` aggregates `hosted_gate_reasons`); `offered_names` (capped at 32) shows which candidates reached Jev when `local_prefilter_shortlist` trimmed a large catalog.
+- History records add `model_skill_views` (skills the model itself loaded via `skill_view` in that turn) and `skill_refetched` (whether the model re-fetched a pre-loaded skill; summarized in `stats` and `wow` `metrics.skills_refetched`).
+
 `wow` summarizes retained local observations (including provider-reported cost
 recorded in retained automatic routing receipts only, with uncosted
 adaptive-effort calls shown separately), not total spend, savings, a
@@ -270,6 +295,7 @@ All of these settings default **off** and need deliberate enablement:
 | `browser_plan_cache` | Memory-only reuse of matching public link decisions; fresh action checks remain. Never caches DONE or certifies success. |
 | `evidence_finder_enabled` | Source-prefetch pilot for a simple request that names one or more files; needs an approved root. Not a callable search tool. An uncertain lookup returns the whole request to normal tools. |
 | `defer_switchyard_tool_schemas` | Experimental reduction of decision-tool schemas; does not turn off automatic features. |
+| `automatic_skill_record_skill_view` | Experimental repeat-view dedup recording for pre-loaded skills (`already_loaded` / `unchanged` stub). Stays off because Hermes keeps that record across retried or undone turns. |
 
 Local review commands are explicit, not auto-install or approval actions:
 

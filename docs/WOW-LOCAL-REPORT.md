@@ -24,16 +24,27 @@ The default window is the trailing 7 days. `--days N` accepts an integer from 1 
 | `observed_turns` | Valid retained skill-routing turn receipts in the window; `n` is those receipts. |
 | `skills_selected` | Retained routing receipts with a selected skill; `n` is routing receipts. A selection is not a load. |
 | `skills_loaded` | Retained routing receipts whose consumer says `loaded` and whose skill load is verified; `n` is routing receipts. A load is not a successful task. |
-| `skills_refetched` | Observed turns where Switchyard had put the selected skill in context and the model then loaded that same skill with `skill_view`; `n` is observed turns with a pre-loaded skill. `unknown` when no such turn was observed. A lost history write can undercount. |
+| `skills_refetched` | *(Added in 0.6.1)* Observed turns where Switchyard had put the selected skill in context and the model then loaded that same skill with `skill_view`; `n` is observed turns with a pre-loaded skill. `unknown` when no such turn was observed. A lost history write can undercount. |
 | `below_cap_turns` | Distinct recorded effort `(session_id, turn_id)` pairs with `sent` below `cap` at least once; `n` is pairs with comparable levels. Missing IDs or levels are not counted as a known zero. |
 | `light_turn_bypasses` | Routing receipts with the recorded `trivial_turn` or `light_no_skill` bypass reason; `n` is routing receipts. |
 | `jev_calls` | Recorded routing request counts plus effort records with `jev_called: true`; `n` is routing receipts plus effort records. Explicit Jev tools and unrecorded calls are outside this figure. |
 | `median_latency_ms` | Nearest-rank p50 of recorded one-request routing latencies and effort Jev latencies; `n` is eligible latency samples. Multi-request routing totals are not per-call samples. |
 | `hosted_failures`, `hosted_abstentions` | Typed routing terminal states; `n` is routing receipts. |
 
-## Recorded cost (`recorded_cost`)
+## Recorded cost (`recorded_cost`, added in 0.6.1)
 
-Top-level `recorded_cost` sums finite provider-reported `total_usage.cost` values across completed retained automatic skill-routing receipts in the window (`scope: "automatic_skill_routing_receipts"`, `unit: "provider_reported"`), preserving full precision in JSON and rounding only for text display. It reports `hosted_turns`, `costed_hosted_turns`, `unknown_cost_turns`, `uncosted_effort_jev_calls` (adaptive-effort history records no usage/cost; `null` when effort history is unavailable or partial with zero retained records), and `uncosted_effort_jev_calls_status` (`"observed"`, `"partial"`, or `"unknown"`). When routing history is unavailable or partial with zero retained valid receipts (`n: 0`), `hosted_turns`, `costed_hosted_turns`, and `unknown_cost_turns` are `null` instead of `0`. Any incomplete, failed, or uncosted hosted attempt (`hosted_attempted: true` or `request_count > 0`, including failed multi-request turns with partial subtotals or `request_count: 0`) counts as `unknown_cost_turns`, never `0.0`: if hosted routing turns exist and none carry full cost (or if the sum overflows float precision), `value` is `null` and `status` is `"unknown"`; if only some carry cost, `value` is a partial sum and `status` is `"partial"`. Explicit Jev tool calls are outside this figure.
+Top-level `recorded_cost` sums finite provider-reported `total_usage.cost` values across completed retained automatic skill-routing receipts in the window (`scope: "automatic_skill_routing_receipts"`, `unit: "provider_reported"`), keeping full precision in JSON and rounding only for text display. Explicit Jev tool calls are outside this figure.
+
+| Field | Meaning and `null` / window rules |
+| --- | --- |
+| `value` | Exact finite sum of `total_usage.cost` across costed completed hosted routing turns in the window; `0.0` when routing history is available with zero hosted turns; `null` when routing history is unavailable/partial-empty, when hosted turns exist with none fully costed, or if the sum overflows float precision. |
+| `status` | `"observed"` when all hosted routing turns in the window carry full cost (or there are none in an available source), `"partial"` when only some hosted turns carry cost or routing history is partial, or `"unknown"` when routing history is unavailable/partial-empty, no hosted turn carries full cost, or the sum is non-finite. |
+| `n` | Count of valid retained routing receipts in the window (`0` when unavailable or partial with zero retained records). |
+| `hosted_turns` | Hosted routing turns in the window (`hosted_attempted: true` or `request_count > 0`); `null` (not `0`) when routing history is unavailable or partial with `n: 0`. |
+| `costed_hosted_turns` | Completed hosted routing turns in the window with finite `total_usage.cost`; `null` when routing history is unavailable or partial with `n: 0`. |
+| `unknown_cost_turns` | Incomplete, failed, or uncosted hosted routing turns in the window (including failed multi-request turns with partial subtotals or `request_count: 0`, never coerced to `0.0`); `null` when routing history is unavailable or partial with `n: 0`. |
+| `uncosted_effort_jev_calls` | Count of adaptive-effort records in the window with `jev_called: true` (effort history stores no usage/cost); `null` when effort history is unavailable or partial with zero retained records in the window. |
+| `uncosted_effort_jev_calls_status` | `"observed"`, `"partial"`, or `"unknown"` reflecting effort-history coverage for `uncosted_effort_jev_calls`. |
 
 ## Coverage and limits
 

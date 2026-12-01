@@ -6,11 +6,11 @@
 - **Picking several skills for one task:** Jev covered **5 of 5** required sets. The single-pick tool covered none of them, as expected.
 - **Model recommendations and typed checks:** Jev passed small smoke tests (3 of 3). These are too small to generalize.
 - **Computer use:** there's no fair comparison against stock Hermes yet.
-- **What this does *not* show:** that a whole Hermes session gets better. Rows other than single-skill and multi-skill picking date from 0.5.0.
+- **What this does *not* show:** that a whole Hermes session gets better. No scorecard row was re-collected for **0.6.1**: single-skill and multi-skill picking were last collected for **0.6.0**, and all other rows date from **0.5.0**.
 
 The detailed tables, sources, and reproduction steps follow.
 
-The single-skill and multi-skill rows were re-measured for 0.6.0 against source commit `dd4477a`: `04786f3` (#214) with the 0.6.0 version bump. Plugin code changed after that measurement (#215), so the release's plugin source hash differs from the measured one. The other feature-battery rows below—model route, assess, automatic routing, and computer use—remain **0.5.0-only**: their feature-battery measurements were collected at `c8e6008c6314e182fd7b100a30efb384db542ee8`, and computer-use DOM was re-bound to tip-main commit `a8dae196b0b9892eeb627829d97363ec3d4bb9c9` after #57+#58. Those rows were **not re-collected for 0.5.1 through 0.6.0**. Comparison arms vary by row. Human-readable benefits first. Hashes and reproduce steps are under [Proof](#proof). This page does not claim whole-agent improvement.
+**Scorecard currency (0.6.1):** Although `0.6.1` changed scored features (`#227`/`#231` on `client.py` alias resolution on the selector's request path, plus `#232`–`#235` on automatic skill routing and effort), no scorecard row was re-collected for **0.6.1** (re-collection remains pending). The single-skill (`jev_skill_select`) and multi-skill (`jev_skill_select_many`) rows were last collected for **0.6.0** against public commit `04786f3427625784a3568757a974b52009a63724` (#214) plus release-prep edits (`dd4477a` in the artifact filenames below was an unpublished local `release/v0.6.0` prep commit containing release-prep edits only—version bumps and release notes, with no plugin code change—over `04786f3427625784a3568757a974b52009a63724`). Plugin code changed after that measurement (#215, plus 0.6.1 changes `#227`/`#231` and `#232`–`#235`), so the 0.6.1 plugin source hash differs from the measured one. The selector baseline used OpenRouter `typesafe/jev-1.13-20260917` (and the multi-skill artifact recorded `requested_model: typesafe/jev-1.13` via OpenRouter without a resolved slug); direct TypeSafe `jev-latest` resolving to `jev-1.14.0` and OpenRouter `typesafe/jev-1.14` are unmeasured. The other feature-battery rows below—model route, assess, automatic skill routing, and computer use—remain **0.5.0-only**: their feature-battery measurements were collected at `c8e6008c6314e182fd7b100a30efb384db542ee8`, and computer-use DOM was re-bound to tip-main commit `a8dae196b0b9892eeb627829d97363ec3d4bb9c9` after #57+#58. Those rows were **not re-collected for 0.5.1 through 0.6.1**. Comparison arms vary by row. Human-readable benefits first. Hashes and reproduce steps are under [Proof](#proof). This page does not claim whole-agent improvement.
 
 ## Per-feature scorecard
 
@@ -47,11 +47,11 @@ Observed Switchyard provider timing/usage (claimable; every case has a live rece
 
 **Interpretation:** live Switchyard improves strict single-skill selection and reduces times a needed skill was missed versus the local lexical fallback without raising no-fit false positives. Multi-skill tasks are measured under [`jev_skill_select_many`](#multi-skill-jev_skill_select_many), not by scoring one-skill pick on set completion.
 
-The dataset hash is unchanged from the historical public freeze (`97a7702c…`). The plugin and collector hashes in [Proof](#proof) bind this refreshed selector measurement to source `dd4477a`. The release's plugin hash differs from the one below. After the measurement, #215 changed the approval gate code (`hermes_switchyard/approval_review.py`), and the bundled operations skill (`hermes_switchyard/skills/hermes-switchyard-operations/SKILL.md`) has new body text. That skill's frontmatter description, which the plugin uses at registration, is unchanged. The benchmark's candidates come from the frozen dataset. These rows were not re-measured after #215.
+The dataset hash is unchanged from the historical public freeze (`97a7702c…`). The plugin and collector hashes in [Proof](#proof) bind this 0.6.0 selector measurement to public commit `04786f3427625784a3568757a974b52009a63724` plus release-prep edits (unpublished local prep commit `dd4477a`, no plugin code change). The 0.6.1 plugin hash differs from the one below: after the measurement, #215 changed the approval gate code (`hermes_switchyard/approval_review.py`) and operations skill body, and 0.6.1 added `#227`/`#231` (`hermes_switchyard/client.py` alias resolution, on the selector's request path) and `#232`–`#235`. Direct TypeSafe `jev-latest` (`jev-1.14.0`) and OpenRouter `typesafe/jev-1.14` have not been measured against the `typesafe/jev-1.13-20260917` baseline. These rows were not re-collected for 0.6.1.
 
 ## Multi-skill (`jev_skill_select_many`)
 
-Same **5** frozen required-set tasks as the selector bench, measured on source `dd4477a`. The comparison arm is the `jev_skill_select` result for the same 5 tasks in the 24-task selector run, so it needs no extra provider calls.
+Same **5** frozen required-set tasks as the selector bench, last measured for **0.6.0** on public commit `04786f3427625784a3568757a974b52009a63724` plus release-prep edits (local prep `dd4477a`, no plugin code change; not re-collected for **0.6.1**). The comparison arm is the `jev_skill_select` result for the same 5 tasks in the 24-task selector run, so it needs no extra provider calls.
 
 | Arm | Multi-skill sets complete | Mean coverage | p50 latency | Total cost |
 | --- | ---: | ---: | ---: | ---: |
@@ -127,7 +127,7 @@ A concurrent Windows validation (Hermes 0.21.x) showed `jev_computer_use` callab
 
 ## Proof
 
-### Live selector value report (source `dd4477a`)
+### Live selector value report (0.6.0: `04786f3` + release-prep edits, local prep `dd4477a`)
 
 | Field | Value |
 | --- | --- |
@@ -143,7 +143,7 @@ A concurrent Windows validation (Hermes 0.21.x) showed `jev_computer_use` callab
 
 Earlier selector summaries remain available for historical comparison: [`live-selector-7dc77c8.json`](benchmarks/live-selector-7dc77c8.json) (0.5.4), [`live-selector-c8e6008.json`](benchmarks/live-selector-c8e6008.json), and [`live-selector-c6d9b28.json`](benchmarks/live-selector-c6d9b28.json). Each report is bound to its own plugin/collector hashes; do not mix hashes when citing results.
 
-### Multi-skill artifact (source `dd4477a`)
+### Multi-skill artifact (0.6.0: `04786f3` + release-prep edits, local prep `dd4477a`)
 
 [`multi-skill-dd4477a.json`](benchmarks/multi-skill-dd4477a.json) holds the per-task selections, scores, provider latency, and reported cost for the 5 required-set tasks. It records the same plugin source, dataset, and catalog hashes as the selector report above. The repository has no collector script for this row. The artifact states the method: call `routing.select_skills` with the frozen 12-skill catalog and the default threshold, through the same client and secret scope as the selector collector. 5 provider calls.
 

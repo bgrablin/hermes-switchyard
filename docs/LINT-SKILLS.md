@@ -1,6 +1,6 @@
 # Skill description lint (`lint-skills`)
 
-**In short:** find missing task descriptions and ambiguous pairs without a wall of wording warnings. The default report puts errors and warnings first, explains the evidence and next action, and shows at most 20 findings. Wording and length preferences are opt-in. It runs offline, changes nothing, and is a hint, not a verdict. *New in the upcoming 0.6.0.*
+**In short:** find missing task descriptions and ambiguous pairs without a wall of wording warnings. The default report puts errors and warnings first, explains the evidence and next action, and shows at most 20 findings. Wording and length preferences are opt-in. It runs offline, changes nothing, and is a hint, not a verdict. *Added in 0.6.0.*
 
 `hermes switchyard lint-skills` checks whether the active Hermes skill descriptions are easy to distinguish. It uses the names and descriptions returned by Hermes' `skills_list()` registry. It does not open skill bodies or supporting files, call Jev or a network endpoint, edit skills, or change automatic routing. It is an advisory routability check, **not** Hermes' SKILL.md standards lint.
 

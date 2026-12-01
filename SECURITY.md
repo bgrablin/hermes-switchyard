@@ -7,7 +7,7 @@
 - Use the repository's GitHub **private vulnerability reporting** channel when it's available.
 - Otherwise, contact the maintainer through the repository profile before any public disclosure.
 
-A good report includes the plugin version, a minimal reproduction, and sanitized output only. Never include secret values.
+A good report includes the plugin version, a minimal reproduction, and sanitized output only. Never include secret values. Security fixes target the latest release.
 
 ## Security boundaries to know about
 

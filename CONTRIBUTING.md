@@ -56,6 +56,8 @@ remain in its dashboard; its legacy YAML does not configure those controls.
 
 ## Pull requests
 
+Use the repository pull request template (`.github/PULL_REQUEST_TEMPLATE.md`) when opening a PR, and the GitHub issue templates (`.github/ISSUE_TEMPLATE/`) when filing bugs or feature requests (bug reports include an optional field for sanitized `hermes switchyard status --json` output).
+
 In the description:
 
 - describe the behavior you changed and the checks you ran;

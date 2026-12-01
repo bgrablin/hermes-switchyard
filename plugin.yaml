@@ -1,9 +1,9 @@
 name: hermes-switchyard
-version: 0.6.0
+version: 0.6.1
 author: bgrablin
 manifest_version: 1
 requires_hermes: ">=0.21.3"
-description: Jev-powered skill and model routing with fast, safety-gated native computer use, full-catalog selection, typed decisions, and auditable receipts.
+description: "Hermes Agent plugin that uses Jev to pick skills, lower reasoning effort on routine turns, and drive bounded computer use — with local receipts."
 license: MIT
 homepage: https://github.com/bgrablin/hermes-switchyard
 tags: [jev, computer-use, routing, skills]
@@ -52,7 +52,7 @@ config_schema:
   evidence_finder_root: {type: str, default: "", description: "Operator-approved absolute directory for source prefetch. UTF-8 regular files, max 80000 bytes; no symlinks or hidden path components. Requires descriptor-relative no-follow support; unsupported hosts skip.", label: "Source prefetch root directory"}
   jev_provider: {type: str, default: "auto", description: "auto prefers direct TypeSafe when TYPESAFE_API_KEY is available; also accepts typesafe or openrouter", label: "Jev provider", choices: ["auto", "typesafe", "openrouter"]}
   api_endpoint: {type: str, default: "https://openrouter.ai/api/alpha/decisions", description: "Fixed TypeSafe or OpenRouter Jev endpoint; arbitrary endpoints fail closed", label: "Jev API endpoint"}
-  jev_model: {type: str, default: "", description: "Provider-specific Jev alias; empty selects jev-latest for TypeSafe or typesafe/jev-1.13 (evaluated baseline) for OpenRouter. OpenRouter also accepts typesafe/jev-1.14 when set explicitly.", label: "Jev model override"}
+  jev_model: {type: str, default: "", description: "Provider-specific Jev alias; empty selects jev-latest for TypeSafe (also accepts jev-1.13, jev-1.13.0, jev-1.14, jev-1.14.0) or typesafe/jev-1.13 (evaluated baseline) for OpenRouter (also accepts typesafe/jev-1.13-20260917, typesafe/jev-1.14, typesafe/jev-1.14-20261014).", label: "Jev model override"}
   browser_executable: {type: str, default: "", description: "Optional absolute path to a Chromium-family browser for public-page DOM runs. Tried first; on a startup crash the discovered order follows (Google Chrome, non-snap Chromium, Edge, Playwright bundled Chromium, Snap Chromium)", label: "Browser executable path"}
   computer_max_steps: {type: int, default: 100, description: "Full computer-use action budget; callers may choose a smaller per-call bound", label: "Computer-use max steps"}
   approved_model_registry: {type: list, default: [], description: "Profile-owned approved model records for jev_model_route_approved; provider account authorization and cost metadata are code-owned, never inferred", label: "Approved model registry"}

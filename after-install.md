@@ -7,14 +7,14 @@
    # or: hermes switchyard setup --provider openrouter
    ```
 
-   Setup also runs `hermes switchyard ensure-toolsets` for `computer_use` and `hermes_switchyard` (coding focus mode overrides that; pin `-t computer_use,hermes_switchyard`). On Hermes 0.21.6+, you can also save a key in Desktop **Settings → Plugins** or `hermes plugins config hermes-switchyard`, then run `hermes switchyard ensure-toolsets`.
+   Setup also runs `hermes switchyard ensure-toolsets` for `computer_use` and `hermes_switchyard` (coding focus mode overrides that; pin `-t computer_use,hermes_switchyard`). On Hermes 0.21.6+, you can also save a key in Desktop **Settings → Plugins** or `hermes plugins config hermes-switchyard` (stored in `.env`, never `config.yaml`), then run `hermes switchyard ensure-toolsets`.
 
 2. **Start a fresh Hermes session** (and run `hermes gateway restart` if using the gateway).
 
 ## Defaults and privacy
 
-- **On by default:** adaptive reasoning effort (`/reasoning` stays your cap; needs Hermes 0.21.4+), automatic skill routing (`hosted_sanitized` + `load`), and 7 Jev tools (`jev_model_route` only recommends).
-- **What goes to Jev:** automatic routing and effort send only a bounded, secret-scrubbed excerpt of your **current message** (up to 1,200 chars for effort; up to 4,000 chars plus skill names for routing; descriptions/excerpts require opt-in `automatic_skill_hosted_detail`). Explicit `jev_*` tools run no local scan and send the inputs passed to them (for example, `jev_session_search_rerank` can send search-result cards). Public or sanitized inputs only; Hermes owns data classification.
+- **On by default:** adaptive reasoning effort (`/reasoning` stays your cap; needs Hermes 0.21.4+), automatic skill routing (`hosted_sanitized` + `load`), and 7 Jev tools (`jev_model_route*` only recommends).
+- **What goes to Jev:** automatic routing and effort send only a bounded, secret-scrubbed excerpt of your **current message** (up to 1,200 chars for effort; up to 4,000 chars plus skill names for routing; descriptions/excerpts require opt-in `automatic_skill_hosted_detail`). Explicit `jev_*` tools run no local scan and send the inputs passed to them (`jev_session_search_rerank` sends redacted search-result cards). Public or sanitized inputs only; Hermes owns data classification.
 - **Opt out anytime:**
 
   ```text
@@ -31,5 +31,6 @@
 ## Handy commands
 
 - `hermes switchyard status --json` — local readiness (if another plugin claims `switchyard`, use `hermes hermes-switchyard ...`)
+- `hermes switchyard wow` / `hermes switchyard receipt --human` — 7-day local summary and readable routing receipt
 - `/switchyard effort status | pin | auto` — inspect or pin session effort
 - `hermes switchyard guide` — show this guide again (`README.md`, `docs/SETUP.md`, `docs/README.md` in the plugin folder)

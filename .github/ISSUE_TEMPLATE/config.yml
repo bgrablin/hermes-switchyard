@@ -3,3 +3,9 @@ contact_links:
   - name: Hermes Switchyard setup and configuration
     url: https://github.com/bgrablin/hermes-switchyard/blob/main/docs/SETUP.md
     about: Setup, configuration, and the supported toolsets.
+  - name: Security Policy
+    url: https://github.com/bgrablin/hermes-switchyard/security/policy
+    about: Report vulnerabilities privately instead of opening a public issue.
+  - name: Discussions Q&A
+    url: https://github.com/bgrablin/hermes-switchyard/discussions/categories/q-a
+    about: Ask usage, configuration, or troubleshooting questions.

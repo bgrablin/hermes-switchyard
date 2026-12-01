@@ -1,8 +1,8 @@
-# Offline outcome labels (new in 0.6.0)
+# Offline outcome labels
 
 **In short:** receipts say what Switchyard *did*, not whether it *helped*. This offline tool is a first step toward measuring that. It reads a copy of your routing history plus a separate evidence file, and labels each turn with a few cautious facts: was the chosen skill actually loaded, did a tool fail, did the user's next message say "no, that's not what I asked," and did the turn complete. When the evidence isn't clear, the label is `UNKNOWN` rather than a guess. It never runs inside Hermes and never sends anything anywhere.
 
-Switchyard routing receipts capture routing activity, not answer quality. This local-only tool creates four **evidence-limited** labels from the existing bounded receipt history. It does not run in a Hermes hook, call Jev, change routing or effort, create a runtime holdout, or send data to a provider. It is not in the 0.5.6 release.
+Switchyard routing receipts capture routing activity, not answer quality. This local-only tool creates four **evidence-limited** labels from the existing bounded receipt history. It does not run in a Hermes hook, call Jev, change routing or effort, create a runtime holdout, or send data to a provider.
 
 ## Inputs and use
 
@@ -14,7 +14,26 @@ python -m hermes_switchyard.outcome_labels --history-dir <private-plugin-data-co
 
 `--history-dir` holds a copy of the existing `receipt-history.jsonl`. The existing reader accepts only valid canonical retained records, skips malformed or partial lines, and reads its bounded tail. The denominator is the number of valid **retained** records, not the number of original turns. Do not run this against a real user store without explicit authorization. The output path must be new; the command protects and flushes a temporary file before atomically publishing it without replacing an existing output or either input. Unreadable, linked, or concurrently modified history is an error, not a successful empty report.
 
-The separate evidence file is a JSON array keyed by `session_id` and `turn_id`, with optional `turn_completed: true|false`, `tool_trace_complete: true|false`, `tool_events: [{"session_id": "...", "turn_id": "...", "status": "ok|error"}]`, `assistant_message_id`, and `user_message: {"reply_to_message_id": "...", "text": "..."}` on the following turn. Optional `retried` and `undone` booleans censor ambiguous corrections; typed `reactions: [{"target_message_id": "...", "kind": "positive|negative"}]` are never labels. No collector or consent flow is included. Only the frozen **synthetic** fixtures in `evaluation/outcome-labels/` were run. Treat any evidence file with user text as sensitive ephemeral input: do not publish it, log it, or persist it as a label. Extra evidence fields such as chat IDs or raw error messages are rejected before output.
+The separate `--evidence` file is a JSON array keyed by `session_id` and `turn_id`:
+
+```json
+[
+  {
+    "session_id": "...",
+    "turn_id": "...",
+    "turn_completed": true,
+    "tool_trace_complete": true,
+    "tool_events": [{"session_id": "...", "turn_id": "...", "status": "ok"}],
+    "assistant_message_id": "...",
+    "user_message": {"reply_to_message_id": "...", "text": "..."},
+    "retried": false,
+    "undone": false,
+    "reactions": [{"target_message_id": "...", "kind": "positive"}]
+  }
+]
+```
+
+Fields other than `session_id` and `turn_id` are optional (`tool_events[].status` is `"ok"` or `"error"`, `reactions[].kind` is `"positive"` or `"negative"`, and `user_message` is read from the following turn's evidence). `retried` and `undone` booleans censor ambiguous corrections; typed `reactions` are never labels. No collector or consent flow is included. Only the frozen **synthetic** fixtures in `evaluation/outcome-labels/` were run. Treat any evidence file with user text as sensitive ephemeral input: do not publish it, log it, or persist it as a label. Extra evidence fields such as chat IDs or raw error messages are rejected before output.
 
 ## Label meaning and unknowns
 
@@ -22,7 +41,7 @@ Each label object has only the split enum and four boolean-or-`UNKNOWN` fields:
 
 | Field | Known true | Known false | `UNKNOWN` examples |
 | --- | --- | --- | --- |
-| `skill_loaded_after_selection` | Exact selected skill, canonical consumer `loaded`, verified load | Exact selected skill, canonical `load_failed` | No selection, advisory receipt, missing or mismatched load evidence |
+| `skill_loaded_after_selection` | Exact selected skill, canonical consumer `loaded`, verified load | Exact selected skill, canonical `load_failed` | No selection, advisory receipt, `load_deferred`, `already_loaded`, missing or mismatched load evidence |
 | `tool_error_in_turn` | Same-turn closed-status tool error | Declared complete same-turn trace without error | Missing, incomplete without error, malformed or mismatched trace |
 | `next_turn_user_correction` | Explicit correction marker in an attributable next-user reply | Attributable complete next-user reply without correction or ambiguous cue | No following retained turn, other split, wrong reply target, retry/undo, reaction alone, or correction-like wording outside the high-precision markers |
 | `turn_completed` | Explicit true from matching evidence | Explicit false from matching evidence | No completion evidence |

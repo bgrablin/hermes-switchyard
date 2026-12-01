@@ -166,7 +166,7 @@ When hosting is authorized, the platform policy allows the turn, and `automatic_
 
 By default:
 
-1. **Shortlist.** For catalogs larger than one direct hosted request (more than 255 skills with `names` detail, or more than 200 with `descriptions` or `excerpt`), a confidence-bounded `local_prefilter_shortlist` may trim the list to at least `min(16, shortlist_size)` candidates (padded by local rank) when the score cutoff is clear. Smaller catalogs pass through in full because shortlisting saves zero requests (checking both option count and serialized request-size limits); the 16-candidate floor is a local policy value measured only on synthetic fixtures, not calibrated on live traffic. Otherwise, the whole catalog is split into bounded **stage-one** partitions.
+1. **Shortlist.** For catalogs larger than one stage-one hosted request (more than 255 skills with `names` detail, or more than 200 with `descriptions` or `excerpt`), a confidence-bounded `local_prefilter_shortlist` may trim the list to at least `min(16, shortlist_size)` candidates (padded by local rank) when the score cutoff is clear. Smaller catalogs pass through in full (subject to the serialized request-size limit): `<= 255` skills with `names` fit in one direct Choice request, while `<= 200` skills with `descriptions` or `excerpt` run one stage-one partition plus a stage-two recheck (two requests, where shortlisting still saves zero stage-one requests). The 16-candidate floor is a local policy value measured only on synthetic fixtures, not calibrated on live traffic. Otherwise, the whole catalog is split into bounded **stage-one** partitions.
 2. **Recheck.** The top finalists (`automatic_skill_recheck_top_k`) are rechecked in **stage two**.
 
 Only names are sent by default. Setting `automatic_skill_hosted_detail` to `descriptions` (or `excerpt`) sends screened, bounded detail for stage-two finalists and runs the stage-two recheck on mid-size catalogs. History and full skill bodies are never sent.
@@ -224,6 +224,7 @@ Every finished turn also appends one record to `receipt-history.jsonl`, next to 
 - **Contents:** the receipt plus `session_id`, `turn_id`, `platform`, and a UTC `recorded_at` timestamp. Task text, history, skill descriptions, and provider text are never stored.
 - **Size:** at most 500 valid records and 1 MiB.
 - **Writes:** ordinary turns append one line under a short-wait lock, without `fsync` on the hot path. Duplicates, a corrupt tail, or crossing a limit trigger an atomic compaction with private file permissions.
+- **Downgrade compatibility:** plugin versions `0.6.0` and earlier reject records carrying `0.6.1` optional fields or consumer statuses (`hosted_gate`, `offered_names`, `model_skill_views`, `skill_refetched`, `load_deferred`, `already_loaded`), so downgrading drops those records on the next history write or compaction.
 
 History is best-effort diagnostic data, not a durable audit log.
 
@@ -246,9 +247,9 @@ hermes switchyard stats [--since 24h]
 
 A process started before a config change may still have the old hook and values.
 
-**`receipt`** emits formatted JSON by default; `--json` keeps the output compact. JSON output covers source, selection, attempt, error or skip reason, model, request, latency, usage, candidate count, and shortlist policy.
+**`receipt`** emits formatted JSON by default; `--json` keeps the output compact. JSON output covers source, selection, attempt, error or skip reason, model, request, latency, usage, candidate count, shortlist policy, optional `hosted_gate` diagnostics, and capped `offered_names` (first 32 names when a shortlist trim occurred).
 
-- `--human` shows a short plain-language summary for the latest receipt or selected history records. It reports the decision, selected skill, source, skill-load result, and whether Jev ran; task text and provider error text are not shown.
+- `--human` shows a short plain-language summary for the latest receipt or selected history records. It reports the decision, selected skill, source, skill-load result, whether Jev ran, and (when present) `hosted_gate` reasons, mismatching `top_candidate`, shortlist size from `offered_names`, and re-fetch status; task text and provider error text are not shown.
 - In `load` mode, JSON adds `consumer_status`, `loaded_skill`, `loaded_source`, and `skill_load_verified`. `consumer_status` is one of `loaded`, `load_failed`, `load_deferred`, `already_loaded` (only with `automatic_skill_record_skill_view`), `explicit_override`, or `mandatory_conflict`. The human summary marks a successful skill load as verified; that is load evidence, not task completion.
 - History records for turns with a session and turn id add `model_skill_views`: the skills the model then loaded itself with `skill_view` in that turn (`SKILL.md` views only; resolved names or names from the turn's catalog, at most 16). When Switchyard put the selected skill in context (`loaded` or `already_loaded`), `skill_refetched` says whether the model loaded that same skill again. A record without these fields was not observed. With them, a history write that failed after the last view can undercount. The latest-receipt file does not carry them.
 - `verified` is always `false`. A receipt doesn't prove the recommendation was right, that a model changed, or that a GUI task finished.
@@ -260,7 +261,7 @@ A process started before a config change may still have the old hook and values.
 - turns and sessions
 - selection, no-selection, and abstention counts and rates
 - hosted attempts, successes, and failures by sub-code
-- hosted skip reasons
+- hosted skip reasons and `hosted_gate_reasons`
 - skill-load rate
 - observed turns, how many pre-loaded skills the model loaded again (`skill_refetched`, `skill_refetch_rate`), and how many turns with no selected skill (other than a skill you named yourself) ended with the model loading one itself (`abstained_then_model_loaded`); older records without the observation are left out of these counts
 - p50/p95 turn latency

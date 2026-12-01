@@ -122,9 +122,9 @@ Switchyard keeps model routing recommend-only. It validates the approved registr
 
 After Hermes exposes the contract, Switchyard can register the supported callback, retain its local registry and policy checks, and pass only an explicitly accepted route to the host apply operation. It must set `applied: true` only after Hermes reports success and the active-route readback matches. A missing, rejected, or ambiguous host result remains `applied: false` with a typed reason. The recommendation and account boundary stay unchanged.
 
-## Policy-owned adapter (0.5.0)
+## Policy-owned adapter
 
-Hermes Agent **0.19** does not expose a plugin hook or `PluginContext` API that can change the active coordinator model. Switchyard therefore ships a policy-owned adapter that makes approved-registry routing mechanical without silently swapping models:
+The tested Hermes Agent **0.21.3+** hosts (pinned CI baseline `dad0057` and current tested checkouts; `0.21.4+` adds `llm_request` request middleware as noted above) do not expose a `PluginContext` host model-router API that can switch the active coordinator model through Hermes' model-selection path. Switchyard therefore ships a policy-owned adapter (introduced in `0.5.0`) that makes approved-registry routing mechanical without silently swapping models:
 
 | Surface | Role |
 | --- | --- |
@@ -133,7 +133,7 @@ Hermes Agent **0.19** does not expose a plugin hook or `PluginContext` API that 
 | `hermes_switchyard.model_registry.route_model_from_registry` | Code-owned registry helper |
 | `hermes_switchyard.model_route_adapter.recommend_model_route` | **First-class** coordinator entry: registry path + typed receipt |
 | `hermes_switchyard.model_route_adapter.recommend_model_route_from_profile` | Profile-registry entry + typed receipt |
-| `hermes_switchyard.model_route_adapter.register_model_route_adapter` | Probes Hermes for a future model-selection seam; **safe no-op** on 0.19 |
+| `hermes_switchyard.model_route_adapter.register_model_route_adapter` | Probes Hermes for a future host model-router API; **safe no-op** on tested hosts |
 | `hermes_switchyard.model_route_adapter.accept_model_route` | Explicit accept path; refuses unless the host supplies an apply callback |
 
 ### Receipt contract
@@ -147,12 +147,12 @@ Every adapter recommendation includes:
 - `integration_point` — the callable coordinators should invoke
 - Distinct `status` / `abstention_reason` values: `selected`, `abstained`, `empty_registry`, `stale_registry`, `no_eligible_candidates`, `budget_exhausted` / `invalid_registry` / `provider_unavailable` (profile path)
 
-### Registration behavior on Hermes 0.19
+### Registration behavior on tested Hermes hosts
 
 On plugin `register()`, Switchyard calls `register_model_route_adapter(ctx)`:
 
 1. Probe for `register_model_router` / `register_model_selection_policy` / `register_model_route`, or a known model-selection hook name.
-2. If absent (Hermes 0.19), record `mode: noop_seam_unavailable` and leave the runtime model untouched.
+2. When absent (as on the pinned `0.21.3` CI baseline `dad0057` and current tested `0.21.4+` hosts that expose `llm_request` middleware but no model-router API), record `mode: noop_seam_unavailable` and leave the runtime model untouched.
 3. If a future host exposes a supported method, register a **recommend-only** callback. Apply still requires `accept_model_route(..., apply_callback=...)`.
 
 `hermes switchyard status --json` includes `model_route_adapter` so operators can see the registration receipt.
@@ -184,4 +184,4 @@ receipt = recommend_model_route(
 
 ### Honesty boundary
 
-Closing issue #11 on Hermes 0.19 means shipping the strongest adapter + docs + tests that make integration mechanical and fail-closed. It does **not** mean Switchyard can change the active Hermes model; that requires a Hermes core apply seam that does not exist in 0.19.
+Shipping the adapter, docs, and tests for issue #11 makes integration mechanical and fail-closed. It does **not** mean Switchyard switches the active Hermes model: on the tested Hermes hosts (pinned `0.21.3` and `0.21.4+` with `llm_request`), `PluginContext` does not expose a host model-router API, so `mode: noop_seam_unavailable` and `applied: false` remain expected.

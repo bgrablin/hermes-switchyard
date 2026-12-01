@@ -1,9 +1,6 @@
 # Tool review, retrieval screening, and conservative output handling
 
-These opt-in features are new in 0.6.0. Their runtime switches default to off. Model switching
-remains advisory. No Hermes core patch or private execution override is required. The tested
-upstream pin includes plugin-guard v8; older install scanners can reject the
-inert adversarial fixtures in this repository.
+**In short:** seven opt-in safety and utility additions introduced in 0.6.0—retrieval screening, catalog scanning, a consequential tool gate, a smart approval provider, repeated-line compaction, cross-tool stuck advice, and a browser plan cache. Every runtime switch defaults to off, model switching remains advisory, and no Hermes core patch or private execution override is required.
 
 ## What changes
 
@@ -16,6 +13,8 @@ inert adversarial fixtures in this repository.
 | Repeated output compaction | Replaces consecutive identical successful-terminal-output lines with one line and an explicit repetition count. | Off |
 | Cross-tool stuck advice | After three errors across at least two tools, asks once whether they share an unresolved prerequisite. A strong answer adds advice. | Off |
 | Browser plan cache | Reuses successful public link decisions for repeat goals when page evidence and route scope match. | Off |
+
+> **Scanner compatibility note:** the tested upstream Hermes pin includes `plugin-guard` v8; older install scanners can reject the inert adversarial test fixtures in this repository.
 
 Enforcement needs explicit `retrieved_screen_enabled: true`. By default, search
 receipts report shadow indicators without withholding cards, and DOM runs keep
@@ -49,18 +48,12 @@ Native permissions still apply.
 Hermes may ignore a failed or timed-out plugin hook, so this additive check is
 not a complete authorization boundary.
 
-`execute_code` and direct `python -c` / `python3 -c` / `py -c` input are parsed.
-The gate requests approval for a closed set of calls: `os.remove`, `os.unlink`,
-`os.rmdir`, `os.removedirs`, `shutil.rmtree`, `shutil.move`, `pathlib.Path.unlink`,
-`pathlib.Path.rmdir`, and `open` with a literal mode containing `w`, `a`, `x`, or
-`+` (append, exclusive create, and update, including `wb`; not read-only `r` or
-`rb`) when the path literal matches the credential-path indicator. Aliased imports
-are included. `execute_code` also requests approval for an unresolved call whose
-dotted name is in that set, because its session kernel keeps imports from an
-earlier submission. A fresh `python -c` process does not. Literal `python`, `python3`, and `py -c` prints are exempt on every platform, including Windows; `echo` and `printf` stay gated on Windows. Code that does not parse
-requests approval. This is not a sandbox. Dynamic
-dispatch (`getattr`, `exec`, `eval`), star imports, computed attributes,
-`os.path.remove`, and non-literal paths or modes are not detected. Parsed shell commands named `del`, `erase`, or `rd` request approval on every host. A Python `del` statement, or text that only mentions those words, does not.
+Python and shell parsing rules for `consequential_tool_gate`:
+
+- **Parsed Python calls (`execute_code` and direct `python -c` / `python3 -c` / `py -c`):** requests approval for a closed set of calls—`os.remove`, `os.unlink`, `os.rmdir`, `os.removedirs`, `shutil.rmtree`, `shutil.move`, `pathlib.Path.unlink`, `pathlib.Path.rmdir`, and `open` with a literal mode containing `w`, `a`, `x`, or `+` (append, exclusive create, and update, including `wb`; not read-only `r` or `rb`) when the path literal matches the credential-path indicator—including aliased imports.
+- **Session state and unparseable code:** `execute_code` also requests approval for an unresolved call whose dotted name is in that set (because its session kernel keeps imports from earlier submissions; a fresh `python -c` process does not). Code that does not parse requests approval.
+- **Literal prints and shell commands:** literal `python`, `python3`, and `py -c` prints are exempt on every platform, including Windows; `echo` and `printf` stay gated on Windows. Parsed shell commands named `del`, `erase`, or `rd` request approval on every host, whereas a Python `del` statement or text that only mentions those words does not.
+- **Non-sandbox boundary:** dynamic dispatch (`getattr`, `exec`, `eval`), star imports, computed attributes, `os.path.remove`, and non-literal paths or modes are not detected.
 
 Cross-tool advice needs nonempty session, task, turn, and tool-call IDs. Unknown
 scope abstains. It keeps at most 128 turns for ten minutes and 64 call IDs per
