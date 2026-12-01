@@ -17,6 +17,7 @@ from .client import (
     DEFAULT_AUTOMATIC_ROUTING_DEADLINE_SECONDS,
     DEFAULT_ENDPOINT,
     DEFAULT_OPERATION_DEADLINE_SECONDS,
+    EXPECTED_MODEL,
     MAX_DECISION_REQUESTS,
     TYPESAFE_ENDPOINT,
     DecisionClient,
@@ -1132,7 +1133,7 @@ def _cli_handler(args):
             print(json.dumps({"status": "failed", "reason": "credential_required"}, sort_keys=True))
             return 1
         endpoint = TYPESAFE_ENDPOINT if provider == "typesafe" else DEFAULT_ENDPOINT
-        model = "jev-latest" if provider == "typesafe" else "typesafe/jev-1.13"
+        model = "jev-latest" if provider == "typesafe" else EXPECTED_MODEL
         active_client = DecisionClient(api_key=key, endpoint=endpoint, model=model)
         try:
             result = active_client.decide(
@@ -1577,7 +1578,7 @@ def register(ctx):
             except Exception:
                 provider = "openrouter"
         endpoint = TYPESAFE_ENDPOINT if provider == "typesafe" else DEFAULT_ENDPOINT
-        model = configured_model or ("jev-latest" if provider == "typesafe" else "typesafe/jev-1.13")
+        model = configured_model or ("jev-latest" if provider == "typesafe" else EXPECTED_MODEL)
         return endpoint, model, provider
 
     def client():

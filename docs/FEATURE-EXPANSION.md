@@ -93,9 +93,13 @@ approvals:
 ```
 
 This route uses the existing `OPENROUTER_API_KEY` secret and fixed Decisions
-endpoint. The native per-request timeout is honored with a two-second cap;
-when omitted, the adapter uses its 0.8-second default. It accepts native smart-review envelopes only. It does not select the
-main conversation model, rewrite another provider, or execute the reviewed text.
+endpoint, and accepts any allowlisted OpenRouter Jev model (including
+`typesafe/jev-1.14` and `typesafe/jev-1.14-20261014` when configured in
+`auxiliary.approval.model`); checked-in approval measurements were collected
+only on `typesafe/jev-1.13-20260917`. The native per-request timeout is honored
+with a two-second cap; when omitted, the adapter uses its 0.8-second default. It
+accepts native smart-review envelopes only. It does not select the main
+conversation model, rewrite another provider, or execute the reviewed text.
 Known credential and irreversible-operation patterns escalate before any hosted
 request. Commands or operator policies that change under redaction, oversized
 input, missing consent, uncertain signals, invalid answers, and provider failures

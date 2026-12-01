@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Updated the compatibility workflow ShellCheck directive on the indirectly invoked `fetch_head` helper (`SC2329`) for Ubuntu 26.04 / ShellCheck 0.11.0. (#230)
+
+### Fixed
+
+- Admitted `typesafe/jev-1.14` and `typesafe/jev-1.14-20261014` on OpenRouter as opt-in `jev_model` choices, replaced the flat model allowlist with a per-endpoint, per-alias resolution table so requested versions cannot drift across checkpoints, kept the OpenRouter default at `typesafe/jev-1.13` (no 1.13-vs-1.14 evaluation has been run), improved the rejected-model error message without echoing input, and shared the OpenRouter allowlist with the opt-in approval provider. (fixes #229)
+- Admitted `jev-1.14` and `jev-1.14.0` on the direct TypeSafe endpoint so `jev-latest` can resolve to `jev-1.14.0` while unknown versions stay rejected. (#227, fixes #226)
+
 ## 0.6.0 (2026-10-04)
 
 This release adds local reports and offline skill checks, does less hosted work on easy turns, and adds opt-in tool review features that stay off by default.
