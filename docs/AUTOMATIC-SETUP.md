@@ -16,19 +16,25 @@
 | `automatic_skill_consumer_mode` | `load` | Loads the chosen skill (instead of just suggesting it) |
 | `automatic_skill_public_or_sanitized_data_ack` | `true` | Your standing agreement that turns sent to Jev are public or sanitized |
 
-## 1. Install (optionally pinned to an exact commit)
+## 1. Install and enable
 
-For a reproducible install, pin the exact 40-character commit you reviewed:
+Install from the reviewed Hermes catalog (or use `hermes://plugin/install?catalog=hermes-switchyard` in Desktop):
+
+```text
+hermes plugins install hermes-switchyard --enable
+hermes plugins list --enabled --plain
+```
+
+To install directly from GitHub instead (for example to pin an exact 40-character reviewed commit SHA):
 
 ```text
 hermes plugins install bgrablin/hermes-switchyard --ref FULL_40_SHA --enable
-hermes plugins list --enabled --plain
 ```
 
 Replace `FULL_40_SHA` with that commit. Never put a credential in the repository URL or your shell history. To install and enable as separate steps, use `--no-enable`, then:
 
 ```text
-hermes plugins enable hermes-switchyard
+hermes plugins enable hermes-switchyard --no-allow-tool-override
 ```
 
 To check a local checkout without touching your live profile:
@@ -46,7 +52,7 @@ hermes switchyard setup --provider typesafe
 # or: hermes switchyard setup --provider openrouter
 ```
 
-Setup also runs `ensure-toolsets`, so the `computer_use` and `hermes_switchyard` toolsets are available.
+Setup also runs `ensure-toolsets`, so the `computer_use` and `hermes_switchyard` toolsets are available. If another installed plugin claims `hermes switchyard`, run `hermes hermes-switchyard <subcommand>` instead (available in `0.6.1+`).
 
 **Start a fresh Hermes process** after installing or changing settings. Sending a new message in an old process isn't enough, because it keeps the old settings.
 
@@ -60,7 +66,7 @@ hermes chat -q "Diagnose an exiting Docker Compose container"
 
 If a `docker-management` skill is available in that session, you should see:
 
-- that one skill loaded through Hermes' normal `skill_view` loader;
+- that one skill loaded through Hermes' normal `skill_view` loader inside a pre-load frame (or, if its framed `SKILL.md` exceeds Hermes' `hooks.output_spill.max_chars` limit of 10,000 characters by default, a short pointer recorded as `load_deferred` so Hermes does not spill it);
 - a receipt (`hermes switchyard receipt --json`) showing whether the load happened;
 - your system prompt and active model unchanged.
 

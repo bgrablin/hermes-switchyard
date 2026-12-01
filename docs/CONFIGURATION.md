@@ -16,7 +16,9 @@ To go back to the default, unset the key:
 hermes config unset plugins.entries.hermes-switchyard.settings.<key>
 ```
 
-List values are passed as one quoted YAML/JSON argument, for example `'["*astra*"]'`.
+List values are passed as one quoted YAML/JSON argument, for example `'["typesafe/jev-router*", "*astra*"]'`.
+
+On Hermes **0.21.6+**, you can also view and edit settings interactively with `hermes plugins config hermes-switchyard` or Desktop **Settings → Plugins**.
 
 > **Restart after every change.** Settings are read when the plugin loads. Start a fresh Hermes session, and restart the gateway (`hermes gateway restart`) if you use messaging platforms. A running session keeps its old values.
 
@@ -40,7 +42,7 @@ An empty string (`""`) or empty list (`[]`) means "nothing configured." The defa
 | --- | --- | --- |
 | `jev_provider` | `auto` | Which provider to call. `auto` uses TypeSafe when a TypeSafe key exists, otherwise OpenRouter. You can also set `typesafe` or `openrouter`. |
 | `api_endpoint` | `https://openrouter.ai/api/alpha/decisions` | The Jev endpoint. Only the fixed TypeSafe (`https://api.typesafe.ai/v1/systemone`) and OpenRouter endpoints are accepted; anything else is refused. |
-| `jev_model` | `""` | Jev model alias. Leave empty to use the provider default: `jev-latest` on TypeSafe, `typesafe/jev-1.13` on OpenRouter (frozen evaluated baseline). OpenRouter also accepts `typesafe/jev-1.14` or `typesafe/jev-1.14-20261014` when set explicitly; also set `jev_provider` to `openrouter` if a TypeSafe key is saved, since `auto` with a TypeSafe key rejects `typesafe/...` slugs. |
+| `jev_model` | `""` | Provider-specific Jev model alias. Leave empty for the provider default: `jev-latest` on TypeSafe (also accepts `jev-1.13`, `jev-1.13.0`, `jev-1.14`, `jev-1.14.0`) or `typesafe/jev-1.13` on OpenRouter (frozen evaluated baseline; also accepts `typesafe/jev-1.13-20260917`, `typesafe/jev-1.14`, `typesafe/jev-1.14-20261014`). If a TypeSafe key is saved and you choose an OpenRouter `typesafe/...` slug, also set `jev_provider` to `openrouter`, because `auto` prefers TypeSafe and rejects OpenRouter slugs. |
 
 API keys are **not** stored in `config.yaml`. Save `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` to your profile `.env` with `hermes switchyard setup --provider typesafe` (or `openrouter`), or on Hermes 0.21.6+ via `hermes plugins config hermes-switchyard` (`typesafe_api_key` / `openrouter_api_key`) or Desktop **Settings → Plugins** (all use masked inputs). When you save a key via `hermes plugins config` or Desktop instead of `setup`, also run `hermes switchyard ensure-toolsets` and start a fresh session (and restart any running gateway).
 
@@ -136,6 +138,19 @@ Used by the `jev_session_search_rerank` tool. Guide: [SESSION-SEARCH-RERANK.md](
 | `session_search_rerank_choice_confidence_threshold` | `0.8` | Below this Jev confidence, keep Hermes' original search order. |
 | `session_search_rerank_winning_probability_threshold` | `0.8` | Below this winning probability, keep the original order. |
 | `session_search_rerank_max_card_chars` | `360` | Maximum characters per search result sent to Jev (after redaction). |
+
+## Tool review, screening, output handling, and browser cache (opt-in)
+
+All six runtime switches default to `false` and add no listeners when off. Guide: [FEATURE-EXPANSION.md](FEATURE-EXPANSION.md).
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `retrieved_screen_enabled` | `false` | Locally withholds session-search cards and stops DOM loops on explicit instruction-override or role-spoof indicators. When off, search receipts record shadow indicators without withholding cards and DOM runs are unchanged. |
+| `consequential_tool_gate` | `false` | Registers `pre_tool_call` to request native human approval on code-defined credential-path, deletion, or irreversible-operation indicators for `terminal`, `execute_code`, `write_file`, `patch`, and `delegate_task`. Never grants execution or replaces native authorization. |
+| `smart_approval_provider` | `false` | Registers the `switchyard-approvals` provider for explicit `auxiliary.approval` selection. Reviews bounded public or sanitized commands through OpenRouter Jev (`OPENROUTER_API_KEY`); does not change the host approval provider automatically. |
+| `repeated_output_compaction` | `false` | Compresses consecutive identical lines (4+ repeats) in eligible successful terminal output, preserving each unique line and repetition count. Full/verbatim output requests and uncertain turn captures pass through unchanged. |
+| `cross_tool_stuck_detection` | `false` | After three consecutive errors across at least two distinct tools in a scoped turn, sends bounded redacted error excerpts to Jev once (0.8 s budget) and appends recovery advice when strongly supported. Never blocks tools. |
+| `browser_plan_cache` | `false` | Reuses successful public same-origin HTTPS link decisions in memory when goal, route, policy, and fresh page evidence match. Never caches `DONE` or certifies success. |
 
 ## Explicit tools and privacy
 

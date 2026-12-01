@@ -37,9 +37,7 @@ Open a ready-for-review pull request against `main`. Do not open a draft
 unless Brian asks for one.
 
 On every hermes-switchyard pull request, after the PR is open, comment
-exactly `@coderabbitai review` so CodeRabbit runs. Do this even when the
-repo is under 10 stars. Do not request GitHub Copilot review until
-2026-11-01.
+exactly `@coderabbitai review` so CodeRabbit runs.
 
 `@coderabbitai review` does not rerun a commit CodeRabbit has already
 reviewed. CodeRabbit is incremental: it reviews new commits and leaves

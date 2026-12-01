@@ -88,13 +88,16 @@ def _config_description(key: str) -> str:
 class _RecordingContext:
     """A minimal PluginContext that records names only and applies install defaults."""
 
-    def __init__(self, enabled=()):
+    def __init__(self, enabled=(), config=None):
         self.enabled = enabled
+        self.config = dict(config or {})
         self.hooks: list[str] = []
         self.middleware: list[str] = []
         self.tools: list[str] = []
 
     def get_config(self, _key, default=None):
+        if _key in self.config:
+            return self.config[_key]
         return True if _key in self.enabled else default
 
     def register_hook(self, name, _callback):
@@ -225,6 +228,27 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
                 register(context)
         self.assertNotIn("pre_tool_call", context.hooks)
         self.assertNotIn("transform_tool_result", context.hooks)
+
+    def test_readme_prose_hook_registration_counts_match_register(self):
+        default_ctx = _RecordingContext()
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as finder_root:
+            prefetch_ctx = _RecordingContext(
+                config={
+                    "evidence_finder_enabled": True,
+                    "evidence_finder_root": finder_root,
+                }
+            )
+            with mock.patch.dict(os.environ, {"HERMES_HOME": home}):
+                register(default_ctx)
+                register(prefetch_ctx)
+        default_word = _NUMBER_WORDS[len(default_ctx.hooks)]
+        prefetch_word = _NUMBER_WORDS[len(prefetch_ctx.hooks)]
+        features = _features_section(_readme_text())
+        self.assertIn(
+            f"reports {default_word} hook registrations by default, or {prefetch_word} with source prefetch enabled",
+            features,
+            "the README prose hook registration counts disagree with register(ctx)",
+        )
 
     def test_settings_text_discloses_adaptive_effort_message_egress(self):
         # Default-on adaptive effort sends bounded clean current-message text to

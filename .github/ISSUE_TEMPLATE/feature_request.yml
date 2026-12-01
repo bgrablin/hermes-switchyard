@@ -42,6 +42,8 @@ body:
         - Automatic skill routing
         - Computer use
         - Session search rerank
+        - Receipts and reports (wow, receipt, stats)
+        - Source finder / evidence prefetch
         - Documentation and release process
         - Other
     validations:

@@ -66,7 +66,7 @@ hermes plugins install hermes-switchyard --enable
 
 Desktop users can also install from the one-click link: `hermes://plugin/install?catalog=hermes-switchyard`. To inspect before enabling, use `--no-enable`, then run `hermes plugins list` and `hermes plugins enable hermes-switchyard --no-allow-tool-override`.
 
-To install directly from this public GitHub repository instead (for example before a new commit such as the `hermes hermes-switchyard` CLI alias enters the catalog):
+To install directly from this public GitHub repository instead (for example to pin an exact reviewed commit, or if a catalog release predates `0.6.1` and you need the `hermes hermes-switchyard` CLI alias):
 
 ```text
 hermes plugins install bgrablin/hermes-switchyard --enable
