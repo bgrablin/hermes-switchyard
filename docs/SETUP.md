@@ -12,8 +12,8 @@ This guide takes you from nothing to a working Switchyard, and explains how to c
 
 You need:
 
-- **Hermes Agent** with native plugin support. Adaptive reasoning effort also needs Hermes **0.21.4 or newer**. On older versions, effort adaptation just stays inactive.
-- **Network access** to `github.com/bgrablin/hermes-switchyard`. The repository is public, so no token is needed. Never put a token in a Git URL.
+- **Hermes Agent** **0.21.3 or newer** with native plugin support. Adaptive reasoning effort also needs Hermes **0.21.4 or newer**, and `hermes plugins config` / Desktop **Settings → Plugins** require **0.21.6 or newer**. On older versions, those newer host features stay inactive.
+- **Network access** to the Hermes plugin catalog (or `github.com/bgrablin/hermes-switchyard` for source installs). The repository is public, so no token is needed. Never put a token in a Git URL.
 - **One Jev API key:** either `TYPESAFE_API_KEY` (direct TypeSafe) or `OPENROUTER_API_KEY` (OpenRouter), with enough credit on that account.
 - **For browser goals:** a Chromium-family browser (Chrome, Chromium, or Edge). **For desktop apps:** Hermes' Cua Driver-backed `computer_use` tool on Windows, macOS, or Linux.
 - **For contributors only:** Python 3.11+ to run the repository's offline checks.
@@ -22,20 +22,29 @@ You need:
 
 ## Step 1: Install and enable
 
-The safest path installs first, then enables without allowing the plugin to override Hermes' built-in tools:
+Install and enable from the reviewed Hermes catalog:
+
+```text
+hermes plugins install hermes-switchyard --enable
+```
+
+Or use the Desktop one-click link: `hermes://plugin/install?catalog=hermes-switchyard` (installs the latest reviewed catalog release; newer changes on `main` arrive on the next catalog update). To inspect before enabling, install disabled first, then enable without allowing built-in tool overrides:
+
+```text
+hermes plugins install hermes-switchyard --no-enable
+hermes plugins enable hermes-switchyard --no-allow-tool-override
+```
+
+To install directly from the public GitHub repository instead (or pin an exact reviewed commit):
 
 ```text
 hermes plugins install bgrablin/hermes-switchyard --no-enable
 hermes plugins enable hermes-switchyard --no-allow-tool-override
+# or pin an exact commit SHA:
+hermes plugins install bgrablin/hermes-switchyard --ref <SHA> --enable
 ```
 
-If you prefer one command:
-
-```text
-hermes plugins install bgrablin/hermes-switchyard --enable
-```
-
-Hermes security-scans the source during install. If the scan blocks the install, read the findings. Don't use `--force` just to get past it.
+Hermes security-scans GitHub source installs first. If the scan blocks the install, read the findings. Don't use `--force` just to get past it.
 
 Installation does not ask for a key, because either provider works. You'll add one next.
 
@@ -51,7 +60,11 @@ hermes switchyard setup --provider typesafe
 hermes switchyard setup --provider openrouter
 ```
 
+On Hermes 0.21.6+, you can also save `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` in Desktop **Settings → Plugins** or `hermes plugins config hermes-switchyard` (both write to your profile `.env`, never `config.yaml`). When you set a key outside `setup`, also run `hermes switchyard ensure-toolsets` and start a fresh session (and restart any running gateway).
+
 Setup also runs `hermes switchyard ensure-toolsets`, which adds the `computer_use` and `hermes_switchyard` toolsets to your CLI toolset list (`platform_toolsets.cli`) without enabling anything else. If Hermes' coding focus mode (`agent.coding_context: focus`) is active, it takes precedence for sessions started without `-t`. In that case, pin the toolsets with `-t`, or leave focus mode, and confirm with `hermes switchyard status --json` (it reports `source: coding_posture`).
+
+If another installed plugin (such as `nvidia-switchyard`) also claims `hermes switchyard`, run `hermes hermes-switchyard <subcommand>` instead (for example `hermes hermes-switchyard status --json` or `hermes hermes-switchyard setup --provider typesafe`).
 
 Never put a key in `hermes auth add`, a command argument, a URL, a test fixture, a repository file, or an issue report.
 

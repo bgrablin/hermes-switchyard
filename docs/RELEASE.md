@@ -58,15 +58,21 @@ The repository owner decides whether a candidate is ready for publication. That 
 
 ## Installation choices
 
-The normal install command downloads the plugin from this public GitHub repository. No GitHub login or token is required:
+The normal install command uses the reviewed Hermes catalog entry (pinned to a human-reviewed exact commit). No GitHub login or token is required:
+
+```text
+hermes plugins install hermes-switchyard --enable
+```
+
+Desktop users can also install from the one-click link: `hermes://plugin/install?catalog=hermes-switchyard`. To inspect before enabling, use `--no-enable`, then run `hermes plugins list` and `hermes plugins enable hermes-switchyard --no-allow-tool-override`.
+
+To install directly from this public GitHub repository instead (for example before a new commit enters the catalog):
 
 ```text
 hermes plugins install bgrablin/hermes-switchyard --enable
 ```
 
-The `--enable` form installs and enables in one step. Do not put a token in a URL, command, or issue report. To inspect first, use `--no-enable`, then run `hermes plugins list` and `hermes plugins enable hermes-switchyard`.
-
-For a reproducible install, first verify that the current checkout is the reviewed release commit, then use its exact SHA:
+For a reproducible source install from a reviewed commit, first verify the current checkout, then pass its exact SHA:
 
 ```text
 RELEASE_SHA="$(git rev-parse --verify HEAD)"
@@ -74,9 +80,7 @@ git cat-file -e "$RELEASE_SHA^{commit}"
 hermes plugins install bgrablin/hermes-switchyard --ref "$RELEASE_SHA" --enable
 ```
 
-This uses a commit SHA, not a moving branch or tag. The plugin ID is `hermes-switchyard` for enable, disable, list, update, and configuration commands.
-
-The catalog name form is for a future catalog admission. Until admission, use the repository form above.
+This uses a commit SHA, not a moving branch or tag. Do not put a token in a URL, command, or issue report. The plugin ID is `hermes-switchyard` for enable, disable, list, update, and configuration commands (`hermes plugins config hermes-switchyard`).
 
 ## OpenRouter and Jev access
 

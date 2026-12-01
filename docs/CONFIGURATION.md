@@ -42,7 +42,7 @@ An empty string (`""`) or empty list (`[]`) means "nothing configured." The defa
 | `api_endpoint` | `https://openrouter.ai/api/alpha/decisions` | The Jev endpoint. Only the fixed TypeSafe (`https://api.typesafe.ai/v1/systemone`) and OpenRouter endpoints are accepted; anything else is refused. |
 | `jev_model` | `""` | Jev model alias. Leave empty to use the provider default: `jev-latest` on TypeSafe, `typesafe/jev-1.13` on OpenRouter (frozen evaluated baseline). OpenRouter also accepts `typesafe/jev-1.14` or `typesafe/jev-1.14-20261014` when set explicitly; also set `jev_provider` to `openrouter` if a TypeSafe key is saved, since `auto` with a TypeSafe key rejects `typesafe/...` slugs. |
 
-API keys are **not** settings. Save them with `hermes switchyard setup --provider typesafe` (or `openrouter`), which uses a masked prompt.
+API keys are **not** stored in `config.yaml`. Save `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` to your profile `.env` with `hermes switchyard setup --provider typesafe` (or `openrouter`), or on Hermes 0.21.6+ via `hermes plugins config hermes-switchyard` (`typesafe_api_key` / `openrouter_api_key`) or Desktop **Settings → Plugins** (all use masked inputs). When you save a key via `hermes plugins config` or Desktop instead of `setup`, also run `hermes switchyard ensure-toolsets` and start a fresh session (and restart any running gateway).
 
 ## Adaptive reasoning effort
 

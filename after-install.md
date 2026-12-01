@@ -1,91 +1,35 @@
-# Hermes Switchyard is installed. Two steps to finish
+# Hermes Switchyard is installed
 
-1. Save one Jev provider key. You type it into a masked prompt:
+1. **Save one Jev key** (masked prompt — never put keys in args, URLs, or chat):
 
+   ```text
    hermes switchyard setup --provider typesafe
-   or
-   hermes switchyard setup --provider openrouter
+   # or: hermes switchyard setup --provider openrouter
+   ```
 
-   Never put a key in a command argument, URL, or chat. Setup also turns on
-   the `computer_use` and `hermes_switchyard` toolsets for you (it runs
-   `hermes switchyard ensure-toolsets`). If Hermes' coding focus mode is on,
-   it overrides that list. Pin `-t computer_use,hermes_switchyard` instead,
-   and confirm with `hermes switchyard status --json`.
+   Setup also runs `hermes switchyard ensure-toolsets` for `computer_use` and `hermes_switchyard` (coding focus mode overrides that; pin `-t computer_use,hermes_switchyard`). On Hermes 0.21.6+, you can also save a key in Desktop **Settings → Plugins** or `hermes plugins config hermes-switchyard`, then run `hermes switchyard ensure-toolsets`.
 
-2. Start a fresh Hermes session. If you use the messaging gateway, restart it:
+2. **Start a fresh Hermes session** (and run `hermes gateway restart` if using the gateway).
 
-   hermes gateway restart
+## Defaults and privacy
 
-That's it. No other configuration is needed.
+- **On by default:** adaptive reasoning effort (`/reasoning` stays your cap; needs Hermes 0.21.4+), automatic skill routing (`hosted_sanitized` + `load`), and 7 Jev tools (`jev_model_route` only recommends).
+- **What goes to Jev:** a bounded, secret-scrubbed excerpt of your **current message** only (up to 1,200 chars for effort; up to 4,000 chars plus skill names for routing; descriptions/excerpts require opt-in `automatic_skill_hosted_detail`). Explicit Jev tools run no local scan. Public or sanitized inputs only; Hermes owns data classification.
+- **Opt out anytime:**
 
-## What is now on
-
-- Adaptive reasoning effort: easy turns may go out at lower effort.
-  Your `/reasoning` level is always the cap. On turns where Switchyard decides
-  something, a short `Reasoning: …` line under the reply shows what was sent. This needs Hermes 0.21.4 or newer.
-- Automatic skill routing: Switchyard may pick and load one matching skill
-  per turn.
-- Seven Jev tools the model can call, including `jev_computer_use`.
-
-`jev_model_route` only recommends a model. It never switches it.
-
-## What gets sent to Jev
-
-Both automatic features may send a bounded, secret-scrubbed excerpt of your
-current message (never history, memory, tool output, or files) to your Jev
-provider. Skill routing also sends your skill names. If you opt in with
-`automatic_skill_hosted_detail`, it can also send short descriptions or
-`SKILL.md` excerpts for a few finalists. Only use them with public or sanitized content. Hermes, not this
-plugin, is responsible for classifying your data.
-
-Keep skill routing on your machine:
-
-    hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_routing_mode local_only
-
-Suggest skills without loading them:
-
-    hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_consumer_mode advisory
-
-Stop hosted skill routing only (tool calls are unaffected):
-
-    hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_public_or_sanitized_data_ack false
-
-Stop adaptive effort (this also stops sending message text for it):
-
-    hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort false
-
-Refuse all Jev tool calls. This also stops adaptive effort from sending
-message text. The setting `public_or_sanitized_data_ack` is on by default:
-
-    hermes config set plugins.entries.hermes-switchyard.settings.public_or_sanitized_data_ack false
-
-Even with acknowledgement on, automatic routing runs a local scan that keeps
-restricted or marked content local when Hermes supplies no policy for the turn.
-Text Hermes explicitly authorizes skips that scan. A host policy that denies
-hosting, or that is malformed, always wins. Explicit Jev tools get no scan,
-only the acknowledgement check, so their inputs must already be safe to send.
+  ```text
+  # keep automatic skill routing local (no hosted Jev calls):
+  hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_routing_mode local_only
+  # suggest skills without auto-loading (suppresses hosted routing):
+  hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_consumer_mode advisory
+  # stop adaptive effort (sends no message text for effort decisions):
+  hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort false
+  # refuse all explicit Jev tool calls and adaptive-effort message egress:
+  hermes config set plugins.entries.hermes-switchyard.settings.public_or_sanitized_data_ack false
+  ```
 
 ## Handy commands
 
-    /switchyard effort status | pin | auto     inspect or change effort for this session
-    hermes switchyard status --json            what a fresh session will see (no network)
-    hermes switchyard status --json --toolsets "computer_use,terminal"
-                                               the same, for an explicit toolset pin
-    hermes switchyard ensure-toolsets          re-enable the two toolsets if tools are missing
-
-## Good to know
-
-- Plugin Doctor checks registration only. Use `status` to see whether a session
-  can actually call the tools.
-- On Windows PowerShell, quote toolset pins:
-  hermes -t "computer_use,hermes_switchyard" chat
-- `jev_computer_use` uses a local Chromium-family browser for public web goals.
-  Desktop apps need Hermes' own `computer_use` (Cua Driver).
-- If Hermes falls back to its native `computer_use`, that is not a Switchyard
-  run. If `jev_computer_use` is missing from the session, fix the toolsets first.
-
-Show this guide again anytime:
-
-    hermes switchyard guide
-
-Full documentation: README.md and docs/README.md in the plugin folder.
+- `hermes switchyard status --json` — local readiness (if another plugin claims `switchyard`, use `hermes hermes-switchyard ...`)
+- `/switchyard effort status | pin | auto` — inspect or pin session effort
+- `hermes switchyard guide` — show this guide again (`README.md`, `docs/SETUP.md`, `docs/README.md` in the plugin folder)
