@@ -166,6 +166,39 @@ class OpenRouterModelAliasTests(unittest.TestCase):
         self.assertEqual(seen_payloads[0]["provider"], {"allow_fallbacks": False})
         self.assertEqual(result["model"], "typesafe/jev-1.14-20261014")
 
+    def test_decide_rejects_cross_version_resolved_model(self):
+        def fake_transport(_payload):
+            return {
+                "model": "typesafe/jev-1.14-20261014",
+                "answers": {
+                    "route": {
+                        "choice": "docs",
+                        "probabilities": {"docs": 0.9, "code": 0.1},
+                        "confidence": 0.9,
+                    }
+                },
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.0001},
+            }
+
+        decider = client.DecisionClient(
+            api_key="fixture-key",
+            endpoint=client.DEFAULT_ENDPOINT,
+            model="typesafe/jev-1.13",
+            transport=fake_transport,
+        )
+        with self.assertRaisesRegex(ValueError, "different allowed alias"):
+            decider.decide(
+                {"task": "Synthetic route check", "data_class": "public_synthetic"},
+                {
+                    "route": {
+                        "type": "choice",
+                        "criteria": {"docs": "Documentation task", "code": "Coding task"},
+                        "instructions": "Pick one.",
+                    }
+                },
+                public_or_sanitized_data_ack=True,
+            )
+
     def test_resolution_table_invariants(self):
         self.assertTrue(client.OPENROUTER_MODELS.isdisjoint(client.TYPESAFE_MODELS))
         for endpoint, table in client._RESOLUTIONS.items():
