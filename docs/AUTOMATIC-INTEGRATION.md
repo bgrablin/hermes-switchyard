@@ -151,12 +151,12 @@ When hosting is authorized, the platform policy allows the turn, and `automatic_
 
 By default:
 
-1. **Shortlist.** For large catalogs, a confidence-bounded `local_prefilter_shortlist` may trim the list when the score cutoff is clear. Otherwise, the whole catalog is split into bounded **stage-one** partitions.
+1. **Shortlist.** For catalogs larger than one direct hosted request (more than 255 skills with `names` detail, or more than 200 with `descriptions` or `excerpt`), a confidence-bounded `local_prefilter_shortlist` may trim the list to at least `min(16, shortlist_size)` candidates (padded by local rank) when the score cutoff is clear. Smaller catalogs pass through in full because shortlisting saves zero requests (shortlist bypass counts options, not byte size); the 16-candidate floor is a local policy value measured only on synthetic fixtures, not calibrated on live traffic. Otherwise, the whole catalog is split into bounded **stage-one** partitions.
 2. **Recheck.** The top finalists (`automatic_skill_recheck_top_k`) are rechecked in **stage two**.
 
-Only names are sent by default. Setting `automatic_skill_hosted_detail` to `descriptions` or `excerpt` sends screened, bounded detail for stage-two finalists. History and full skill bodies are never sent.
+Only names are sent by default. Setting `automatic_skill_hosted_detail` to `descriptions` (or `excerpt`) sends screened, bounded detail for stage-two finalists and runs the stage-two recheck on mid-size catalogs. History and full skill bodies are never sent.
 
-Turning two-stage off restores the older single fan-out. The provider's 255-option limit per question is not a catalog limit. Receipts record which shortlist policy ran.
+Turning two-stage off restores the older single fan-out. The provider's 255-option limit per question is not a catalog limit. Receipts record which shortlist policy ran, `hosted_gate` scores and closed-set gate reasons (`choice_confidence_below_threshold`, `needs_skill_below_threshold`, `winning_probability_below_threshold`, `hosted_none_option`, `needs_skill_early_stop`, `no_stage1_candidate`, `no_partition_candidate`), and up to 32 `offered_names` when a shortlist trim occurred.
 
 Automatic results expose redacted `routing_status` and `routing_reason` metadata. They never expose:
 

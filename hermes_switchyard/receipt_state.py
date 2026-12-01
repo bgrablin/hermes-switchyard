@@ -61,10 +61,40 @@ HOSTED_ERROR_DETAILS = frozenset({
     "host_cancelled", "late_result_discarded", "ack_required", "unknown",
 })
 # Optional so receipts written by older versions remain readable.
-# Optional fields. ``bypass_reason`` names why a hosted call was not needed
-# (for example ``trivial_turn``); ``input_chars`` is the redacted task length
-# that crossed the hosted boundary. Older receipts omit both.
-OPTIONAL_RECEIPT_FIELDS = frozenset({"hosted_error_detail", "bypass_reason", "input_chars"})
+# ``bypass_reason`` names why a hosted call was not needed (for example
+# ``trivial_turn``); ``input_chars`` is the redacted task length that crossed
+# the hosted boundary; ``hosted_gate`` preserves Jev gate scores/sub-reasons;
+# ``offered_names`` retains up to MAX_OFFERED_NAMES shortlisted candidates when
+# the catalog was trimmed. Older receipts omit these fields.
+OPTIONAL_RECEIPT_FIELDS = frozenset({
+    "hosted_error_detail",
+    "bypass_reason",
+    "input_chars",
+    "hosted_gate",
+    "offered_names",
+})
+HOSTED_GATE_REASONS = frozenset(
+    {
+        "choice_confidence_below_threshold",
+        "needs_skill_below_threshold",
+        "winning_probability_below_threshold",
+        "hosted_none_option",
+        "needs_skill_early_stop",
+        "no_stage1_candidate",
+        "no_partition_candidate",
+    }
+)
+HOSTED_GATE_FIELDS = frozenset(
+    {
+        "reasons",
+        "top_candidate",
+        "confidence",
+        "needs_skill",
+        "winning_probability",
+        "runner_up_probability",
+    }
+)
+MAX_OFFERED_NAMES = 32
 BYPASS_REASONS = frozenset({"trivial_turn", "light_no_skill", "local_confident", "local_no_skill_gate", "cache_hit"})
 HOSTED_SKIP_REASONS = frozenset(
     {
@@ -682,6 +712,66 @@ def _finite(value: Any) -> bool:
         return False
 
 
+def unit_probability(value: Any) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        numeric = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(numeric) or not 0.0 <= numeric <= 1.0:
+        return None
+    return numeric
+
+
+_unit_probability = unit_probability
+
+
+def normalize_hosted_gate(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or set(value) != HOSTED_GATE_FIELDS:
+        return None
+    reasons = value.get("reasons")
+    if (
+        not isinstance(reasons, list)
+        or len(reasons) > len(HOSTED_GATE_REASONS)
+        or any(type(item) is not str or item not in HOSTED_GATE_REASONS for item in reasons)
+        or len(set(reasons)) != len(reasons)
+    ):
+        return None
+    top_candidate = value.get("top_candidate")
+    if top_candidate is not None and safe_identifier(top_candidate) is None:
+        return None
+    normalized: dict[str, Any] = {
+        "reasons": list(reasons),
+        "top_candidate": top_candidate,
+    }
+    for key in ("confidence", "needs_skill", "winning_probability", "runner_up_probability"):
+        raw = value.get(key)
+        if raw is None:
+            normalized[key] = None
+        else:
+            parsed = unit_probability(raw)
+            if parsed is None:
+                return None
+            normalized[key] = parsed
+    return normalized
+
+
+_normalize_hosted_gate = normalize_hosted_gate
+
+
+def _normalize_offered_names(value: Any) -> list[str] | None:
+    if (
+        not isinstance(value, list)
+        or not value
+        or len(value) > MAX_OFFERED_NAMES
+        or any(safe_identifier(item) is None for item in value)
+        or len(set(value)) != len(value)
+    ):
+        return None
+    return list(value)
+
+
 def normalize_receipt(receipt: Any) -> dict[str, Any] | None:
     """Return a receipt valid by construction, or None when malformed.
 
@@ -738,6 +828,16 @@ def normalize_receipt(receipt: Any) -> dict[str, Any] | None:
         receipt["delivery_status"] = delivery_status
         receipt["adoption_status"] = adoption_status
         receipt["outcome_status"] = "unverified"
+    if "hosted_gate" in receipt and receipt["hosted_gate"] is not None:
+        normalized_gate = normalize_hosted_gate(receipt["hosted_gate"])
+        if normalized_gate is None:
+            return None
+        receipt["hosted_gate"] = normalized_gate
+    if "offered_names" in receipt and receipt["offered_names"] is not None:
+        normalized_offered = _normalize_offered_names(receipt["offered_names"])
+        if normalized_offered is None:
+            return None
+        receipt["offered_names"] = normalized_offered
     receipt["verified"] = False
     return receipt
 
@@ -836,6 +936,13 @@ def validate_receipt(receipt: Any) -> bool:
             return False
         if receipt["input_chars"] > 0 and not receipt["hosted_attempted"]:
             return False
+    if "hosted_gate" in receipt:
+        gate = receipt["hosted_gate"]
+        if gate is not None:
+            if not receipt["hosted_attempted"] or receipt["hosted_error"] is not None:
+                return False
+            if normalize_hosted_gate(gate) is None:
+                return False
     abstention_reason = receipt["abstention_reason"]
     if abstention_reason is not None and safe_reason(abstention_reason) is None:
         return False
@@ -845,6 +952,16 @@ def validate_receipt(receipt: Any) -> bool:
     for key in ("request_count", "candidate_count", "offered_count", "excluded_count"):
         if type(receipt[key]) is not int or receipt[key] < 0:
             return False
+    if "offered_names" in receipt:
+        offered_names = receipt["offered_names"]
+        if offered_names is not None:
+            if (
+                receipt["shortlist_policy"] != "local_prefilter_shortlist"
+                or receipt["excluded_count"] <= 0
+                or _normalize_offered_names(offered_names) is None
+                or len(offered_names) > receipt["offered_count"]
+            ):
+                return False
     for key in ("latency_ms", "total_latency_ms"):
         if not _finite(receipt[key]):
             return False
