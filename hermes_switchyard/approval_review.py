@@ -31,7 +31,13 @@ from collections import Counter
 from types import SimpleNamespace
 from typing import Any
 
-from .client import DecisionClient, DEFAULT_ENDPOINT, request_budget_scope
+from .client import (
+    DEFAULT_ENDPOINT,
+    EXPECTED_MODEL,
+    OPENROUTER_MODELS,
+    DecisionClient,
+    request_budget_scope,
+)
 from .egress_redaction import redact_for_jev
 from .retrieved_screen import screen_text
 from .routing import _choice_metrics, _noul_score
@@ -1769,14 +1775,14 @@ class ApprovalClient:
         self,
         *,
         messages=None,
-        model="typesafe/jev-1.13",
+        model=EXPECTED_MODEL,
         stream=False,
         timeout=None,
         **_,
     ):
         if self.enabled() is not True:
             raise ValueError("smart approval provider disabled")
-        if model not in {"typesafe/jev-1.13", "typesafe/jev-1.13-20260917"}:
+        if model not in OPENROUTER_MODELS:
             raise ValueError("unsupported approval model")
         if (
             stream
@@ -1872,7 +1878,7 @@ def register_approval_provider(enabled):
             description="Typed Jev command review only",
             env_vars=("OPENROUTER_API_KEY",),
             base_url=DEFAULT_ENDPOINT,
-            fallback_models=("typesafe/jev-1.13",),
+            fallback_models=(EXPECTED_MODEL,),
             supports_health_check=False,
             supports_model_listing=False,
             supports_vision=False,

@@ -16,6 +16,7 @@ import urllib.request
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from collections.abc import Callable
+from types import MappingProxyType
 from typing import Any, cast
 
 from . import receipt_state
@@ -30,10 +31,44 @@ OPENROUTER_APP_HEADERS = {
     "X-OpenRouter-Title": "Hermes-Switchyard",
     "X-OpenRouter-Categories": "personal-agent,cli-agent",
 }
-OPENROUTER_MODELS = frozenset({"typesafe/jev-1.13", "typesafe/jev-1.13-20260917"})
-TYPESAFE_MODELS = frozenset({"jev-latest", "jev-1.13", "jev-1.13.0", "jev-1.14", "jev-1.14.0"})
+# OpenRouter requested alias -> resolved slugs the provider may report for it.
+# A version alias may resolve to itself or to its own dated checkpoint.
+# A dated checkpoint resolves only to itself. Nothing resolves across versions.
+_OPENROUTER_RESOLUTIONS = MappingProxyType(
+    {
+        "typesafe/jev-1.13": frozenset(
+            {"typesafe/jev-1.13", "typesafe/jev-1.13-20260917"}
+        ),
+        "typesafe/jev-1.13-20260917": frozenset({"typesafe/jev-1.13-20260917"}),
+        "typesafe/jev-1.14": frozenset(
+            {"typesafe/jev-1.14", "typesafe/jev-1.14-20261014"}
+        ),
+        "typesafe/jev-1.14-20261014": frozenset({"typesafe/jev-1.14-20261014"}),
+    }
+)
+# TypeSafe: jev-latest may resolve to any admitted concrete TypeSafe slug;
+# concrete pins resolve only to themselves.
+_TYPESAFE_CONCRETE = frozenset({"jev-1.13", "jev-1.13.0", "jev-1.14", "jev-1.14.0"})
+_TYPESAFE_RESOLUTIONS = MappingProxyType(
+    {
+        "jev-latest": _TYPESAFE_CONCRETE | {"jev-latest"},
+        **{slug: frozenset({slug}) for slug in _TYPESAFE_CONCRETE},
+    }
+)
+_RESOLUTIONS = MappingProxyType(
+    {
+        DEFAULT_ENDPOINT: _OPENROUTER_RESOLUTIONS,
+        TYPESAFE_ENDPOINT: _TYPESAFE_RESOLUTIONS,
+    }
+)
+OPENROUTER_MODELS = frozenset(_OPENROUTER_RESOLUTIONS)
+TYPESAFE_MODELS = frozenset(_TYPESAFE_RESOLUTIONS)
 ALLOWED_ENDPOINTS = frozenset({DEFAULT_ENDPOINT, TYPESAFE_ENDPOINT})
 ALLOWED_MODELS = OPENROUTER_MODELS | TYPESAFE_MODELS
+# Default OpenRouter alias, held at the frozen baseline measured by
+# evaluation/evaluate.py and docs/BENCHMARKS.md (not necessarily the newest
+# admitted model). Newer OpenRouter aliases such as typesafe/jev-1.14 are
+# opt-in through jev_model until a frozen comparison justifies moving it.
 EXPECTED_MODEL = "typesafe/jev-1.13"
 MAX_QUESTIONS_PER_REQUEST = 255
 MAX_REQUEST_BYTES = 96_000
@@ -471,7 +506,12 @@ class DecisionClient:
         if endpoint not in ALLOWED_ENDPOINTS:
             raise ValueError("Jev endpoint is not an evidence-backed fixed endpoint")
         if not _valid_model_slug(model, endpoint):
-            raise ValueError("Jev model is not an evidence-backed allowed alias for this endpoint")
+            endpoint_label = "OpenRouter" if endpoint == DEFAULT_ENDPOINT else "TypeSafe"
+            allowed = ", ".join(sorted(_RESOLUTIONS[endpoint]))
+            raise ValueError(
+                f"Jev model is not an allowed alias for the {endpoint_label} endpoint; "
+                f"allowed: {allowed}"
+            )
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be a finite positive number")
         if (
@@ -839,13 +879,7 @@ class DecisionClient:
     def _validate_resolved_model(self, resolved: Any) -> str:
         if not _valid_model_slug(resolved, self.endpoint):
             raise ValueError("Jev provider resolved a model outside the allowed aliases")
-        # Aliases may resolve to a dated/concrete release, but an explicitly
-        # pinned model must resolve exactly to that model.
-        if self.endpoint == DEFAULT_ENDPOINT and self.model == EXPECTED_MODEL and resolved in OPENROUTER_MODELS:
-            return resolved
-        if self.endpoint == TYPESAFE_ENDPOINT and self.model == "jev-latest" and resolved in TYPESAFE_MODELS:
-            return resolved
-        if resolved != self.model:
+        if resolved not in _RESOLUTIONS[self.endpoint][self.model]:
             raise ValueError("Jev provider resolved a different allowed alias")
         return resolved
 

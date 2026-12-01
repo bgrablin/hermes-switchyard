@@ -40,7 +40,7 @@ An empty string (`""`) or empty list (`[]`) means "nothing configured." The defa
 | --- | --- | --- |
 | `jev_provider` | `auto` | Which provider to call. `auto` uses TypeSafe when a TypeSafe key exists, otherwise OpenRouter. You can also set `typesafe` or `openrouter`. |
 | `api_endpoint` | `https://openrouter.ai/api/alpha/decisions` | The Jev endpoint. Only the fixed TypeSafe (`https://api.typesafe.ai/v1/systemone`) and OpenRouter endpoints are accepted; anything else is refused. |
-| `jev_model` | `""` | Jev model alias. Leave empty to use the provider default: `jev-latest` on TypeSafe, `typesafe/jev-1.13` on OpenRouter. |
+| `jev_model` | `""` | Jev model alias. Leave empty to use the provider default: `jev-latest` on TypeSafe, `typesafe/jev-1.13` on OpenRouter (frozen evaluated baseline). OpenRouter also accepts `typesafe/jev-1.14` or `typesafe/jev-1.14-20261014` when set explicitly; also set `jev_provider` to `openrouter` if a TypeSafe key is saved, since `auto` with a TypeSafe key rejects `typesafe/...` slugs. |
 
 API keys are **not** settings. Save them with `hermes switchyard setup --provider typesafe` (or `openrouter`), which uses a masked prompt.
 

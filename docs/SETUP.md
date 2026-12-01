@@ -178,7 +178,7 @@ With the default `jev_provider: auto`, TypeSafe is preferred when its key exists
 hermes config set plugins.entries.hermes-switchyard.settings.jev_provider auto
 ```
 
-Leave `jev_model` empty to get each provider's default: `jev-latest` on TypeSafe, `typesafe/jev-1.13` on OpenRouter. If an older setup pinned the TypeSafe-only alias while using `auto`, clear it:
+Leave `jev_model` empty to get each provider's default: `jev-latest` on TypeSafe, and `typesafe/jev-1.13` on OpenRouter (held at the frozen baseline measured in [the benchmark notes](BENCHMARKS.md)). OpenRouter also accepts `typesafe/jev-1.14` (or `typesafe/jev-1.14-20261014`) when set explicitly; if you also have a `TYPESAFE_API_KEY` saved, set `jev_provider` to `openrouter` alongside a `typesafe/...` model because `auto` prefers TypeSafe and rejects OpenRouter slugs. If an older setup pinned the TypeSafe-only alias while using `auto`, clear it:
 
 ```text
 hermes config unset plugins.entries.hermes-switchyard.settings.jev_model
