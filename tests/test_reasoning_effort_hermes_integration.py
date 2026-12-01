@@ -1,6 +1,7 @@
 """Exercise the installed Hermes middleware and SDK wire shape in an isolated home."""
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import shutil
@@ -134,9 +135,11 @@ def _isolated_replay(plugin_dir: Path) -> None:
         )
 
     def codex(effort, session="s1", turn="t1", task=None):
+        sig_params = inspect.signature(_reasoning_fields).parameters
+        extra_flag = {"profile_reasoning": False} if "profile_reasoning" in sig_params else {"is_github_responses": False}
         fields = _reasoning_fields(
             model, {}, effort=effort, enabled=True, replay_encrypted_reasoning=False,
-            is_xai_responses=False, is_github_responses=False,
+            is_xai_responses=False, **extra_flag,
         )
         request = {"model": model, "input": "synthetic", **fields}
         middleware = apply_llm_request_middleware(
@@ -251,6 +254,45 @@ def _isolated_replay(plugin_dir: Path) -> None:
     )
     assert ordinary.payload["reasoning_effort"] == "minimal"
     assert len(fake.calls) == calls_before
+
+    # #220: OpenRouter reasoning-mandatory Claude routes send effort on top-level verbosity and omit reasoning.
+    or_claude_wire = []
+
+    def capture_or_claude(request):
+        or_claude_wire.append(json.loads(request.content))
+        return httpx.Response(200, json={"id": "chat_or_claude_synthetic", "object": "chat.completion",
+                                          "created": 0, "model": "anthropic/claude-opus-5.5", "choices": []})
+
+    begin_turn("or-claude-triv", "t1", text="hi")
+    or_triv = apply_llm_request_middleware(
+        {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}],
+         "verbosity": "high", "extra_body": {"session_id": "synthetic-or"}},
+        provider="openrouter", model="anthropic/claude-opus-5.5", api_mode="chat_completions",
+        session_id="or-claude-triv", task_id="or-claude-triv", turn_id="t1",
+    )
+    assert or_triv.changed and or_triv.payload["verbosity"] == "low"
+    assert len(fake.calls) == calls_before, "openrouter_claude_trivial_called_jev"
+
+    begin_turn("or-claude", "t1", text=task_text)
+    or_request = {
+        "model": "anthropic/claude-opus-5.5",
+        "messages": [{"role": "user", "content": "synthetic"}],
+        "verbosity": "high",
+        "extra_body": {"session_id": "synthetic-or"},
+    }
+    or_adapted = apply_llm_request_middleware(
+        or_request, provider="openrouter", model="anthropic/claude-opus-5.5", api_mode="chat_completions",
+        session_id="or-claude", task_id="or-claude", turn_id="t1",
+    )
+    assert or_adapted.changed and or_adapted.payload["verbosity"] == "low"
+    assert or_request["verbosity"] == "high", "original_openrouter_request_mutated"
+    with openai.OpenAI(api_key="test-key", base_url="https://example.invalid/v1",
+                       http_client=httpx.Client(transport=httpx.MockTransport(capture_or_claude))) as client:
+        client.chat.completions.create(**or_adapted.payload)
+    assert or_claude_wire[0]["verbosity"] == "low"
+    assert or_claude_wire[0]["session_id"] == "synthetic-or"
+    for forbidden in ("reasoning", "reasoning_effort", "reasoning_config"):
+        assert forbidden not in or_claude_wire[0], f"unexpected_{forbidden}_on_openrouter_claude"
 
     # Native Anthropic request: the real host composes the memory/plugin sidecar into the user
     # content and converts an OpenAI tool message into a tool_result user block. Jev must see
@@ -561,8 +603,8 @@ class InstalledHermesEffortIntegrationTests(unittest.TestCase):
             }, "unexpected_child_receipt_fields")
             self.assertTrue(proof.get("codex_wire_effort") == "low", "codex_wire_effort_mismatch")
             self.assertTrue(proof.get("anthropic_wire_effort") == "low", "anthropic_wire_effort_mismatch")
-            # Codex first turn, the /reasoning medium re-decision, and the Anthropic turn.
-            self.assertTrue(proof.get("jev_calls") == 3, "jev_calls_mismatch")
+            # Codex first turn, the /reasoning medium re-decision, the OpenRouter mandatory-Claude turn, and the Anthropic turn.
+            self.assertTrue(proof.get("jev_calls") == 4, "jev_calls_mismatch")
             self.assertIs(proof.get("command_registered"), True)
 
 
