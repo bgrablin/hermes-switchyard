@@ -43,7 +43,7 @@ Some things Switchyard deliberately does **not** do: it never switches your main
 
    Or use the Desktop one-click link: `hermes://plugin/install?catalog=hermes-switchyard` (installs the latest reviewed catalog release; newer changes on `main` arrive on the next catalog update). To inspect before enabling, run `hermes plugins install hermes-switchyard --no-enable` and then `hermes plugins enable hermes-switchyard --no-allow-tool-override`.
 
-   To install directly from the public GitHub repository instead (for example an exact reviewed commit):
+   To install directly from the public GitHub repository instead (for example an exact reviewed commit, or if you need the `hermes hermes-switchyard` CLI alias before the next catalog update):
 
    ```text
    hermes plugins install bgrablin/hermes-switchyard --no-enable
@@ -170,7 +170,7 @@ The complete list of what Switchyard adds to Hermes:
 | Tools (7) | `jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, `jev_session_search_rerank`, `jev_computer_use` | Callable when the matching toolset is selected (see [Toolsets](#toolsets-and-session-exposure)) |
 | Hooks (7) | `pre_llm_call` (skill routing and effort capture), `post_llm_call` (clears capture), `post_tool_call` (reconsiders effort, notes skill re-fetches), `transform_llm_output` (receipt line), `post_api_request` (token counts); optional `pre_tool_call` (requests approval) and `transform_tool_result` (output handling and stuck advice) | First five on after install; new tool hooks opt-in |
 | Middleware (1) | `llm_request` sets the reasoning effort for each request | On when your Hermes version supports it (0.21.4+) |
-| CLI | `hermes switchyard setup`, `status`, `test`, `receipt`, `stats`, `guide`, `ensure-toolsets` (alias: `hermes hermes-switchyard ...` if another plugin claims `switchyard`) | Run when you want |
+| CLI | `hermes switchyard setup`, `status`, `test`, `receipt`, `stats`, `guide`, `ensure-toolsets` (alias: `hermes hermes-switchyard ...` if another plugin claims `switchyard`; source install until the next catalog update) | Run when you want |
 | CLI (offline, new in 0.6.0) | `hermes switchyard lint-skills [--json]` flags ambiguous descriptions ([guide](docs/LINT-SKILLS.md)); `hermes switchyard scan-catalog PATH` reviews package/MCP content with hashes and coverage gaps ([guide](docs/FEATURE-EXPANSION.md)) | Explicit only; no network, no edits |
 | Local report (new in 0.6.0) | `hermes switchyard wow` and `/switchyard wow` summarize what Switchyard recorded locally ([guide](docs/WOW-LOCAL-REPORT.md)) | Last 7 days; read-only |
 
@@ -268,7 +268,7 @@ Start a fresh session after any change. On Hermes 0.21.6+, you can also edit set
 - In `auto` mode, the line only appears when Switchyard did something on that turn. Use `always` to also see it on pinned and pass-through turns where the sent level is known. Delegated, background, and unsupported-route turns stay quiet.
 - It can't appear if adaptive effort is disabled or your Hermes is older than 0.21.4.
 
-`/switchyard effort status` shows the current state. If another installed plugin (such as `nvidia-switchyard`) also registers `hermes switchyard`, run `hermes hermes-switchyard <subcommand>` instead. More status reasons, browser startup, and toolset pins: [setup guide](docs/SETUP.md).
+`/switchyard effort status` shows the current state. If another installed plugin (such as `nvidia-switchyard`) also registers `hermes switchyard`, run `hermes hermes-switchyard <subcommand>` instead (requires a release or GitHub source install containing the alias until the next catalog update). More status reasons, browser startup, and toolset pins: [setup guide](docs/SETUP.md).
 
 ## Uninstall and rollback
 

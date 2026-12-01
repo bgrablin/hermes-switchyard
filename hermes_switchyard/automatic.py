@@ -1530,7 +1530,9 @@ def _partial_accounting_metadata(partial: Any) -> dict[str, Any]:
     if not isinstance(partial, list) or not partial:
         return {}
     total_latency_ms = 0.0
-    total_usage: dict[str, float] = {}
+    total_usage: dict[str, float | None] = {}
+    has_any_usage = False
+    missing_cost = False
     request_count = 0
     last: Mapping[str, Any] | None = None
     for item in partial:
@@ -1564,22 +1566,21 @@ def _partial_accounting_metadata(partial: Any) -> dict[str, Any]:
         usage = item.get("total_usage")
         if not isinstance(usage, Mapping):
             usage = item.get("usage")
-        if isinstance(usage, Mapping):
-            for key, value in usage.items():
-                if (
-                    isinstance(key, str)
-                    and isinstance(value, (int, float))
-                    and not isinstance(value, bool)
-                    and math.isfinite(value)
-                ):
-                    total_usage[key] = total_usage.get(key, 0.0) + float(value)
+        parsed_usage = receipt_state.safe_usage(usage) if isinstance(usage, Mapping) else {}
+        if parsed_usage:
+            has_any_usage = True
+            receipt_state.merge_usage(total_usage, parsed_usage)
+        else:
+            missing_cost = True
     if request_count == 0 or last is None:
         return {}
+    if missing_cost and has_any_usage:
+        total_usage["cost"] = None
     metadata: dict[str, Any] = {
         "request_count": request_count,
         "total_latency_ms": total_latency_ms,
     }
-    if total_usage:
+    if has_any_usage:
         metadata["total_usage"] = total_usage
     for field in ("latency_ms", "model", "request_id", "usage"):
         value = last.get(field)

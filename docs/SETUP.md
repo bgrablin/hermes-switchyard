@@ -64,7 +64,7 @@ On Hermes 0.21.6+, you can also save `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` 
 
 Setup also runs `hermes switchyard ensure-toolsets`, which adds the `computer_use` and `hermes_switchyard` toolsets to your CLI toolset list (`platform_toolsets.cli`) without enabling anything else. If Hermes' coding focus mode (`agent.coding_context: focus`) is active, it takes precedence for sessions started without `-t`. In that case, pin the toolsets with `-t`, or leave focus mode, and confirm with `hermes switchyard status --json` (it reports `source: coding_posture`).
 
-If another installed plugin (such as `nvidia-switchyard`) also claims `hermes switchyard`, run `hermes hermes-switchyard <subcommand>` instead (for example `hermes hermes-switchyard status --json` or `hermes hermes-switchyard setup --provider typesafe`).
+If another installed plugin (such as `nvidia-switchyard`) also claims `hermes switchyard`, run `hermes hermes-switchyard <subcommand>` instead (for example `hermes hermes-switchyard status --json` or `hermes hermes-switchyard setup --provider typesafe`; if you installed the current catalog release before the next catalog update, install from the GitHub source above to get this alias).
 
 Never put a key in `hermes auth add`, a command argument, a URL, a test fixture, a repository file, or an issue report.
 
