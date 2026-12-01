@@ -26,7 +26,8 @@ RECEIPT_SOURCE_SHA_UNAVAILABLE = "unavailable"
 RECEIPT_VERSION_UNAVAILABLE = "unavailable"
 SOURCE_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
-SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+/-]{0,127}$")
+SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+/-]*$")
+MAX_TURN_ID_LENGTH = 256
 SAFE_REASON_PART_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 RECEIPT_TERMINAL_STATES = frozenset(
@@ -306,7 +307,7 @@ def plugin_identity(repo_dir: Path | str | None = None) -> dict[str, str]:
 
 def safe_identifier(value: Any, *, max_length: int = 128) -> str | None:
     """Keep only bounded ASCII identifiers suitable for diagnostic output."""
-    if type(value) is not str or len(value) > max_length:
+    if type(value) is not str or not value or max_length < 1 or len(value) > max_length:
         return None
     return value if SAFE_IDENTIFIER_RE.fullmatch(value) else None
 

@@ -457,6 +457,28 @@ class RefetchObservationTests(HermesHomeTestCase):
         self.assertEqual(stats["abstained_then_model_loaded_rate"], 1.0)
         self.assertEqual(stats["skill_refetched"], 0)
 
+    def test_local_150_char_turn_id_observes_refetch_and_abstention_load(self):
+        local_session = "local-" + "a" * 64
+        turn_load = f"{local_session}:{local_session}:01234567"
+        turn_abstain = f"{local_session}:{local_session}:89abcdef"
+        hook = _hook()
+        hook(user_message=TASK, session_id=local_session, turn_id=turn_load, task_id=local_session, platform="tui")
+        self._view(hook, SKILL, session=local_session, turn=turn_load)
+        hook(
+            user_message="Summarize the quarterly roadmap themes",
+            session_id=local_session, turn_id=turn_abstain, task_id=local_session, platform="tui",
+        )
+        self._view(hook, SKILL, session=local_session, turn=turn_abstain)
+        records = _history()
+        self.assertEqual([record["turn_id"] for record in records], [turn_load, turn_abstain])
+        self.assertEqual(records[0]["receipt"]["model_skill_views"], [SKILL])
+        self.assertIs(records[0]["receipt"]["skill_refetched"], True)
+        self.assertEqual(records[1]["receipt"]["model_skill_views"], [SKILL])
+        stats = receipt_history.compute_stats(records)
+        self.assertEqual(stats["skill_view_observed_turns"], 2)
+        self.assertEqual(stats["skill_refetched"], 1)
+        self.assertEqual(stats["abstained_then_model_loaded"], 1)
+
     def test_views_are_bounded(self):
         catalog = [{"name": f"skill-{index}", "description": "Synthetic"} for index in range(20)]
         hook = _hook(configured_candidates=CANDIDATES + catalog)

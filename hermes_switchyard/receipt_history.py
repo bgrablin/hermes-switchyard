@@ -74,7 +74,7 @@ def sanitize_session_id(value: Any) -> str | None:
 
 def sanitize_turn_id(value: Any) -> str | None:
     """Return a bounded ASCII turn identifier, otherwise None."""
-    return receipt_state.safe_identifier(value)
+    return receipt_state.safe_identifier(value, max_length=receipt_state.MAX_TURN_ID_LENGTH)
 
 
 def sanitize_platform(value: Any) -> str | None:

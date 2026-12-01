@@ -113,8 +113,16 @@ class _Isolated(unittest.TestCase):
 class SanitizerTests(unittest.TestCase):
     def test_identifiers(self):
         self.assertEqual(rh.sanitize_session_id("20260924_034047_ae311e"), "20260924_034047_ae311e")
-        for bad in ("", "has space", "a" * 200, "../../etc", None, 5, "x\ny", "caf\u00e9"):
+        for bad in ("", "has space", "a" * 129, "a" * 200, "../../etc", None, 5, "x\ny", "caf\u00e9"):
             self.assertIsNone(rh.sanitize_session_id(bad), bad)
+        self.assertIsNone(receipt_state.safe_identifier("a" * 129))
+        self.assertEqual(receipt_state.safe_identifier("a" * 129, max_length=256), "a" * 129)
+        local_session = "local-" + "a" * 64
+        local_turn = f"{local_session}:{local_session}:01234567"
+        self.assertEqual(len(local_turn), 150)
+        self.assertEqual(rh.sanitize_turn_id(local_turn), local_turn)
+        self.assertEqual(rh.sanitize_turn_id("t" * 256), "t" * 256)
+        self.assertIsNone(rh.sanitize_turn_id("t" * 257))
         self.assertIsNone(rh.sanitize_turn_id("turn with text"))
 
     def test_platform(self):
@@ -152,6 +160,21 @@ class HistoryStorageTests(_Isolated):
         self.assertEqual([(r["session_id"], r["turn_id"]) for r in last], [("s2", "t1"), ("s1", "t2")])
         self.assertEqual(rh.last_receipts(0, data_dir=self.data), [])
         self.assertEqual(len(rh.read_history(data_dir=self.data, platform="discord")), 1)
+
+    def test_local_150_char_turn_id_round_trips_through_append_and_update(self):
+        session_150 = "local-" + "a" * 64
+        turn_150 = f"{session_150}:{session_150}:01234567"
+        receipt = _local_selection()
+        self.assertTrue(self.append(receipt, session_id=session_150, turn_id=turn_150, platform="tui"))
+        rows = rh.read_history(data_dir=self.data)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["session_id"], session_150)
+        self.assertEqual(rows[0]["turn_id"], turn_150)
+        updated = dict(rows[0]["receipt"], model_skill_views=["docker-management"])
+        self.assertTrue(rh.update_turn_receipt(updated, session_id=session_150, turn_id=turn_150, data_dir=self.data))
+        reloaded = rh.read_history(data_dir=self.data)
+        self.assertEqual(reloaded[0]["turn_id"], turn_150)
+        self.assertEqual(reloaded[0]["receipt"]["model_skill_views"], ["docker-management"])
 
     def test_invalid_receipt_and_metadata_are_not_stored_raw(self):
         self.assertFalse(self.append({"terminal_state": "local_selection"}))

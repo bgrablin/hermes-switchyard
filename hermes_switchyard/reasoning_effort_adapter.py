@@ -3260,7 +3260,7 @@ def build_effort_record(receipt: Mapping[str, Any], *, now: Any = None) -> dict[
         "schema": EFFORT_HISTORY_SCHEMA,
         "recorded_at": receipt_history.format_timestamp(moment),
         "session_id": receipt_state.safe_identifier(receipt.get("session_id")),
-        "turn_id": receipt_state.safe_identifier(
+        "turn_id": receipt_history.sanitize_turn_id(
             str(receipt.get("turn_id")) if receipt.get("turn_id") is not None else None
         ),
         "model": receipt_state.safe_identifier(receipt.get("model")),

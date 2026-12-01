@@ -56,8 +56,8 @@ class OutputCompactionGuard:
         self._turns: OrderedDict[tuple[str, ...], tuple[str, bool, float]] = OrderedDict()
 
     @staticmethod
-    def _identity(value: Any) -> str | None:
-        return value if isinstance(value, str) and value.strip() and len(value) <= 128 else None
+    def _identity(value: Any, *, max_length: int = 128) -> str | None:
+        return value if isinstance(value, str) and value.strip() and len(value) <= max_length else None
 
     @staticmethod
     def _scope(session_id: Any, task_id: Any) -> tuple[str, ...] | None:
@@ -76,7 +76,7 @@ class OutputCompactionGuard:
         task_id: Any = None, turn_id: Any = None, **_: Any,
     ) -> None:
         scope = self._scope(session_id, task_id)
-        turn = self._identity(turn_id)
+        turn = self._identity(turn_id, max_length=256)
         if scope is None or turn is None:
             return
         preserve = _preserve_request(user_message)

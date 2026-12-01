@@ -495,10 +495,16 @@ class HostedGateAttributionAndReceiptTests(HermesHomeTestCase):
                 receipt, session_id="s-" + ("a" * 100), turn_id="t-" + ("b" * 100), platform="cli"
             )
         )
+        self.assertTrue(
+            receipt_history.append_receipt_history(
+                receipt, session_id="s-" + ("a" * 100), turn_id="t-" + ("b" * 254), platform="cli"
+            )
+        )
         loaded = receipt_history.read_history()
-        self.assertEqual(len(loaded), 1)
+        self.assertEqual(len(loaded), 2)
         self.assertEqual(loaded[0]["receipt"]["offered_names"], max_names)
         self.assertEqual(loaded[0]["receipt"]["hosted_gate"], receipt["hosted_gate"])
+        self.assertEqual(loaded[1]["turn_id"], "t-" + ("b" * 254))
 
     def test_receipt_validation_and_stats_aggregation_for_gate_reasons(self):
         base = build_routing_receipt(
