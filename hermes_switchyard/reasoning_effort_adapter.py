@@ -52,6 +52,7 @@ DEFAULT_ADAPTIVE_REASONING_EFFORT = True
 DEFAULT_ADAPTIVE_REASONING_DEADLINE_SECONDS = 0.4
 MIN_ADAPTIVE_REASONING_DEADLINE_SECONDS = 0.1
 MAX_ADAPTIVE_REASONING_DEADLINE_SECONDS = 1.5
+DEFAULT_EXCLUDE_MODELS: tuple[str, ...] = ("typesafe/jev-router*",)
 _TIMEOUT_REASON = "kept_requested_on_jev_timeout"
 # Idle Jev clients kept per controller, and decisions allowed in flight at one time.
 _POOL_MAX_IDLE_CLIENTS = 4
@@ -497,6 +498,88 @@ def derive_tool_failure(
     return False, "ok"
 
 
+# Optional-reasoning Anthropic families on OpenRouter (mirrors
+# plugins/model-providers/openrouter/__init__.py:_ANTHROPIC_REASONING_OPTIONAL_SUBSTRINGS).
+# Every other anthropic/* or claude* model on OpenRouter uses top-level ``verbosity`` instead of
+# ``reasoning`` fields on Chat Completions.
+_OPENROUTER_ANTHROPIC_OPTIONAL_SUBSTRINGS: tuple[str, ...] = (
+    "claude-3",
+    "claude-opus-4-0", "claude-opus-4.0",
+    "claude-opus-4-1", "claude-opus-4.1",
+    "claude-sonnet-4-0", "claude-sonnet-4.0",
+    "claude-opus-4-2025", "claude-sonnet-4-2025",
+    "claude-opus-4-5", "claude-opus-4.5",
+    "claude-sonnet-4-5", "claude-sonnet-4.5",
+    "claude-haiku-4-5", "claude-haiku-4.5",
+)
+# Narrow 4.6 exception: Hermes's OpenRouter verbosity path skips OpenRouter catalog clamping.
+# Claude 4.6 omits xhigh while 4.7+/5/5.5/fable/mythos accept it, so a version-independent
+# xhigh clamp would wrongly downgrade 4.7+ users. Unknown mandatory models default open.
+_OPENROUTER_CLAUDE_NO_XHIGH_SUBSTRINGS: tuple[str, ...] = (
+    "claude-opus-4-6", "claude-opus-4.6",
+    "claude-sonnet-4-6", "claude-sonnet-4.6",
+)
+_OPENROUTER_MANDATORY_CLAUDE_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+_OPENROUTER_CLAUDE_46_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "max")
+
+
+def _is_openrouter_mandatory_claude(
+    *,
+    provider: Any = None,
+    model: Any = None,
+    api_mode: Any = None,
+) -> bool:
+    """True when OpenRouter Chat Completions carries Claude effort on top-level ``verbosity``."""
+    provider_s = str(provider or "").strip().lower()
+    if provider_s not in {"openrouter", "or"}:
+        return False
+    api_mode_s = str(api_mode or "").strip().lower()
+    if api_mode_s not in {"", "chat_completions"}:
+        return False
+    model_s = str(model or "").strip().lower()
+    if not model_s:
+        return False
+    if not model_s.startswith(("anthropic/", "claude")) and "claude" not in model_s:
+        return False
+    return not any(sub in model_s for sub in _OPENROUTER_ANTHROPIC_OPTIONAL_SUBSTRINGS)
+
+
+def _openrouter_mandatory_claude_efforts(model: Any) -> tuple[str, ...]:
+    model_s = str(model or "").strip().lower()
+    if any(sub in model_s for sub in _OPENROUTER_CLAUDE_NO_XHIGH_SUBSTRINGS):
+        return _OPENROUTER_CLAUDE_46_EFFORTS
+    return _OPENROUTER_MANDATORY_CLAUDE_EFFORTS
+
+
+def _clamp_to_supported(level: str, supported: Sequence[str]) -> str:
+    """Clamp *level* onto *supported* using Hermes's public clamp_effort with an identical offline fallback."""
+    try:
+        from agent.reasoning_effort import clamp_effort
+
+        clamped = clamp_effort(level, supported)
+        if isinstance(clamped, str) and clamped in ALLOWED_EFFORTS:
+            return clamped
+    except (ImportError, AttributeError, TypeError):
+        pass
+    if level in supported:
+        return level
+    candidates = [item for item in supported if item in ALLOWED_EFFORTS and item != "none"]
+    if not candidates:
+        return level
+    requested_idx = HERMES_REASONING_EFFORTS.index(level)
+    below = [item for item in candidates if HERMES_REASONING_EFFORTS.index(item) < requested_idx]
+    return max(below, key=HERMES_REASONING_EFFORTS.index) if below else min(candidates, key=HERMES_REASONING_EFFORTS.index)
+
+
+def _verbosity_effort(request: Mapping[str, Any]) -> str | None:
+    """Read a recognized effort token from top-level ``verbosity`` without inventing defaults."""
+    value = request.get("verbosity")
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lower()
+    return text if text in ALLOWED_EFFORTS else None
+
+
 def clamp_effort_for_provider(
     effort: Any,
     *,
@@ -537,6 +620,9 @@ def clamp_effort_for_provider(
         or provider_s in {"anthropic", "claude"}
         or "anthropic" in provider_s
     )
+    is_openrouter_mandatory_claude = _is_openrouter_mandatory_claude(
+        provider=provider, model=model, api_mode=api_mode
+    )
     is_lmstudio = provider_s in {"lmstudio", "lm-studio", "lm_studio"} or "lmstudio" in provider_s
     # Chat Completions relays that validate reasoning_effort against the
     # Astra/Codex wire set (low|medium|high|xhigh|max) and reject minimal/none.
@@ -550,10 +636,11 @@ def clamp_effort_for_provider(
     if level == "none":
         # Anthropic Messages uses output_config.effort for adaptive thinking;
         # unlike a host-side disabled reasoning_config, that wire field cannot
-        # carry "none". Do not change OpenRouter Chat Completions merely because
-        # its model id happens to include "claude".
+        # carry "none". OpenRouter reasoning-mandatory Claude routes also reject
+        # "none" on top-level verbosity; legacy optional-reasoning OpenRouter
+        # Claude still keeps "none".
         is_anthropic_wire = api_mode_s in {"anthropic_messages", "anthropic"} or "anthropic" in provider_s or provider_s == "claude"
-        if is_codex_family or is_anthropic_wire or is_enum_strict_chat:
+        if is_codex_family or is_anthropic_wire or is_enum_strict_chat or is_openrouter_mandatory_claude:
             level = "low"
         else:
             return "none"
@@ -594,6 +681,9 @@ def clamp_effort_for_provider(
         if level == "xhigh":
             level = "max"
         return level
+
+    if is_openrouter_mandatory_claude:
+        return _clamp_to_supported(level, _openrouter_mandatory_claude_efforts(model_s))
 
     if is_lmstudio:
         if level in {"max", "ultra"}:
@@ -761,11 +851,12 @@ def apply_effort_to_request(
     out = dict(request)
     api_mode_s = str(api_mode or "").strip().lower()
     provider_s = str(provider or "").strip().lower()
+    resolved_model = model or out.get("model")
     if api_mode_s == "bedrock_converse":
         return out
 
     level = clamp_effort_for_provider(
-        effort, provider=provider, model=model, api_mode=api_mode
+        effort, provider=provider, model=resolved_model, api_mode=api_mode
     )
     is_codex_wire = api_mode_s in {"codex_responses", "responses"} or "codex" in provider_s
 
@@ -797,6 +888,18 @@ def apply_effort_to_request(
             and thinking.get("type") == "adaptive"
         ):
             out["output_config"] = {**output_config, "effort": level}
+        return out
+
+    if (
+        _is_openrouter_mandatory_claude(
+            provider=provider, model=resolved_model, api_mode=api_mode
+        )
+        and _verbosity_effort(out) is not None
+    ):
+        # Hermes sends effort on top-level ``verbosity`` for these routes and omits
+        # all ``reasoning`` fields (adding ``reasoning`` can trigger HTTP 400 on tool
+        # continuations). Rewrite only ``verbosity`` and leave siblings untouched.
+        out["verbosity"] = level
         return out
 
     touched = False
@@ -1014,6 +1117,13 @@ def parse_exclude_models(value: Any) -> tuple[str, ...]:
         if text and len(text) <= 200 and text not in patterns:
             patterns.append(text)
     return tuple(patterns[:64])
+
+
+def _resolve_exclude_models(value: Any) -> tuple[str, ...]:
+    """Return configured exclude patterns, defaulting to DEFAULT_EXCLUDE_MODELS only when unset."""
+    if value is None:
+        return DEFAULT_EXCLUDE_MODELS
+    return parse_exclude_models(value)
 
 
 def model_is_excluded(model: Any, patterns: Sequence[str]) -> bool:
@@ -1309,6 +1419,7 @@ def _human_reason(reason_code: Any) -> str:
         "cached": "reused earlier decision",
         "cached_unchanged": "reused earlier decision",
         "pinned": "pinned (your level)",
+        "provider_clamp": "clamped to route-safe level",
         "no_room": "this level cannot be adapted on this route",
         "excluded_model": "model excluded",
         "disabled": "adaptive effort off",
@@ -1538,8 +1649,21 @@ class _SessionEffortState:
         }
 
 
-def _explicit_effort(request: Mapping[str, Any]) -> str | None:
+def _explicit_effort(
+    request: Mapping[str, Any],
+    *,
+    provider: Any = None,
+    model: Any = None,
+    api_mode: Any = None,
+) -> str | None:
     """Read an explicit host effort from supported request containers."""
+    resolved_model = model or request.get("model")
+    if _is_openrouter_mandatory_claude(
+        provider=provider, model=resolved_model, api_mode=api_mode
+    ):
+        verbosity = _verbosity_effort(request)
+        if verbosity is not None:
+            return verbosity
     value = request.get("reasoning_effort")
     if value is not None and not isinstance(value, Mapping):
         return normalize_effort(value)
@@ -1617,7 +1741,7 @@ class ReasoningEffortController:
             if level in ALLOWED_EFFORTS
         ) or tuple(HERMES_REASONING_EFFORTS)
         self.mode = normalize_mode(mode)
-        self.exclude_models = parse_exclude_models(exclude_models)
+        self.exclude_models = _resolve_exclude_models(exclude_models)
         self.allow_raise = parse_bool_setting(allow_raise)
         self.step_adaptation = step_adaptation is True or (
             not isinstance(step_adaptation, bool) and parse_bool_setting(step_adaptation)
@@ -2579,12 +2703,28 @@ class ReasoningEffortController:
         with state.lock:
             state.requests += 1
             if not self.enabled:
-                return self._unchanged(state, reason="disabled", requested=_explicit_effort(raw_request), base=base)
+                return self._unchanged(
+                    state,
+                    reason="disabled",
+                    requested=_explicit_effort(
+                        raw_request, provider=provider, model=model, api_mode=api_mode
+                    ),
+                    base=base,
+                )
             if str(api_mode or "").strip().lower() == "bedrock_converse":
                 return self._unchanged(state, reason="unsupported_route", requested=None, base=base)
             if model_is_excluded(model, self.exclude_models):
-                return self._unchanged(state, reason="excluded_model", requested=_explicit_effort(raw_request), base=base)
-            requested = _explicit_effort(raw_request)
+                return self._unchanged(
+                    state,
+                    reason="excluded_model",
+                    requested=_explicit_effort(
+                        raw_request, provider=provider, model=model, api_mode=api_mode
+                    ),
+                    base=base,
+                )
+            requested = _explicit_effort(
+                raw_request, provider=provider, model=model, api_mode=api_mode
+            )
             if requested is None:
                 return self._unchanged(state, reason="no_host_effort", requested=None, base=base)
 
@@ -3331,7 +3471,7 @@ def register_reasoning_effort_adapter(
     )
     settings = {
         "mode": normalize_mode(mode),
-        "exclude_models": list(parse_exclude_models(exclude_models)),
+        "exclude_models": list(_resolve_exclude_models(exclude_models)),
         "allow_raise": parse_bool_setting(allow_raise),
         "deadline_seconds": normalize_deadline_seconds(deadline_seconds),
         "step_adaptation": step_adaptation is True or (

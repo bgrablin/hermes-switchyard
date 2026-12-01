@@ -205,7 +205,8 @@ The captured text lives only in memory for the current turn and is cleared when 
 **Reading the cap**
 
 - Switchyard reads the level from each request: your `/reasoning` setting after Hermes' per-model clamp.
-- Before the trivial-turn floor or Jev candidate list is built, Switchyard maps internal levels onto the **route's** accepted wire set. Codex / Responses / Astra, Anthropic Messages, and enum-strict Chat Completions relays such as `commandcode` (which accept only `low|medium|high|xhigh|max`) map `none` / `minimal` to `low`, so a greeting never writes an invalid enum (#181).
+- On OpenRouter Chat Completions routes for reasoning-mandatory Claude models (Claude 4.6+, 5, 5.5, Fable/Mythos, and newer), Hermes sends your effort on top-level `verbosity` and omits `reasoning` fields. Switchyard reads and rewrites `verbosity` on those routes without adding any `reasoning` or `extra_body.reasoning` field, clamping `none` / `minimal` to `low`, `ultra` to `max`, and `xhigh` on Claude 4.6 (`claude-opus-4-6`/`4.6`, `claude-sonnet-4-6`/`4.6`) to `high`. Top-level `verbosity` on OpenAI/non-Claude Chat Completions, legacy optional-reasoning Claude models, non-OpenRouter routes, and Responses API `text.verbosity` remain untouched. On fail-closed, pinned, or excluded turns, the host's request passes through unchanged.
+- Before the trivial-turn floor or Jev candidate list is built, Switchyard maps internal levels onto the **route's** accepted wire set. Codex / Responses / Astra, Anthropic Messages, enum-strict Chat Completions relays such as `commandcode`, and OpenRouter reasoning-mandatory Claude models (all of which reject `none` and `minimal` on the wire) map `none` / `minimal` to `low`, so a greeting never writes an invalid enum (#181, #220).
 - In `auto` mode, it asks Jev to choose among the levels at or below that cap for the provider.
 - With `adaptive_reasoning_effort_allow_raise` on and the latest tool call failed, it may offer one level higher.
 
@@ -272,7 +273,7 @@ After a write tool, the next request goes back to your level with no Jev call (`
 |---|---|---|
 | `adaptive_reasoning_effort` | `true` | `false` turns the feature off. |
 | `adaptive_reasoning_effort_mode` | `auto` | Starting mode for new sessions: `auto` or `pinned`. |
-| `adaptive_reasoning_effort_exclude_models` | `[]` | Model name patterns (case-insensitive wildcards, such as `["*astra*"]`) that are never touched and never trigger a Jev call. |
+| `adaptive_reasoning_effort_exclude_models` | `["typesafe/jev-router*"]` | Model name patterns (case-insensitive wildcards, such as `["typesafe/jev-router*", "*astra*"]`) that are never touched and never trigger a Jev call. Defaults to `["typesafe/jev-router*"]` so Switchyard does not stack a second Jev decision in front of OpenRouter's `typesafe/jev-router` (whose handling of client-sent effort is unverified live). Setting this list explicitly replaces the default; set `[]` to include every model. |
 | `adaptive_reasoning_effort_allow_raise` | `false` | When `true`, `auto` may go one level above your level while the latest tool call has failed. It drops back after the next successful tool call or a new turn. |
 | `adaptive_reasoning_effort_deadline_seconds` | `0.4` | How long to wait for Jev, from 0.1 to 1.5 s. On timeout, your level is sent unchanged. |
 | `adaptive_reasoning_effort_step_adaptation` | `true` | Allow bounded step-level asks after routine read-only rounds (at most one level below yours). `false` means one decision per turn. |
@@ -283,7 +284,7 @@ After a write tool, the next request goes back to your level with no Jev call (`
 Example:
 
 ```text
-hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_exclude_models '["*astra*"]'
+hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_exclude_models '["typesafe/jev-router*", "*astra*"]'
 hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_mode pinned
 ```
 

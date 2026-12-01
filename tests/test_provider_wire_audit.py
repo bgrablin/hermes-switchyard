@@ -109,7 +109,12 @@ class ProviderWireAuditTests(unittest.TestCase):
         self.assertEqual(result["thinking"], {"type": "adaptive"})
         self.assertEqual(result["output_config"], {"effort": "low", "format": {"type": "json_schema"}})
         self.assertEqual(request["output_config"]["effort"], "high")
-        self.assertIn("none", wire_efforts_for_provider(provider="openrouter", model="anthropic/claude-future", api_mode="chat_completions"))
+        # Legacy optional-reasoning Claude on OpenRouter retains "none"; mandatory Claude drops "none"/"minimal".
+        self.assertIn("none", wire_efforts_for_provider(provider="openrouter", model="anthropic/claude-sonnet-4.5", api_mode="chat_completions"))
+        for mandatory_model in ("anthropic/claude-future", "anthropic/claude-opus-5.5", "anthropic/claude-opus-4.6"):
+            wire = wire_efforts_for_provider(provider="openrouter", model=mandatory_model, api_mode="chat_completions")
+            self.assertNotIn("none", wire)
+            self.assertNotIn("minimal", wire)
 
     def test_native_anthropic_adaptive_xhigh_uses_version_independent_safe_effort(self):
         from hermes_switchyard.reasoning_effort_adapter import wire_efforts_for_provider
@@ -124,11 +129,36 @@ class ProviderWireAuditTests(unittest.TestCase):
                 self.assertEqual(request["output_config"]["effort"], "medium")
 
     def test_openrouter_claude_names_do_not_trigger_native_anthropic_clamping(self):
-        route = {"provider": "openrouter", "model": "anthropic/claude-opus-4-6", "api_mode": "chat_completions"}
-        self.assertEqual(clamp_effort_for_provider("minimal", **route), "minimal")
-        self.assertEqual(clamp_effort_for_provider("xhigh", **route), "xhigh")
-        request = {"reasoning_effort": "xhigh"}
-        self.assertEqual(apply_effort_to_request(request, "xhigh", **route), request)
+        # Legacy optional-reasoning Claude models on OpenRouter use generic OpenRouter clamping.
+        optional_route = {"provider": "openrouter", "model": "anthropic/claude-sonnet-4.5", "api_mode": "chat_completions"}
+        self.assertEqual(clamp_effort_for_provider("minimal", **optional_route), "minimal")
+        self.assertEqual(clamp_effort_for_provider("xhigh", **optional_route), "xhigh")
+        optional_req = {"reasoning_effort": "xhigh"}
+        self.assertEqual(apply_effort_to_request(optional_req, "xhigh", **optional_route), optional_req)
+
+        # Mandatory-reasoning Claude 4.7+/5.5 on OpenRouter keep xhigh (unlike native Anthropic's xhigh -> max)
+        # and rewrite top-level verbosity without creating output_config, thinking, or reasoning fields.
+        for model in ("anthropic/claude-opus-5.5", "anthropic/claude-opus-4.7"):
+            with self.subTest(model=model):
+                route = {"provider": "openrouter", "model": model, "api_mode": "chat_completions"}
+                self.assertEqual(clamp_effort_for_provider("xhigh", **route), "xhigh")
+                self.assertEqual(clamp_effort_for_provider("minimal", **route), "low")
+                self.assertEqual(clamp_effort_for_provider("none", **route), "low")
+                self.assertEqual(clamp_effort_for_provider("ultra", **route), "max")
+                request = {"model": model, "verbosity": "high", "messages": [{"role": "user", "content": "hi"}]}
+                applied = apply_effort_to_request(request, "low", **route)
+                self.assertEqual(applied["verbosity"], "low")
+                for forbidden in ("output_config", "thinking", "reasoning", "reasoning_effort", "reasoning_config", "extra_body"):
+                    self.assertNotIn(forbidden, applied)
+
+        # Mandatory-reasoning Claude 4.6 on OpenRouter clamps xhigh -> high (and never creates reasoning).
+        for model in ("anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4.6"):
+            with self.subTest(model=model):
+                route = {"provider": "openrouter", "model": model, "api_mode": "chat_completions"}
+                self.assertEqual(clamp_effort_for_provider("xhigh", **route), "high")
+                self.assertEqual(clamp_effort_for_provider("minimal", **route), "low")
+                self.assertEqual(clamp_effort_for_provider("none", **route), "low")
+                self.assertEqual(clamp_effort_for_provider("ultra", **route), "max")
 
     def test_bedrock_and_generic_chat_without_host_effort_unchanged(self):
         bedrock = {"modelId": "some-model", "messages": [], "reasoning_effort": "high", "reasoning_config": {"enabled": True}}

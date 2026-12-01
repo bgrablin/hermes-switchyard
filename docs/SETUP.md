@@ -209,7 +209,7 @@ Common settings:
 ```text
 hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort false
 hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_mode pinned
-hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_exclude_models '["*astra*"]'
+hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_exclude_models '["typesafe/jev-router*", "*astra*"]'
 hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_allow_raise true
 ```
 

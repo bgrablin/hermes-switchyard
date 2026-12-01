@@ -52,7 +52,7 @@ Lets Jev lower your `/reasoning` level on routine turns. Full guide: [ADAPTIVE-R
 | --- | --- | --- |
 | `adaptive_reasoning_effort` | `true` | Master switch. `false` turns the feature off and sends no message text to Jev for it. |
 | `adaptive_reasoning_effort_mode` | `auto` | Starting mode for new sessions. `auto` may lower effort; `pinned` always sends your level. Change the current session with `/switchyard effort auto` or `/switchyard effort pin`. |
-| `adaptive_reasoning_effort_exclude_models` | `[]` | Model name patterns (case-insensitive wildcards such as `"*astra*"`) the feature never touches and never calls Jev for. |
+| `adaptive_reasoning_effort_exclude_models` | `["typesafe/jev-router*"]` | Model name patterns (case-insensitive wildcards such as `"typesafe/jev-router*"`, `"*astra*"`) the feature never touches and never calls Jev for. Setting an explicit list (including `[]` to include every model) replaces the default. |
 | `adaptive_reasoning_effort_allow_raise` | `false` | When `true`, effort may go **one** level above your cap while the latest tool call has failed. |
 | `adaptive_reasoning_effort_step_adaptation` | `true` | In long turns, allows a few extra checks after routine read-only tool calls (at most one level below your cap). `false` means one decision per turn. |
 | `adaptive_reasoning_effort_receipt_mode` | `auto` | The `Reasoning: …` line under replies. `auto` shows it when Switchyard decided something, `always` also shows pinned or pass-through turns, and `off` hides it. The legacy values `work` and `on` mean `auto`. |
