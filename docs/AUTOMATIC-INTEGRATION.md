@@ -45,7 +45,22 @@ By default, candidate descriptions stay local. Opting in with `automatic_skill_h
 
 **What the main model sees:**
 
-- In `load` mode (the default), the hook calls `skill_view` directly and returns the loaded skill as turn context. It never substitutes its own file reader.
+- In `load` mode (the default), the hook calls Hermes' `skill_view` loader function for the turn's task and returns the rendered `SKILL.md` as turn context inside a frame. That function records nothing in Hermes' repeat-view dedup. A skill that still needs setup is not pre-loaded; the hook falls back to advisory context so the model sees the setup status from its own `skill_view`. It never substitutes its own file reader. The frame names the skill, says `skill_view(name="...")` already ran for this turn, asks the model not to call it again for that skill, and points at `file_path` for linked files:
+
+  ```text
+  [Switchyard pre-loaded skill: "NAME"]
+  Hermes Switchyard already ran skill_view(name="NAME") for this turn. The complete SKILL.md follows, so this skill is loaded: ...
+
+  --- SKILL.md: NAME ---
+  ...
+  --- end of SKILL.md: NAME ---
+  ```
+
+- Hermes spills any one hook's context over `hooks.output_spill.max_chars` (10,000 characters by default) to disk and keeps only a short head and tail. Switchyard reads that setting on each turn. When the framed `SKILL.md` would be spilled, it sends a short pointer instead and records `load_deferred`; the model loads the skill itself if it fits:
+
+  ```text
+  Skill "NAME" matches this request. Its SKILL.md is too long to pre-load here; load it with skill_view(name="NAME") before acting if it fits. Switchyard did not load it. ...
+  ```
 - In `advisory` mode, the recommendation is added as temporary user-message context:
 
   ```text
@@ -234,7 +249,8 @@ A process started before a config change may still have the old hook and values.
 **`receipt`** emits formatted JSON by default; `--json` keeps the output compact. JSON output covers source, selection, attempt, error or skip reason, model, request, latency, usage, candidate count, and shortlist policy.
 
 - `--human` shows a short plain-language summary for the latest receipt or selected history records. It reports the decision, selected skill, source, skill-load result, and whether Jev ran; task text and provider error text are not shown.
-- In `load` mode, JSON adds `consumer_status`, `loaded_skill`, `loaded_source`, and `skill_load_verified`. `consumer_status` is one of `loaded`, `load_failed`, `explicit_override`, or `mandatory_conflict`. The human summary marks a successful skill load as verified; that is load evidence, not task completion.
+- In `load` mode, JSON adds `consumer_status`, `loaded_skill`, `loaded_source`, and `skill_load_verified`. `consumer_status` is one of `loaded`, `load_failed`, `load_deferred`, `already_loaded` (only with `automatic_skill_record_skill_view`), `explicit_override`, or `mandatory_conflict`. The human summary marks a successful skill load as verified; that is load evidence, not task completion.
+- History records for turns with a session and turn id add `model_skill_views`: the skills the model then loaded itself with `skill_view` in that turn (`SKILL.md` views only; resolved names or names from the turn's catalog, at most 16). When Switchyard put the selected skill in context (`loaded` or `already_loaded`), `skill_refetched` says whether the model loaded that same skill again. A record without these fields was not observed. With them, a history write that failed after the last view can undercount. The latest-receipt file does not carry them.
 - `verified` is always `false`. A receipt doesn't prove the recommendation was right, that a model changed, or that a GUI task finished.
 - With no receipt yet, default/`--json` output contains a structured `no_receipt` diagnostic; `--human` prints `No automatic skill-routing receipt is available.` Both exit non-zero.
 - `--session <id>` shows that session's history and `--last <n>` the newest *n* records. They can be combined. An empty result uses the structured `no_matching_receipts` or `no_receipt_history` diagnostic by default/in `--json`; `--human` prints a plain-language no-match or no-history message. All empty results exit non-zero.
@@ -246,6 +262,7 @@ A process started before a config change may still have the old hook and values.
 - hosted attempts, successes, and failures by sub-code
 - hosted skip reasons
 - skill-load rate
+- observed turns, how many pre-loaded skills the model loaded again (`skill_refetched`, `skill_refetch_rate`), and how many turns with no selected skill (other than a skill you named yourself) ended with the model loading one itself (`abstained_then_model_loaded`); older records without the observation are left out of these counts
 - p50/p95 turn latency
 - requests per turn
 - known cost per turn and in total
@@ -283,6 +300,7 @@ All settings live under `plugins.entries.hermes-switchyard.settings`. They are r
 | `automatic_skill_honor_no_skill_gate` | `false` | When `true`, skip hosted fan-out under `always` when local word overlap is near zero. The default keeps full fan-out for short, opaque tasks such as `fix ci`. |
 | `automatic_skill_public_or_sanitized_data_ack` | `true` | Your attestation that hosted routing may send bounded task text and candidate names to Jev. Not DLP. Private, employer, regulated, credential, payment, and verification content stay prohibited. `local_only` never sends anything. |
 | `automatic_skill_mandatory_skills` | `[]` | Exact skill IDs treated as mandatory. In `load` mode, a different pick isn't loaded and is recorded as `mandatory_conflict`. |
+| `automatic_skill_record_skill_view` | `false` | Opt-in experiment. In `load` mode, after a pre-load fits the hook context limit, run `skill_view` once more for the turn's task so Hermes' repeat-view dedup records it. A repeat `skill_view` by the model then returns Hermes' `unchanged` stub, and a later turn that selects the same unchanged skill is recorded as `already_loaded` with a short note instead of the body. Hermes clears that record only on context compression and tool-result pruning, not on retried or undone turns, so the model can receive the stub without the body in context. Keep it off until the re-fetch rate shows it is worth that risk. |
 | `automatic_skill_two_stage` | `true` | Use the bounded two-stage selector. `false` keeps the older full-catalog path. |
 | `automatic_skill_platforms` | `[]` | Empty uses the interactive policy, which skips API-server, batch, cron, webhook, and Kanban worker turns. `[all]` includes every platform. A list like `[cli, telegram]` routes only those; Kanban workers also need `kanban` in the list. An invalid non-empty list refuses routing rather than silently broadening it. |
 | `automatic_skill_hosted_detail` | `names` | Stage-two detail. `names` sends names only, `descriptions` adds bounded descriptions, and `excerpt` also adds bounded `SKILL.md` excerpts for the top-K finalists. Screened locally, but not DLP. |
@@ -338,6 +356,7 @@ hermes switchyard setup --provider typesafe
 - **Naming a skill yourself** is detected **before** any selection. It's recorded as a pre-routing `explicit_override` skip with zero provider requests, and it suppresses automatic loading.
 - **Abstention and invalid output** do nothing.
 - **A loader rejection** falls back to advisory context.
+- **A `SKILL.md` too long for the hook context limit** is recorded as `load_deferred`, with a short pointer instead of a truncated body.
 - **Repeated delivery of the same turn** reuses the first result rather than loading again.
 
 Every automatic turn records `delivery_status`, `adoption_status`, and `outcome_status` separately. `outcome_status` is always `unverified`, so delivery alone is never claimed as improvement. A paired evaluation must show the "on" arm improving adoption or outcome over the "off" arm.

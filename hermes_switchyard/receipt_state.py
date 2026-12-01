@@ -95,6 +95,12 @@ HOSTED_GATE_FIELDS = frozenset(
     }
 )
 MAX_OFFERED_NAMES = 32
+# History-only observation of the turn: ``model_skill_views`` lists the skills
+# the model then loaded itself with skill_view (SKILL.md only, bounded), and
+# ``skill_refetched`` says whether that includes the skill Switchyard already
+# put in context. Absent means the turn was not observed, never zero.
+OBSERVATION_RECEIPT_FIELDS = frozenset({"model_skill_views", "skill_refetched"})
+MAX_MODEL_SKILL_VIEWS = 16
 BYPASS_REASONS = frozenset({"trivial_turn", "light_no_skill", "local_confident", "local_no_skill_gate", "cache_hit"})
 HOSTED_SKIP_REASONS = frozenset(
     {
@@ -207,12 +213,20 @@ VALID_DELIVERY_ADOPTION_PAIRS = frozenset({
 # `advisory_only` means "no skill was loaded in this operation." A terminal
 # consumer receipt records the load outcome instead, so `advisory_only` may
 # be False only when the receipt carries a valid consumer record.
-_CONSUMER_STATUSES = frozenset({"loaded", "load_failed", "explicit_override", "mandatory_conflict"})
+# ``load_deferred``: the framed SKILL.md exceeded Hermes' hook context limit, so
+# only a pointer was delivered. ``already_loaded``: the opt-in Hermes
+# repeat-view record reported this task already holds the unchanged SKILL.md.
+_CONSUMER_STATUSES = frozenset({
+    "loaded", "load_failed", "load_deferred", "already_loaded", "explicit_override", "mandatory_conflict",
+})
+REFETCH_STATUSES = frozenset({"loaded", "already_loaded"})
 # When both a consumer record and a consumption contract are present, the
 # pair must match the consumer outcome exactly.
 _CONSUMER_CONTRACT_EXPECTATIONS = {
     "loaded": ("delivered", "adopted"),
     "load_failed": ("delivered", "not_adopted"),
+    "load_deferred": ("delivered", "not_adopted"),
+    "already_loaded": ("delivered", "adopted"),
     "explicit_override": ("skipped", "suppressed"),
     "mandatory_conflict": ("skipped", "suppressed"),
 }
@@ -842,11 +856,49 @@ def normalize_receipt(receipt: Any) -> dict[str, Any] | None:
     return receipt
 
 
+def skill_names_match(selected: Any, viewed: Any) -> bool:
+    """True when two skill names identify the same skill.
+
+    Matches the forms Hermes resolves to one skill: an exact name, a
+    ``category/name`` path, or a ``plugin:name`` qualified name.
+    """
+    if type(selected) is not str or type(viewed) is not str or not selected or not viewed:
+        return False
+    return (
+        selected == viewed
+        or selected.endswith("/" + viewed)
+        or viewed.endswith("/" + selected)
+        or selected.split(":")[-1] == viewed
+        or viewed.split(":")[-1] == selected
+    )
+
+
+def _valid_observation(receipt: Mapping[str, Any]) -> bool:
+    """Check the optional skill_view observation fields as one group."""
+    if not OBSERVATION_RECEIPT_FIELDS & set(receipt):
+        return True
+    views = receipt.get("model_skill_views")
+    if (
+        type(views) is not list
+        or len(views) > MAX_MODEL_SKILL_VIEWS
+        or len(set(map(str, views))) != len(views)
+        or any(safe_identifier(view) is None for view in views)
+    ):
+        return False
+    if receipt.get("consumer_status") in REFETCH_STATUSES:
+        selected = receipt.get("selected")
+        return receipt.get("skill_refetched") is any(skill_names_match(selected, view) for view in views)
+    return "skill_refetched" not in receipt
+
+
 def validate_receipt(receipt: Any) -> bool:
     """Validate one canonical receipt exactly as supplied, nothing more."""
     if not isinstance(receipt, dict):
         return False
-    allowed_fields = RECEIPT_FIELDS | OPTIONAL_RECEIPT_FIELDS | CONSUMER_RECEIPT_FIELDS | CONSUMPTION_CONTRACT_FIELDS
+    allowed_fields = (
+        RECEIPT_FIELDS | OPTIONAL_RECEIPT_FIELDS | OBSERVATION_RECEIPT_FIELDS
+        | CONSUMER_RECEIPT_FIELDS | CONSUMPTION_CONTRACT_FIELDS
+    )
     if set(receipt) - allowed_fields:
         # Undeclared fields are rejected (difference test, not superset).
         return False
@@ -889,7 +941,9 @@ def validate_receipt(receipt: Any) -> bool:
         else:
             if receipt.get("loaded_skill") is not None or receipt.get("loaded_source") is not None:
                 return False
-            if status == "load_failed" and receipt.get("skill_load_verified") is not False:
+            if status in {"load_failed", "load_deferred", "already_loaded"} and (
+                receipt.get("skill_load_verified") is not False
+            ):
                 return False
         if contract_present:
             expected = _CONSUMER_CONTRACT_EXPECTATIONS.get(status)
@@ -898,6 +952,8 @@ def validate_receipt(receipt: Any) -> bool:
                 receipt["adoption_status"],
             ) != expected:
                 return False
+    if not _valid_observation(receipt):
+        return False
     if receipt["terminal_state"] not in RECEIPT_TERMINAL_STATES:
         return False
     if receipt["source"] not in {"local", "jev", "none"}:

@@ -22,6 +22,7 @@ from hermes_switchyard.automatic import (
     AutomaticSkillRecommender,
     build_pre_llm_call_hook,
     build_routing_receipt,
+    format_preloaded_skill,
 )
 
 _INJECTED = ModuleNotFoundError("No module named 'hermes_switchyard'")
@@ -129,7 +130,10 @@ class ReceiptWriteIsolationTests(unittest.TestCase):
                 )
 
         self.assertEqual(loaded, ["docker-management"])
-        self.assertEqual(result["context"], "LOADED SKILL: docker-management")
+        self.assertEqual(
+            result["context"],
+            format_preloaded_skill("docker-management", "LOADED SKILL: docker-management"),
+        )
         self.assertEqual(result["metadata"]["skill_recommendation"]["status"], "loaded")
         self.assertEqual(self._temporaries(), [])
 

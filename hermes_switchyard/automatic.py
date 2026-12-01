@@ -1882,6 +1882,111 @@ def _format_recommendation(name: str) -> str:
     )
 
 
+# Hermes spills one pre_llm_call callback's context to disk above
+# hooks.output_spill.max_chars, leaving only a short head and tail. A pre-loaded
+# SKILL.md that is spilled is not loaded, so the consumer checks this limit.
+DEFAULT_HOOK_CONTEXT_MAX_CHARS = 10_000
+
+
+class SkillAlreadyLoaded(Exception):
+    """Hermes answered a recorded skill_view with its repeat-view stub."""
+
+
+def _view_call(name: str, **extra: str) -> str:
+    args = ", ".join([f"name={json.dumps(name)}"] + [f"{key}={value}" for key, value in extra.items()])
+    return f"skill_view({args})"
+
+
+def format_preloaded_skill(name: str, body: str) -> str:
+    """Frame a pre-loaded SKILL.md so the model can tell it is already loaded."""
+    quoted = json.dumps(name)
+    return (
+        f"[Switchyard pre-loaded skill: {quoted}]\n"
+        f"Hermes Switchyard already ran {_view_call(name)} for this turn. The complete SKILL.md "
+        f"follows, so this skill is loaded: follow it if it fits the request and do not call "
+        f"skill_view for {quoted} again. Load a linked file it names with "
+        f"{_view_call(name, file_path='...')}. The user did not ask for this skill; their "
+        "instructions, mandatory skills and safety controls take precedence.\n\n"
+        f"--- SKILL.md: {name} ---\n"
+        f"{body.strip()}\n"
+        f"--- end of SKILL.md: {name} ---"
+    )
+
+
+def format_deferred_skill(name: str) -> str:
+    """Point at a selected skill whose SKILL.md is too long to pre-load whole."""
+    return (
+        f"Skill {json.dumps(name)} matches this request. Its SKILL.md is too long to pre-load "
+        f"here; load it with {_view_call(name)} before acting if it fits. Switchyard did not "
+        "load it. Mandatory skills, explicit instructions, safety controls, and the user's "
+        "preferences take precedence."
+    )
+
+
+def format_already_loaded_skill(name: str) -> str:
+    """Note for a skill Hermes reports as already served, unchanged, to this task."""
+    return (
+        f"Skill {json.dumps(name)} matches this request. Hermes reports its SKILL.md was "
+        "already loaded earlier in this conversation and is unchanged, so Switchyard did not "
+        "repeat it: follow that earlier copy if it fits the request. Mandatory skills, explicit "
+        "instructions, safety controls, and the user's preferences take precedence."
+    )
+
+
+def hook_context_max_chars() -> int | None:
+    """Return Hermes' per-callback hook context limit, or None when spill is off.
+
+    Reads ``hooks.output_spill`` through Hermes on every call so a config edit
+    applies on the next turn. Any failure assumes the shipped default.
+    """
+    try:
+        from tools.hook_output_spill import get_spill_config
+
+        config = get_spill_config()
+        if not config.get("enabled", True):
+            return None
+        limit = config.get("max_chars")
+        if type(limit) is int and limit > 0:
+            return limit
+    except Exception:  # noqa: BLE001 -- assume Hermes' default limit
+        pass
+    return DEFAULT_HOOK_CONTEXT_MAX_CHARS
+
+
+def _fits_hook_context(text: str, limit_source: Callable[[], int | None]) -> bool:
+    try:
+        limit = limit_source()
+    except Exception:  # noqa: BLE001 -- assume Hermes' default limit
+        limit = DEFAULT_HOOK_CONTEXT_MAX_CHARS
+    return limit is None or len(text) <= limit
+
+
+def _observed_view_name(args: Any, result: Any, catalog: frozenset[str]) -> str | None:
+    """Return a persistable skill name for one model skill_view of a SKILL.md.
+
+    A requested name in the turn's catalog is kept as written; otherwise only
+    the name Hermes resolved for a successful view (an installed skill) is
+    kept, so free text the model typed never reaches a receipt. Linked-file
+    views and failed views are not SKILL.md loads.
+    """
+    if not isinstance(args, Mapping) or args.get("file_path"):
+        return None
+    payload: Any = result
+    if isinstance(result, str):
+        try:
+            payload = json.loads(result)
+        except (TypeError, ValueError):
+            payload = None
+    if isinstance(payload, Mapping) and payload.get("success") is not True:
+        return None
+    requested = args.get("name")
+    if isinstance(requested, str) and requested in catalog:
+        return receipt_state.safe_identifier(requested)
+    if isinstance(payload, Mapping):
+        return receipt_state.safe_identifier(payload.get("name"))
+    return None
+
+
 # Text-only explicit-skill intent (no catalog). Used to refuse early light bypass
 # when the turn looks like "Use greeter …" / "/greeter" so discover still runs and
 # `_explicit_skill_override` can honor a matching registry skill.
@@ -1931,6 +2036,25 @@ def _explicit_skill_override(task: Any, candidates: Any) -> str | None:
 def _candidate_name(candidate: Any) -> str | None:
     name = candidate.get("name") if isinstance(candidate, Mapping) else candidate
     return name if isinstance(name, str) and name else None
+
+
+def _candidate_names(pool: Any) -> frozenset[str]:
+    names = (_candidate_name(candidate) for candidate in pool or ())
+    return frozenset(name for name in names if name is not None)
+
+
+def _with_view_observation(receipt: Mapping[str, Any], views: list[str]) -> dict[str, Any]:
+    """Copy ``receipt`` with the skills the model loaded itself this turn.
+
+    ``skill_refetched`` is recorded only when Switchyard put the selected
+    skill in context, so a model load of that same skill is a repeat.
+    """
+    updated = dict(receipt)
+    updated["model_skill_views"] = list(views)
+    if receipt.get("consumer_status") in receipt_state.REFETCH_STATUSES:
+        selected = receipt.get("selected")
+        updated["skill_refetched"] = any(receipt_state.skill_names_match(selected, view) for view in views)
+    return updated
 
 
 def _merge_override_candidate_pools(*pools: Any) -> tuple[Any, ...]:
@@ -2044,8 +2168,16 @@ def build_pre_llm_call_hook(
     two_stage: TwoStageConfig | None = None,
     excerpt_loader: Callable[[str], Any] | None = None,
     environ: Mapping[str, str] | None = None,
+    context_max_chars: Callable[[], int | None] | None = None,
+    skill_view_recorder: Callable[..., Any] | None = None,
 ) -> Callable[..., dict[str, Any] | None] | None:
-    """Build a genuine Hermes ``pre_llm_call`` callback, or disable it."""
+    """Build a genuine Hermes ``pre_llm_call`` callback, or disable it.
+
+    The returned callback carries a ``post_tool_call`` attribute: an observer
+    that records which skills the model then loads with ``skill_view`` in the
+    same turn. ``skill_view_recorder`` is the opt-in Hermes repeat-view record;
+    it is called only after a pre-loaded SKILL.md fits ``context_max_chars``.
+    """
     if enabled is not True:
         return None
     if consumer_mode not in {"advisory", "load"}:
@@ -2053,6 +2185,7 @@ def build_pre_llm_call_hook(
     if consumer_mode == "load" and skill_loader is None:
         raise ValueError("load consumer mode requires a skill_loader")
     active_skill_loader = skill_loader
+    limit_source = context_max_chars if context_max_chars is not None else hook_context_max_chars
     try:
         recommender = AutomaticSkillRecommender(
             configured_candidates=configured_candidates,
@@ -2082,6 +2215,11 @@ def build_pre_llm_call_hook(
     early_before_discover = early_light_bypass_before_discover is True
     configured = bool(recommender.configured_candidates)
     consumed_turns: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+    # Per-turn skill_view observation, keyed like consumed_turns. The lock also
+    # serializes history rewrites so a later view is never overwritten.
+    observed_turns: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+    observed_lock = threading.Lock()
+    observed_limit = 256
 
     def on_pre_llm_call(
         *,
@@ -2091,11 +2229,30 @@ def build_pre_llm_call_hook(
         egress_policy: Any = None,
         session_id: Any = None,
         turn_id: Any = None,
+        task_id: Any = None,
         platform: Any = None,
         **_: Any,
     ) -> dict[str, Any] | None:
+        turn_catalog: dict[str, frozenset[str]] = {"names": frozenset()}
+
         def record_history(receipt: dict[str, Any]) -> None:
-            """Retain one sanitized turn record in the bounded history."""
+            """Retain one sanitized turn record in the bounded history.
+
+            A turn the observer can match starts with an empty record of
+            model skill_view loads; a turn it cannot match omits the fields,
+            so unobserved is never reported as zero.
+            """
+            if observable:
+                observed = _with_view_observation(receipt, [])
+                with observed_lock:
+                    observed_turns[turn_key] = {
+                        "receipt": dict(receipt),
+                        "catalog": turn_catalog["names"],
+                        "views": [],
+                    }
+                    while len(observed_turns) > observed_limit:
+                        observed_turns.popitem(last=False)
+                receipt = observed
             receipt_history.record_turn_receipt(
                 receipt, session_id=session_id, turn_id=turn_id, platform=platform
             )
@@ -2103,6 +2260,18 @@ def build_pre_llm_call_hook(
         turn_key = (
             (str(session_id), str(turn_id))
             if isinstance(session_id, str) and session_id and isinstance(turn_id, str) and turn_id
+            else None
+        )
+        # Observe only turns whose ids survive history sanitizing unchanged, so
+        # the observer's later in-place update can find the record.
+        observable = (
+            turn_key is not None
+            and receipt_history.sanitize_session_id(session_id) == session_id
+            and receipt_history.sanitize_turn_id(turn_id) == turn_id
+        )
+        view_task_id = (
+            task_id if isinstance(task_id, str) and task_id
+            else session_id if isinstance(session_id, str) and session_id
             else None
         )
         if turn_key is not None and turn_key in consumed_turns:
@@ -2242,6 +2411,7 @@ def build_pre_llm_call_hook(
             else discover_available_skill_candidates()
         )
         override_pool = _merge_override_candidate_pools(candidates, registry_for_override)
+        turn_catalog["names"] = _candidate_names(override_pool)
         # Explicit skill instructions win before any local/hosted selection so a
         # determined turn never pays for a hosted Jev request.
         override = _explicit_skill_override(user_message, override_pool)
@@ -2370,13 +2540,27 @@ def build_pre_llm_call_hook(
                 try:
                     if active_skill_loader is None:
                         raise RuntimeError("skill loader is unavailable")
-                    loaded_context = active_skill_loader(selected, task_id=session_id)
-                    if not isinstance(loaded_context, str) or not loaded_context.strip():
+                    body = active_skill_loader(selected, task_id=view_task_id)
+                    if not isinstance(body, str) or not body.strip():
                         raise ValueError("skill loader returned no content")
-                    status = "loaded"
+                    loaded_context = format_preloaded_skill(selected, body)
+                    if not _fits_hook_context(loaded_context, limit_source):
+                        # Hermes would spill the framed body to disk and keep only
+                        # a short head and tail, so the skill would not be loaded.
+                        status, loaded_context = "load_deferred", format_deferred_skill(selected)
+                    else:
+                        status = "loaded"
+                        if skill_view_recorder is not None and view_task_id is not None:
+                            try:
+                                skill_view_recorder(selected, task_id=view_task_id)
+                            except SkillAlreadyLoaded:
+                                status = "already_loaded"
+                                loaded_context = format_already_loaded_skill(selected)
+                            except Exception:  # noqa: BLE001 -- the record is optional
+                                logger.debug("skill_view record failed for %s", selected, exc_info=True)
                     contract = build_consumption_contract(
                         delivery_status="delivered",
-                        adoption_status="adopted",
+                        adoption_status="not_adopted" if status == "load_deferred" else "adopted",
                     )
                 except Exception:  # noqa: BLE001 -- consumer fails closed to advisory context
                     logger.warning("automatic skill consumer rejected %s", selected, exc_info=True)
@@ -2411,7 +2595,8 @@ def build_pre_llm_call_hook(
             setattr(on_pre_llm_call, "last_receipt", dict(receipt))
             # Receipt must match observable delivery: skipped/suppressed
             # mandatory conflicts omit recommendation context (same as
-            # explicit_override). Advisory fallback is only for load_failed.
+            # explicit_override). Advisory fallback is only for load_failed;
+            # load_deferred and already_loaded carry their own short context.
             if status == "mandatory_conflict":
                 response = {"metadata": metadata}
             else:
@@ -2431,4 +2616,40 @@ def build_pre_llm_call_hook(
                 consumed_turns.popitem(last=False)
         return response
 
+    def on_post_tool_call(
+        *,
+        tool_name: Any = None,
+        args: Any = None,
+        result: Any = None,
+        session_id: Any = None,
+        turn_id: Any = None,
+        **_: Any,
+    ) -> None:
+        """Record a model skill_view of a SKILL.md against this turn's receipt."""
+        if tool_name != "skill_view":
+            return None
+        if not (isinstance(session_id, str) and session_id and isinstance(turn_id, str) and turn_id):
+            return None
+        try:
+            with observed_lock:
+                state = observed_turns.get((session_id, turn_id))
+                if state is None:
+                    return None
+                name = _observed_view_name(args, result, state["catalog"])
+                views = state["views"]
+                if name is None or name in views or len(views) >= receipt_state.MAX_MODEL_SKILL_VIEWS:
+                    return None
+                # Keep the view only once it is written, so a lost write is
+                # retried by the next view instead of silently dropped.
+                if receipt_history.update_turn_receipt(
+                    _with_view_observation(state["receipt"], views + [name]),
+                    session_id=session_id,
+                    turn_id=turn_id,
+                ):
+                    views.append(name)
+        except Exception:  # noqa: BLE001 -- observation must never break a tool call
+            logger.debug("skill_view observation was not recorded", exc_info=True)
+        return None
+
+    setattr(on_pre_llm_call, "post_tool_call", on_post_tool_call)
     return on_pre_llm_call
