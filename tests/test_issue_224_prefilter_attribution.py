@@ -6,9 +6,11 @@ or private user data are touched.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
-from hermes_switchyard import receipt_history, receipt_output, receipt_state
+from hermes_switchyard import automatic, receipt_history, receipt_output, receipt_state
 from hermes_switchyard.automatic import (
     AutomaticSkillRecommender,
     DEFAULT_PREFILTER_MIN_SHORTLIST_SIZE,
@@ -17,6 +19,7 @@ from hermes_switchyard.automatic import (
     SHORTLIST_POLICY_PREFILTER,
     _extract_hosted_gate,
     _rank_candidates,
+    build_pre_llm_call_hook,
     build_routing_receipt,
     plan_hosted_prefilter,
 )
@@ -563,6 +566,200 @@ class HostedGateAttributionAndReceiptTests(HermesHomeTestCase):
             stats["hosted_gate_reasons"],
             {"needs_skill_below_threshold": 1, "winning_probability_below_threshold": 1},
         )
+
+    def test_single_request_byte_limit_triggers_shortlist_under_255_options(self):
+        catalog = _catalog(100, extras={10: {"name": "docker-management", "description": "Manage Docker containers"}})
+        _, transport = _make_transport(choice_name="docker-management", confidence=0.95, needs_skill=0.95)
+        rec = AutomaticSkillRecommender(
+            configured_candidates=catalog,
+            routing_mode="hosted_sanitized",
+            hosted_mode="always",
+            public_or_sanitized_data_ack=True,
+            client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
+            two_stage=TwoStageConfig(),
+            adoption_capable=True,
+            cache_seconds=0.0,
+        )
+        with mock.patch.object(automatic, "_skill_direct_request_fits", return_value=False):
+            result = rec.recommend("Manage a Docker container")
+        self.assertEqual(result["shortlist_policy"], SHORTLIST_POLICY_PREFILTER)
+        assert rec.last_receipt is not None
+        self.assertEqual(rec.last_receipt["offered_count"], DEFAULT_PREFILTER_MIN_SHORTLIST_SIZE)
+
+        rec_detail = AutomaticSkillRecommender(
+            configured_candidates=catalog,
+            routing_mode="hosted_sanitized",
+            hosted_mode="always",
+            public_or_sanitized_data_ack=True,
+            client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
+            two_stage=TwoStageConfig(hosted_detail=HOSTED_DETAIL_DESCRIPTIONS),
+            adoption_capable=True,
+            cache_seconds=0.0,
+        )
+        with mock.patch.object(
+            automatic, "plan_two_stage", return_value=SimpleNamespace(partitions=(("a",), ("b",)))
+        ):
+            detail_result = rec_detail.recommend("Manage a Docker container")
+        self.assertEqual(detail_result["shortlist_policy"], SHORTLIST_POLICY_PREFILTER)
+        assert rec_detail.last_receipt is not None
+        self.assertEqual(rec_detail.last_receipt["offered_count"], DEFAULT_PREFILTER_MIN_SHORTLIST_SIZE)
+
+    def test_cached_result_deep_copies_nested_gate_and_offered_names(self):
+        catalog = _catalog(300, extras={5: {"name": "docker-management", "description": "Manage Docker containers"}})
+        _, transport = _make_transport(choice_name="docker-management", confidence=0.80, needs_skill=0.60)
+        rec = AutomaticSkillRecommender(
+            configured_candidates=catalog,
+            routing_mode="hosted_sanitized",
+            hosted_mode="always",
+            public_or_sanitized_data_ack=True,
+            client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
+            two_stage=TwoStageConfig(),
+            adoption_capable=True,
+            cache_seconds=30.0,
+        )
+        first = rec.recommend("Manage a Docker container")
+        first["jev_hosted_gate"]["reasons"].append("tampered")
+        first["offered_names"].append("tampered-skill")
+
+        second = rec.recommend("Manage a Docker container")
+        self.assertTrue(second["cache_hit"])
+        self.assertNotIn("tampered", second["jev_hosted_gate"]["reasons"])
+        self.assertNotIn("tampered-skill", second["offered_names"])
+
+    def test_unattempted_offered_names_dropped_by_builder_and_rejected_by_validator(self):
+        unattempted = build_routing_receipt(
+            {
+                "status": "abstained",
+                "selected": None,
+                "source": "none",
+                "hosted_attempted": False,
+                "hosted_skipped": "local_confident",
+                "candidate_count": 300,
+                "offered_count": 16,
+                "excluded_count": 284,
+                "shortlist_policy": SHORTLIST_POLICY_PREFILTER,
+                "offered_names": ["github"],
+            }
+        )
+        self.assertNotIn("offered_names", unattempted)
+        self.assertTrue(receipt_state.validate_receipt(unattempted))
+        self.assertFalse(receipt_state.validate_receipt({**unattempted, "offered_names": ["github"]}))
+
+    def test_extract_hosted_gate_sorts_before_four_decimal_rounding(self):
+        gate = _extract_hosted_gate(
+            {
+                "selected": None,
+                "abstention_reason": "winning_probability_below_threshold",
+                "confidence": 0.91,
+                "needs_skill_probability": 0.90,
+                "probabilities": {"zeta": 0.50004, "alpha": 0.50001},
+            }
+        )
+        assert gate is not None
+        self.assertEqual(gate["top_candidate"], "zeta")
+        self.assertEqual(gate["winning_probability"], 0.5)
+        self.assertEqual(gate["runner_up_probability"], 0.5)
+
+        gate_unlisted = _extract_hosted_gate(
+            {
+                "selected": "other",
+                "abstention_reason": "winning_probability_below_threshold",
+                "confidence": 0.91,
+                "needs_skill_probability": 0.90,
+                "probabilities": {"github": 0.60, "git": 0.25},
+            }
+        )
+        assert gate_unlisted is not None
+        self.assertEqual(gate_unlisted["top_candidate"], "other")
+        self.assertEqual(gate_unlisted["winning_probability"], 0.60)
+        self.assertEqual(gate_unlisted["runner_up_probability"], 0.25)
+
+    def test_human_receipt_shows_mismatching_top_candidate_on_selection(self):
+        receipt = build_routing_receipt(
+            {
+                "status": "selected",
+                "selected": "git-ops",
+                "source": "jev",
+                "hosted_attempted": True,
+                "hosted_error": None,
+                "candidate_count": 40,
+                "offered_count": 40,
+                "excluded_count": 0,
+                "jev_hosted_gate": {
+                    "reasons": [],
+                    "top_candidate": "github",
+                    "confidence": 0.92,
+                    "needs_skill": 0.95,
+                    "winning_probability": 0.85,
+                    "runner_up_probability": 0.10,
+                },
+            }
+        )
+        rendered_mismatch = receipt_output.format_routing_receipt(receipt)
+        self.assertIn("Top candidate: github", rendered_mismatch)
+
+        matched = {**receipt, "selected": "github"}
+        rendered_match = receipt_output.format_routing_receipt(matched)
+        self.assertNotIn("Top candidate:", rendered_match)
+
+    def test_hook_preserves_turn_receipt_when_shared_recommender_overwritten(self):
+        catalog = _catalog(40, extras={5: {"name": "docker-management", "description": "Manage Docker containers"}})
+        _, transport = _make_transport(choice_name="docker-management", confidence=0.96, needs_skill=0.95)
+        recommender_ref: list[AutomaticSkillRecommender] = []
+
+        def clobbering_loader(name, task_id=None):
+            # Simulate an overlapping turn overwriting recommender.last_receipt mid-hook.
+            recommender_ref[0].last_receipt = build_routing_receipt(
+                {
+                    "status": "abstained",
+                    "selected": None,
+                    "source": "none",
+                    "abstention_reason": "hosted_abstention",
+                    "hosted_attempted": True,
+                    "candidate_count": 40,
+                    "offered_count": 40,
+                    "excluded_count": 0,
+                    "jev_hosted_gate": {
+                        "reasons": ["needs_skill_below_threshold"],
+                        "top_candidate": "wrong-turn-skill",
+                        "confidence": 0.4,
+                        "needs_skill": 0.2,
+                        "winning_probability": 0.3,
+                        "runner_up_probability": 0.1,
+                    },
+                }
+            )
+            return f"LOADED:{name}"
+
+        hook_isolated = build_pre_llm_call_hook(
+            configured_candidates=catalog,
+            routing_mode="hosted_sanitized",
+            hosted_mode="always",
+            public_or_sanitized_data_ack=True,
+            client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
+            consumer_mode="load",
+            skill_loader=clobbering_loader,
+            cache_seconds=0.0,
+        )
+        assert hook_isolated is not None
+        recommender_iso = next(
+            cell.cell_contents
+            for cell in (hook_isolated.__closure__ or ())
+            if isinstance(cell.cell_contents, AutomaticSkillRecommender)
+        )
+        recommender_ref.append(recommender_iso)
+        response = hook_isolated(
+            user_message="Manage a Docker container",
+            session_id="iso-session",
+            turn_id="iso-turn-1",
+        )
+        self.assertEqual(response["metadata"]["skill_recommendation"]["status"], "loaded")
+        history = receipt_history.read_history(session_id="iso-session")
+        self.assertEqual(len(history), 1)
+        stored = history[0]["receipt"]
+        self.assertEqual(stored["selected"], "docker-management")
+        self.assertEqual(stored["hosted_gate"]["top_candidate"], "docker-management")
+        self.assertEqual(recommender_iso.last_receipt["selected"], "docker-management")
 
 
 if __name__ == "__main__":

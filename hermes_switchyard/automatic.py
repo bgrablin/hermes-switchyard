@@ -27,6 +27,7 @@ or hosted selection and suppress routing with zero provider requests.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import os
 import json
@@ -63,7 +64,13 @@ from .egress import (
     is_routing_mode,
 )
 from .reasoning_effort_adapter import _effort_scan_reason
-from .routing import _CHOICE_MAX_OPTIONS, _SKILL_NONE, _SKILL_PARTITION_SIZE, select_skill
+from .routing import (
+    _CHOICE_MAX_OPTIONS,
+    _SKILL_NONE,
+    _SKILL_PARTITION_SIZE,
+    _skill_direct_request_fits,
+    select_skill,
+)
 from .trivial_turn import (  # noqa: F401 -- the limits stay importable from automatic
     LIGHT_NO_SKILL_REASON,
     TRIVIAL_ACK_MAX_WORDS,
@@ -75,6 +82,7 @@ from .trivial_turn import (  # noqa: F401 -- the limits stay importable from aut
 from .two_stage_routing import (
     TwoStageConfig,
     detect_kanban_worker,
+    plan_two_stage,
     platform_decision,
     run_two_stage,
 )
@@ -694,6 +702,7 @@ def plan_hosted_prefilter(
     min_score: float = DEFAULT_PREFILTER_MIN_SCORE,
     cutoff_margin: float = DEFAULT_PREFILTER_CUTOFF_MARGIN,
     single_request_limit: int = _CHOICE_MAX_OPTIONS,
+    single_request_fits: bool | None = None,
 ) -> tuple[str, tuple[dict[str, str], ...] | None]:
     """Plan a fail-closed hosted candidate subset.
 
@@ -703,12 +712,13 @@ def plan_hosted_prefilter(
     - ``local_prefilter_shortlist`` with a non-empty subset: host only the subset.
     - ``full_partition_fan_out`` with ``None``: host the complete catalog.
 
-    Catalogs that fit inside a single hosted Choice request
-    (``single_request_limit``, 255 for names-only or 200 when detail exceeds
-    names) always pass through in full because shortlisting saves zero
-    requests. On larger catalogs, the shortlist path enforces a minimum floor
-    padded by local rank and requires a clear score cutoff so recall is
-    preserved when local evidence is weak or ambiguous.
+    Catalogs that fit inside a single hosted Choice request (both option-count
+    limit ``single_request_limit``—255 for names-only or 200 when detail
+    exceeds names—and the provider request-size bound when checked) always pass
+    through in full because shortlisting saves zero requests. On larger
+    catalogs, the shortlist path enforces a minimum floor padded by local rank
+    and requires a clear score cutoff so recall is preserved when local
+    evidence is weak or ambiguous.
     """
     if catalog_size < 0:
         raise ValueError("catalog_size must be non-negative")
@@ -730,7 +740,12 @@ def plan_hosted_prefilter(
     top_score = ranked[0][0]
     if top_score < no_skill_threshold:
         return SHORTLIST_POLICY_NO_SKILL_GATE, ()
-    if catalog_size <= max(shortlist_size, single_request_limit):
+    fits_single_request = (
+        single_request_fits
+        if single_request_fits is not None
+        else catalog_size <= single_request_limit
+    )
+    if catalog_size <= shortlist_size or fits_single_request:
         # Already fits in one hosted request; leave full-catalog recall intact.
         return SHORTLIST_POLICY_FULL_FAN_OUT, None
     if top_score < min_score:
@@ -957,13 +972,13 @@ class AutomaticSkillRecommender:
                 self._cache.pop(key, None)
                 return None
             self._cache.move_to_end(key)
-            return {**result, "cache_hit": True}
+            return {**copy.deepcopy(dict(result)), "cache_hit": True}
 
     def _store(self, key: str, result: dict[str, Any]) -> None:
         if self.cache_seconds <= 0:
             return
         with self._lock:
-            self._cache[key] = (time.monotonic() + self.cache_seconds, dict(result))
+            self._cache[key] = (time.monotonic() + self.cache_seconds, copy.deepcopy(dict(result)))
             self._cache.move_to_end(key)
             while len(self._cache) > self.cache_size:
                 self._cache.popitem(last=False)
@@ -1157,15 +1172,45 @@ class AutomaticSkillRecommender:
         hosted_candidates = [{"name": item["name"]} for item in candidate_set]
         prefilter_policy = SHORTLIST_POLICY_FULL_FAN_OUT
         if should_host and self.routing_mode == "hosted_sanitized":
-            single_request_limit = (
-                _SKILL_PARTITION_SIZE
-                if (
-                    self.two_stage is not None
-                    and self.two_stage.enabled
-                    and self.two_stage.hosted_detail != "names"
-                )
-                else _CHOICE_MAX_OPTIONS
+            two_stage_partition_mode = (
+                self.two_stage is not None
+                and self.two_stage.enabled
+                and self.two_stage.hosted_detail != "names"
             )
+            single_request_limit = (
+                _SKILL_PARTITION_SIZE if two_stage_partition_mode else _CHOICE_MAX_OPTIONS
+            )
+            if len(hosted_candidates) <= self.prefilter_shortlist_size:
+                single_request_fits: bool | None = True
+            elif self.adoption_capable is False or (evaluation is not None and not evaluation.allowed):
+                single_request_fits = None
+            else:
+                fit_task = (
+                    evaluation.allowed_payload
+                    if evaluation is not None
+                    and evaluation.allowed
+                    and isinstance(evaluation.allowed_payload, str)
+                    else task_text
+                )[:MAX_TASK_CHARS]
+                try:
+                    if two_stage_partition_mode:
+                        single_request_fits = (
+                            len(hosted_candidates) <= _SKILL_PARTITION_SIZE
+                            and len(
+                                plan_two_stage(
+                                    fit_task, hosted_candidates, config=self.two_stage
+                                ).partitions
+                            )
+                            == 1
+                        )
+                    else:
+                        single_request_fits = (
+                            len(hosted_candidates) <= _CHOICE_MAX_OPTIONS
+                            and _skill_direct_request_fits(fit_task, hosted_candidates)
+                        )
+                except (TypeError, ValueError):
+                    # Sizing errors fail safe to permitting shortlist trimming.
+                    single_request_fits = False
             prefilter_policy, prefilter_subset = plan_hosted_prefilter(
                 ranked,
                 catalog_size=len(candidate_set),
@@ -1174,6 +1219,7 @@ class AutomaticSkillRecommender:
                 min_score=self.prefilter_min_score,
                 cutoff_margin=self.prefilter_cutoff_margin,
                 single_request_limit=single_request_limit,
+                single_request_fits=single_request_fits,
             )
             # ``always`` historically forced full fan-out even on near-zero local
             # overlap (opaque identifiers). Default honor_no_skill_gate=False keeps
@@ -1401,7 +1447,7 @@ def _extract_hosted_gate(hosted: Mapping[str, Any]) -> dict[str, Any] | None:
         for name, value in raw_probs.items():
             if not isinstance(name, str) or not name or name == _SKILL_NONE:
                 continue
-            prob = _bounded_unit_prob(value)
+            prob = receipt_state.unit_probability(value)
             if prob is not None and name not in raw_valid_probs:
                 raw_valid_probs[name] = prob
 
@@ -1418,17 +1464,23 @@ def _extract_hosted_gate(hosted: Mapping[str, Any]) -> dict[str, Any] | None:
     top_candidate = _safe_identifier(raw_top) if raw_top is not None else None
 
     if raw_top is not None and raw_top in raw_valid_probs:
-        winning_probability: float | None = raw_valid_probs[raw_top]
+        winning_name: str | None = raw_top
+        raw_winning: float | None = raw_valid_probs[raw_top]
     elif sorted_probs:
-        winning_probability = sorted_probs[0][1]
+        winning_name = sorted_probs[0][0]
+        raw_winning = sorted_probs[0][1]
     else:
-        winning_probability = None
+        winning_name = None
+        raw_winning = None
 
     if raw_valid_probs:
-        other_probs = [prob for name, prob in raw_valid_probs.items() if name != raw_top]
-        runner_up_probability: float | None = max(other_probs) if other_probs else 0.0
+        other_probs = [prob for name, prob in raw_valid_probs.items() if name != winning_name]
+        raw_runner_up: float | None = max(other_probs) if other_probs else 0.0
     else:
-        runner_up_probability = None
+        raw_runner_up = None
+
+    winning_probability = round(raw_winning, 4) if raw_winning is not None else None
+    runner_up_probability = round(raw_runner_up, 4) if raw_runner_up is not None else None
 
     if raw_valid_probs or raw_selected_str is not None or "choice_confidence_below_threshold" in seen_reasons:
         confidence = _bounded_unit_prob(hosted.get("confidence"))
@@ -1727,7 +1779,8 @@ def build_routing_receipt(result: dict) -> dict:
         excluded_count_value = receipt_state.nonnegative_int(_result_value(result, "excluded_count"))
         shortlist_policy_value = _safe_identifier(_result_value(result, "shortlist_policy"))
         if (
-            excluded_count_value > 0
+            hosted_attempted
+            and excluded_count_value > 0
             and offered_count_value > 0
             and shortlist_policy_value == SHORTLIST_POLICY_PREFILTER
             and isinstance(raw_offered, (list, tuple))
@@ -2138,10 +2191,9 @@ def build_pre_llm_call_hook(
                     turn_egress_policy=turn_egress_policy,
                     egress_policy=egress_policy,
                 )
+                turn_receipt = build_routing_receipt(result)
                 setattr(on_pre_llm_call, "last_result", dict(result))
-                setattr(
-                    on_pre_llm_call, "last_receipt", dict(recommender.last_receipt or {})
-                )
+                setattr(on_pre_llm_call, "last_receipt", dict(turn_receipt))
                 metadata = redacted_routing_metadata(result)
                 setattr(on_pre_llm_call, "last_metadata", dict(metadata))
                 setattr(on_pre_llm_call, "last_routing_metadata", dict(metadata))
@@ -2149,9 +2201,7 @@ def build_pre_llm_call_hook(
                     delivery_status="not_delivered",
                     adoption_status="not_applicable",
                 )
-                receipt = _attach_consumption_contract(
-                    dict(recommender.last_receipt or {}), contract
-                )
+                receipt = _attach_consumption_contract(dict(turn_receipt), contract)
                 recommender.last_receipt = receipt
                 persist_failed = not _persist_receipt(receipt)
                 record_history(receipt)
@@ -2264,8 +2314,9 @@ def build_pre_llm_call_hook(
             turn_egress_policy=turn_egress_policy,
             egress_policy=egress_policy,
         )
+        turn_receipt = build_routing_receipt(result)
         setattr(on_pre_llm_call, "last_result", dict(result))
-        setattr(on_pre_llm_call, "last_receipt", dict(recommender.last_receipt or {}))
+        setattr(on_pre_llm_call, "last_receipt", dict(turn_receipt))
         metadata = redacted_routing_metadata(result)
         setattr(on_pre_llm_call, "last_metadata", dict(metadata))
         setattr(on_pre_llm_call, "last_routing_metadata", dict(metadata))
@@ -2275,7 +2326,7 @@ def build_pre_llm_call_hook(
                 delivery_status="not_delivered",
                 adoption_status="not_applicable",
             )
-            receipt = _attach_consumption_contract(dict(recommender.last_receipt or {}), contract)
+            receipt = _attach_consumption_contract(dict(turn_receipt), contract)
             recommender.last_receipt = receipt
             persist_failed = not _persist_receipt(receipt)
             record_history(receipt)
@@ -2294,7 +2345,7 @@ def build_pre_llm_call_hook(
                 delivery_status="delivered",
                 adoption_status="not_adopted",
             )
-            receipt = _attach_consumption_contract(dict(recommender.last_receipt or {}), contract)
+            receipt = _attach_consumption_contract(dict(turn_receipt), contract)
             recommender.last_receipt = receipt
             persist_failed = not _persist_receipt(receipt)
             record_history(receipt)
@@ -2342,7 +2393,7 @@ def build_pre_llm_call_hook(
                 "loaded_once": loaded_once,
                 **contract,
             }
-            receipt = dict(recommender.last_receipt or {})
+            receipt = dict(turn_receipt)
             receipt.update(
                 {
                     "consumer_status": status,

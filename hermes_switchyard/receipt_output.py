@@ -95,7 +95,7 @@ def format_routing_receipt(
         if gate_reasons and not selected:
             lines.append(f"Gate reasons: {', '.join(gate_reasons)}")
         top_candidate = gate.get("top_candidate")
-        if isinstance(top_candidate, str) and top_candidate and not selected:
+        if isinstance(top_candidate, str) and top_candidate and top_candidate != selected:
             lines.append(f"Top candidate: {top_candidate}")
     offered_names = canonical.get("offered_names")
     if isinstance(offered_names, list) and offered_names:

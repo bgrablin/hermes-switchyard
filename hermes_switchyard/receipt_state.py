@@ -956,7 +956,8 @@ def validate_receipt(receipt: Any) -> bool:
         offered_names = receipt["offered_names"]
         if offered_names is not None:
             if (
-                receipt["shortlist_policy"] != "local_prefilter_shortlist"
+                not receipt["hosted_attempted"]
+                or receipt["shortlist_policy"] != "local_prefilter_shortlist"
                 or receipt["excluded_count"] <= 0
                 or _normalize_offered_names(offered_names) is None
                 or len(offered_names) > receipt["offered_count"]
