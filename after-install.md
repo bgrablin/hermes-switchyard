@@ -14,7 +14,7 @@
 ## Defaults and privacy
 
 - **On by default:** adaptive reasoning effort (`/reasoning` stays your cap; needs Hermes 0.21.4+), automatic skill routing (`hosted_sanitized` + `load`), and 7 Jev tools (`jev_model_route*` only recommends).
-- **What goes to Jev:** automatic routing and effort send only a bounded, secret-scrubbed excerpt of your **current message** (up to 1,200 chars for effort; up to 4,000 chars plus skill names for routing; descriptions/excerpts require opt-in `automatic_skill_hosted_detail`). Explicit `jev_*` tools run no local scan and send the inputs passed to them (`jev_session_search_rerank` sends redacted search-result cards). Public or sanitized inputs only; Hermes owns data classification.
+- **What goes to Jev:** adaptive effort sends up to 1,200 secret-scrubbed chars of your **current message**; automatic routing sends up to 4,000 scrubbed chars of your current message (or, when Hermes supplies an allow envelope, its redacted, non-re-scanned `allowed_payload`, up to 4,000 chars) plus skill names (descriptions/excerpts require opt-in `automatic_skill_hosted_detail`). Explicit `jev_*` tools run no local scan and send the inputs passed to them (`jev_session_search_rerank` sends redacted search-result cards). Public or sanitized inputs only; Hermes owns data classification.
 - **Opt out anytime:**
 
   ```text

@@ -41,12 +41,22 @@ body:
     id: jev-provider
     attributes:
       label: Jev provider
-      description: Optional. Which `jev_provider` or routing mode was active when the issue occurred?
+      description: Optional. Which `jev_provider` setting was active when the issue occurred?
       options:
         - auto
         - typesafe
         - openrouter
+    validations:
+      required: false
+  - type: dropdown
+    id: routing-mode
+    attributes:
+      label: Automatic skill routing mode
+      description: Optional. Which `automatic_skill_routing_mode` setting was active?
+      options:
+        - hosted_sanitized
         - local_only
+        - "off"
     validations:
       required: false
   - type: textarea
