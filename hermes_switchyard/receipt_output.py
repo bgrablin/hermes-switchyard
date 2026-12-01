@@ -55,6 +55,10 @@ def format_routing_receipt(
         lines.append(f"Skill load: Loaded {canonical['loaded_skill']} via {source} (verified)")
     elif consumer_status == "load_failed":
         lines.append("Skill load: Failed (not verified)")
+    elif consumer_status == "load_deferred":
+        lines.append("Skill load: Deferred (SKILL.md over the hook context limit; pointer only)")
+    elif consumer_status == "already_loaded":
+        lines.append("Skill load: Already loaded earlier in this conversation (Hermes reported it unchanged)")
     elif consumer_status == "explicit_override":
         lines.append("Skill load: Skipped (explicit override)")
     elif consumer_status == "mandatory_conflict":
@@ -63,6 +67,13 @@ def format_routing_receipt(
         lines.append("Skill load: Not loaded (advisory only)")
     else:
         lines.append("Skill load: Not recorded")
+
+    views = canonical.get("model_skill_views")
+    if isinstance(views, list):
+        shown = ", ".join(views) if views else "none"
+        lines.append(f"Model skill_view loads this turn: {shown}")
+        if "skill_refetched" in canonical:
+            lines.append(f"Selected skill re-fetched: {'yes' if canonical['skill_refetched'] else 'no'}")
 
     if canonical["hosted_attempted"]:
         count = canonical["request_count"]

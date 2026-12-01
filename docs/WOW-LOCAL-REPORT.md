@@ -24,6 +24,7 @@ The default window is the trailing 7 days. `--days N` accepts an integer from 1 
 | `observed_turns` | Valid retained skill-routing turn receipts in the window; `n` is those receipts. |
 | `skills_selected` | Retained routing receipts with a selected skill; `n` is routing receipts. A selection is not a load. |
 | `skills_loaded` | Retained routing receipts whose consumer says `loaded` and whose skill load is verified; `n` is routing receipts. A load is not a successful task. |
+| `skills_refetched` | Observed turns where Switchyard had put the selected skill in context and the model then loaded that same skill with `skill_view`; `n` is observed turns with a pre-loaded skill. `unknown` when no such turn was observed. A lost history write can undercount. |
 | `below_cap_turns` | Distinct recorded effort `(session_id, turn_id)` pairs with `sent` below `cap` at least once; `n` is pairs with comparable levels. Missing IDs or levels are not counted as a known zero. |
 | `light_turn_bypasses` | Routing receipts with the recorded `trivial_turn` or `light_no_skill` bypass reason; `n` is routing receipts. |
 | `jev_calls` | Recorded routing request counts plus effort records with `jev_called: true`; `n` is routing receipts plus effort records. Explicit Jev tools and unrecorded calls are outside this figure. |

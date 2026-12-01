@@ -435,6 +435,54 @@ def record_turn_receipt(
     )
 
 
+def update_turn_receipt(
+    receipt: Any,
+    *,
+    session_id: Any = None,
+    turn_id: Any = None,
+    data_dir: Path | str | None = None,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> bool:
+    """Replace the receipt of an already recorded turn in place, never raising.
+
+    The record keeps its position, ``recorded_at`` and platform. A turn
+    without both ids, or one no longer retained, is left alone and returns
+    False: an observation never creates a record of its own.
+    """
+    try:
+        session = sanitize_session_id(session_id)
+        turn = sanitize_turn_id(turn_id)
+        canonical = receipt_state.canonicalize_receipt(receipt)
+        if session is None or turn is None or canonical is None:
+            return False
+        path = history_path(data_dir)
+        if path is None:
+            return False
+        with _HistoryLock(path.with_name(HISTORY_LOCK_NAME)) as locked:
+            if not locked:
+                return False
+            try:
+                before = path.lstat()
+            except FileNotFoundError:
+                return False
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                return False
+            records = _parse_records(_read_lines(path, max_bytes))
+            found = False
+            for record in records:
+                if (record["session_id"], record["turn_id"]) == (session, turn):
+                    record["receipt"] = canonical
+                    found = True
+            if not found:
+                return False
+            lines = [_encode(record) for record in records]
+            if any(len(line) > MAX_RECORD_BYTES for line in lines):
+                return False
+            return _write_lines(path, _trim(lines, len(lines), max_bytes))
+    except Exception:  # noqa: BLE001 -- history is diagnostic; never break a turn
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Lookup
 # ---------------------------------------------------------------------------
@@ -571,6 +619,17 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
                     gate_reasons[reason] += 1
     consumer = Counter(str(r["consumer_status"]) for r in receipts if r.get("consumer_status"))
     consumer_total = sum(consumer.values())
+    # Turns whose later model skill_view loads were observed. Older records and
+    # turns without session and turn ids carry no observation and are excluded.
+    observed = [r for r in receipts if isinstance(r.get("model_skill_views"), list)]
+    refetch_eligible = [r for r in observed if "skill_refetched" in r]
+    refetched = sum(1 for r in refetch_eligible if r["skill_refetched"] is True)
+    # A turn where the user named the skill is expected to load it.
+    no_selection_observed = [
+        r for r in observed
+        if not r.get("selected") and r.get("abstention_reason") != "explicit_override"
+    ]
+    abstained_then_loaded = sum(1 for r in no_selection_observed if r["model_skill_views"])
     latencies = [
         float(r["total_latency_ms"])
         for r in receipts
@@ -617,6 +676,12 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         "consumer_statuses": dict(sorted(consumer.items())),
         "skill_loads": consumer.get("loaded", 0),
         "skill_load_rate": _rate(consumer.get("loaded", 0), consumer_total),
+        "skill_view_observed_turns": len(observed),
+        "skill_refetch_eligible_turns": len(refetch_eligible),
+        "skill_refetched": refetched,
+        "skill_refetch_rate": _rate(refetched, len(refetch_eligible)),
+        "abstained_then_model_loaded": abstained_then_loaded,
+        "abstained_then_model_loaded_rate": _rate(abstained_then_loaded, len(no_selection_observed)),
         "latency_ms_p50": _percentile(latencies, 0.50),
         "latency_ms_p95": _percentile(latencies, 0.95),
         "hosted_latency_ms_p50": _percentile(hosted_latencies, 0.50),

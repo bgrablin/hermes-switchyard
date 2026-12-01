@@ -105,6 +105,8 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
         return {"count": value, "n": n, "status": status}
 
     receipts = [record["receipt"] for record in routing_records]
+    # Only turns with an observed skill_view record can show a re-fetch.
+    refetch_eligible = [receipt for receipt in receipts if "skill_refetched" in receipt]
     comparable: dict[tuple[str, str], bool] = {}
     levels = {name: index for index, name in enumerate(HERMES_REASONING_EFFORTS)}
     for record in effort_records:
@@ -145,6 +147,9 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
             "below_cap_turns": count(sum(comparable.values()) if effort_status != "unavailable" and
                                      (comparable or not effort_n and effort_status == "available") else None,
                                      len(comparable), "partial" if effort_incomparable else effort_status),
+            "skills_refetched": count(sum(r["skill_refetched"] is True for r in refetch_eligible)
+                                      if routing_status != "unavailable" and refetch_eligible else None,
+                                      len(refetch_eligible), routing_status),
             "light_turn_bypasses": count(sum(r.get("bypass_reason") in {"trivial_turn", "light_no_skill"} for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
             "hosted_failures": count(sum(r["terminal_state"] in {"hosted_failure", "hosted_failure_local_fallback"} for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
             "hosted_abstentions": count(sum(r["terminal_state"] == "hosted_abstention" for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
@@ -171,6 +176,7 @@ def format_text(report: dict[str, Any]) -> str:
         ("observed_turns", "Turns observed"),
         ("skills_selected", "Skills selected"),
         ("skills_loaded", "Skills loaded"),
+        ("skills_refetched", "Pre-loaded skills the model loaded again"),
         ("below_cap_turns", "Turns sent below cap"),
         ("light_turn_bypasses", "Light-turn bypasses"),
         ("jev_calls", "Jev calls in these two histories"),

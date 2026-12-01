@@ -61,7 +61,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["jev_calls"], {"count": 0, "n": 0, "status": "observed"})
         self.assertEqual(report["metrics"]["median_latency_ms"], {"value": None, "n": 0, "status": "unknown"})
         self.assert_metric_pairs(report, {
-            "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0),
+            "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (0, 0), "light_turn_bypasses": (0, 0),
             "jev_calls": (0, 0), "median_latency_ms": (None, 0),
             "hosted_failures": (0, 0), "hosted_abstentions": (0, 0),
@@ -111,7 +111,7 @@ class WowCommandTests(unittest.TestCase):
         report = json.loads(text)
         expected = {
             "observed_turns": (5, 5), "skills_selected": (2, 5),
-            "skills_loaded": (2, 5), "light_turn_bypasses": (1, 5),
+            "skills_loaded": (2, 5), "skills_refetched": (None, 0), "light_turn_bypasses": (1, 5),
             "hosted_failures": (1, 5), "hosted_abstentions": (1, 5),
             "below_cap_turns": (3, 4), "jev_calls": (6, 10),
         }
@@ -166,7 +166,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["below_cap_turns"]["count"], None)
         self.assertEqual(report["metrics"]["below_cap_turns"]["status"], "unknown")
         self.assert_metric_pairs(report, {
-            "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0),
+            "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (None, 0), "light_turn_bypasses": (0, 0),
             "jev_calls": (0, 0), "median_latency_ms": (None, 0),
             "hosted_failures": (0, 0), "hosted_abstentions": (0, 0),
@@ -194,7 +194,7 @@ class WowCommandTests(unittest.TestCase):
                          {"count": 500, "n": 500, "status": "partial"})
         self.assert_metric_pairs(report, {
             "observed_turns": (500, 500), "skills_selected": (500, 500),
-            "skills_loaded": (0, 500), "below_cap_turns": (None, 0),
+            "skills_loaded": (0, 500), "skills_refetched": (None, 0), "below_cap_turns": (None, 0),
             "light_turn_bypasses": (0, 500), "jev_calls": (None, 500),
             "median_latency_ms": (None, 0), "hosted_failures": (0, 500),
             "hosted_abstentions": (0, 500),
@@ -327,7 +327,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["sources"], {"routing": {"state": "available"},
                                              "effort": {"state": "available"}})
         self.assert_metric_pairs(report, {
-            "observed_turns": (2, 2), "skills_selected": (1, 2), "skills_loaded": (1, 2),
+            "observed_turns": (2, 2), "skills_selected": (1, 2), "skills_loaded": (1, 2), "skills_refetched": (None, 0),
             "below_cap_turns": (2, 2), "light_turn_bypasses": (1, 2),
             "jev_calls": (0, 4), "median_latency_ms": (None, 0),
             "hosted_failures": (0, 2), "hosted_abstentions": (0, 2),
@@ -348,7 +348,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["observed_turns"],
                          {"count": 1, "n": 1, "status": "observed"})
         self.assert_metric_pairs(report, {
-            "observed_turns": (1, 1), "skills_selected": (1, 1), "skills_loaded": (0, 1),
+            "observed_turns": (1, 1), "skills_selected": (1, 1), "skills_loaded": (0, 1), "skills_refetched": (None, 0),
             "below_cap_turns": (0, 0), "light_turn_bypasses": (0, 1),
             "jev_calls": (0, 1), "median_latency_ms": (None, 0),
             "hosted_failures": (0, 1), "hosted_abstentions": (0, 1),

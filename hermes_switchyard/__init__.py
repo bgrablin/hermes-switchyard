@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import hashlib
 import os
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1514,8 +1516,23 @@ def _load_skill_excerpt(name: str) -> str | None:
     return skill_excerpt(_load_skill_context(name))
 
 
+def _skill_view_payload(response: Any) -> dict[str, Any]:
+    """Parse a skill_view result; registry errors are ``{"error": ...}``."""
+    payload = json.loads(response) if isinstance(response, str) else response
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise RuntimeError("skill loader rejected recommendation")
+    return payload
+
+
 def _load_skill_context(name: str, *, task_id: str | None = None) -> str:
-    """Load one exact skill through Hermes' supported skill loader."""
+    """Load one exact skill's rendered SKILL.md through Hermes' skill loader.
+
+    This is the plain ``skill_view`` function, not the registered tool: it
+    renders the same body for the turn's task, but records nothing in Hermes'
+    repeat-view dedup and leaves the skill's view and use counts alone. A skill
+    that still needs setup is not pre-loaded, so the model sees its readiness
+    status from its own ``skill_view``.
+    """
     from tools.skills_tool import skill_view
 
     response = (
@@ -1523,13 +1540,26 @@ def _load_skill_context(name: str, *, task_id: str | None = None) -> str:
         if task_id is not None
         else skill_view(name=name)
     )
-    payload = json.loads(response) if isinstance(response, str) else response
-    if not isinstance(payload, dict) or payload.get("success") is not True:
-        raise RuntimeError("skill loader rejected recommendation")
+    payload = _skill_view_payload(response)
+    if payload.get("setup_needed") or payload.get("readiness_status") == "setup_needed":
+        raise RuntimeError("skill needs setup before it can be pre-loaded")
     content = payload.get("content")
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("skill loader returned no content")
     return content
+
+
+def _record_skill_view(name: str, *, task_id: str, dispatch: Callable[..., Any]) -> None:
+    """Opt-in: run skill_view for ``task_id`` so Hermes records the view.
+
+    Hermes then answers the model's own repeat view with its unchanged stub.
+    Raises ``SkillAlreadyLoaded`` when Hermes answers this call with that stub.
+    """
+    from .automatic import SkillAlreadyLoaded
+
+    payload = _skill_view_payload(dispatch("skill_view", {"name": name}, task_id=task_id))
+    if payload.get("dedup") is True or payload.get("status") == "unchanged":
+        raise SkillAlreadyLoaded(name)
 
 
 def register(ctx):
@@ -1685,6 +1715,9 @@ def register(ctx):
         # Unset profiles inherit the install default (hosted_sanitized). The
         # legacy automatic_skill_jev boolean never authorizes egress by itself.
         configured_routing_mode = DEFAULT_ROUTING_MODE
+    dispatch_tool = getattr(ctx, "dispatch_tool", None)
+    if not callable(dispatch_tool):
+        dispatch_tool = None
     automatic_hook = build_pre_llm_call_hook(
         enabled=setting_bool("automatic_skill_recommendation", True),
         configured_candidates=ctx_get_config(ctx, "automatic_skill_candidates", default=[]),
@@ -1728,6 +1761,11 @@ def register(ctx):
             ctx, "automatic_skill_consumer_mode", default=DEFAULT_CONSUMER_MODE
         ),
         skill_loader=_load_skill_context,
+        skill_view_recorder=(
+            functools.partial(_record_skill_view, dispatch=dispatch_tool)
+            if dispatch_tool is not None and setting_bool("automatic_skill_record_skill_view", False)
+            else None
+        ),
         mandatory_skills=discover_mandatory_skills(
             ctx_get_config(ctx, "automatic_skill_mandatory_skills", default=[])
         ),
@@ -1755,6 +1793,13 @@ def register(ctx):
     )
     if automatic_hook is not None and hasattr(ctx, "register_hook"):
         ctx.register_hook("pre_llm_call", automatic_hook)
+        # Observe the model's own skill_view loads for the turn's receipt.
+        skill_view_observer = getattr(automatic_hook, "post_tool_call", None)
+        if callable(skill_view_observer):
+            try:
+                ctx.register_hook("post_tool_call", skill_view_observer)
+            except Exception:  # noqa: BLE001 -- observation is optional
+                pass
 
 
     # Hermes 0.19 has no model-selection apply seam. Register a safe no-op (or

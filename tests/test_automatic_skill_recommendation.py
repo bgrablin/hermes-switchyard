@@ -20,6 +20,7 @@ from hermes_switchyard.automatic import (
     _config_float,
     build_pre_llm_call_hook,
     discover_available_skill_candidates,
+    format_preloaded_skill,
 )
 from hermes_switchyard.client import DecisionClient
 from hermes_switchyard.egress import evaluate_turn_egress_policy
@@ -211,7 +212,14 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
         )
 
         self.assertEqual(loaded, [("docker-management", "session-1")])
-        self.assertEqual(first["context"], "LOADED SKILL: docker-management")
+        # Issue #225: the body is framed so the model can tell it is loaded.
+        self.assertEqual(
+            first["context"],
+            format_preloaded_skill("docker-management", "LOADED SKILL: docker-management"),
+        )
+        self.assertTrue(first["context"].startswith('[Switchyard pre-loaded skill: "docker-management"]'))
+        self.assertIn('skill_view(name="docker-management")', first["context"])
+        self.assertIn("LOADED SKILL: docker-management", first["context"])
         self.assertEqual(second["context"], first["context"])
         recommendation = first["metadata"]["skill_recommendation"]
         self.assertEqual(recommendation["status"], "loaded")
@@ -295,7 +303,10 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
             )
 
         loader.assert_called_once_with(name="docker-management", task_id="session-2")
-        self.assertEqual(result["context"], "NORMAL SKILL LOADER CONTENT")
+        self.assertEqual(
+            result["context"],
+            format_preloaded_skill("docker-management", "NORMAL SKILL LOADER CONTENT"),
+        )
         self.assertEqual(
             result["metadata"]["skill_recommendation"],
             {

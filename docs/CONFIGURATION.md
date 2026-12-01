@@ -93,6 +93,7 @@ You rarely need these. Thresholds are local policy values, not calibrated probab
 | `automatic_skill_recheck_top_k` | `3` | How many finalists the second stage rechecks (1–8). |
 | `automatic_skill_early_stop` | `true` | Allows a "no skill needed" signal to stop early. |
 | `automatic_skill_early_stop_threshold` | `0.3` | Threshold for that early stop (0–1). |
+| `automatic_skill_record_skill_view` | `false` | Experiment. In `load` mode, also record the pre-load in Hermes' repeat-view check, so a repeat `skill_view` by the model gets Hermes' short "unchanged" reply. Hermes keeps that record across retried or undone turns, so the model can get that reply without the skill in context. Off until measured. |
 | `automatic_skill_stage1_single_round` | `true` | Send all first-stage requests in parallel. `false` probes one first, which saves requests on no-fit turns but is slower otherwise. |
 | `automatic_skill_stage1_min_probability` | `0.05` | Minimum first-stage score to become a finalist (0–1). |
 | `automatic_skill_parallel_requests` | `4` | Maximum parallel first-stage requests (1–8). |
