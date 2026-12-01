@@ -1541,7 +1541,7 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
 
         # Direct apply_effort_to_request falls back to request["model"] when model kwarg is omitted.
         direct = apply_effort_to_request(
-            {"model": "anthropic/claude-opus-4.6", "verbosity": "high"},
+            {"model": "anthropic/claude-opus-4.6", "verbosity": "low"},
             "xhigh",
             provider="openrouter",
             api_mode="chat_completions",
@@ -1591,9 +1591,34 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
                     )
 
     def test_openrouter_mandatory_claude_stray_absent_invalid_and_fail_closed(self):
-        # 1. Both verbosity and stray extra_body.reasoning: reads verbosity, rewrites verbosity only, preserves extra_body.
+        # 1. Both verbosity and stray extra_body.reasoning: verbosity takes precedence over both
+        # a conflicting reasoning.effort and enabled=False; rewrites verbosity only, preserves extra_body.
         client = OracleClient()
         controller = ReasoningEffortController(client_factory=lambda: client)
+        capture_turn(controller, "status ping", session_id="s-both-conflict", turn_id="t1")
+        conflict_req = {
+            "model": "anthropic/claude-opus-5.5",
+            "verbosity": "medium",
+            "extra_body": {"reasoning": {"enabled": True, "effort": "max"}, "session_id": "s1"},
+        }
+        res_conflict = controller.on_llm_request(
+            conflict_req,
+            session_id="s-both-conflict",
+            turn_id="t1",
+            provider="openrouter",
+            model="anthropic/claude-opus-5.5",
+            api_mode="chat_completions",
+        )
+        self.assertIsNotNone(res_conflict)
+        assert res_conflict is not None
+        self.assertEqual(last_receipt()["requested_effort"], "medium")
+        self.assertEqual(list(client.calls[-1][1]["reasoning_effort"]["criteria"]), ["low", "medium"])
+        self.assertEqual(res_conflict["request"]["verbosity"], "low")
+        self.assertEqual(
+            res_conflict["request"]["extra_body"],
+            {"reasoning": {"enabled": True, "effort": "max"}, "session_id": "s1"},
+        )
+
         capture_turn(controller, "status ping", session_id="s-both", turn_id="t1")
         both_req = {
             "model": "anthropic/claude-opus-5.5",
@@ -1610,6 +1635,7 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
         )
         self.assertIsNotNone(res_both)
         assert res_both is not None
+        self.assertEqual(last_receipt()["requested_effort"], "high")
         self.assertEqual(res_both["request"]["verbosity"], "low")
         self.assertEqual(res_both["request"]["extra_body"], {"reasoning": {"enabled": False}, "session_id": "s1"})
 
@@ -1828,9 +1854,40 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
                 self.assertEqual(default_ctrl.turn_receipt_line("t1"), "Reasoning: high · model excluded")
         self.assertIn("typesafe/jev-router*", default_ctrl.handle_command("effort status"))
 
-        ctx = SimpleNamespace(register_middleware=lambda *a, **k: None)
-        reg = register_reasoning_effort_adapter(ctx, exclude_models=None)
+        reg_calls: list[tuple] = []
+        ctx = SimpleNamespace(
+            register_middleware=lambda kind, cb: reg_calls.append(("middleware", kind, cb)),
+            register_hook=lambda name, cb: reg_calls.append(("hook", name, cb)),
+        )
+        reg = register_reasoning_effort_adapter(
+            ctx,
+            client_factory=lambda: _NeverClient(),
+            exclude_models=None,
+        )
         self.assertEqual(reg["settings"]["exclude_models"], ["typesafe/jev-router*"])
+        self.assertTrue(reg["can_apply"])
+        self.assertTrue(reg["llm_request_registered"])
+        reg_mw = next(cb for tag, kind, cb in reg_calls if tag == "middleware" and kind == "llm_request")
+        reg_capture = next(cb for tag, kind, cb in reg_calls if tag == "hook" and kind == "pre_llm_call")
+        self.assertIsNone(reg_capture(session_id="s-reg-router", turn_id="t1", user_message="status ping"))
+        reg_req = {
+            "model": "typesafe/jev-router",
+            "extra_body": {"reasoning": {"enabled": True, "effort": "high"}},
+        }
+        reg_snap = json.loads(json.dumps(reg_req))
+        self.assertIsNone(
+            reg_mw(
+                reg_req,
+                session_id="s-reg-router",
+                turn_id="t1",
+                provider="openrouter",
+                model="typesafe/jev-router",
+                api_mode="chat_completions",
+            )
+        )
+        self.assertEqual(reg_req, reg_snap)
+        self.assertEqual(last_receipt()["reason_code"], "excluded_model")
+        self.assertEqual(last_receipt()["requested_effort"], "high")
 
         # 2. Explicit [] overrides the default so typesafe/jev-router is adapted normally.
         opt_in_ctrl = ReasoningEffortController(client_factory=lambda: OracleClient(), exclude_models=[])
