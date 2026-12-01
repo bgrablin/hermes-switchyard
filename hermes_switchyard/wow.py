@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from . import receipt_history, receipt_state
+from . import receipt_history
 from .reasoning_effort_adapter import EFFORT_MODES, HERMES_REASONING_EFFORTS, effort_history_path
 
 SCHEMA_VERSION = 1
@@ -52,10 +52,12 @@ def _valid_effort_record(record: dict[str, Any]) -> bool:
     mode = record.get("mode")
     if mode is not None and (type(mode) is not str or mode not in EFFORT_MODES):
         return False
-    for key in ("session_id", "turn_id"):
-        value = record.get(key)
-        if value is not None and receipt_state.safe_identifier(value) != value:
-            return False
+    session_value = record.get("session_id")
+    if session_value is not None and receipt_history.sanitize_session_id(session_value) != session_value:
+        return False
+    turn_value = record.get("turn_id")
+    if turn_value is not None and receipt_history.sanitize_turn_id(turn_value) != turn_value:
+        return False
     levels = set(HERMES_REASONING_EFFORTS)
     for key in ("cap", "sent"):
         value = record.get(key)

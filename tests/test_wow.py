@@ -19,7 +19,8 @@ from hermes_switchyard import receipt_history, receipt_state
 from hermes_switchyard import wow
 from hermes_switchyard.automatic import build_routing_receipt
 from hermes_switchyard.reasoning_effort_adapter import (
-    ReasoningEffortController, append_effort_record, register_reasoning_effort_adapter,
+    ReasoningEffortController, append_effort_record, build_effort_record,
+    register_reasoning_effort_adapter,
 )
 
 
@@ -766,6 +767,42 @@ class WowCommandTests(unittest.TestCase):
         malformed_text = wow.format_text(malformed)
         self.assertIn("effort history partial, unknown count", malformed_text)
         self.assert_cost_lines_have_no_unmeasured_claims(malformed_text)
+
+    def test_local_150_char_turn_id_counts_below_cap_turns_and_rejects_over_256(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "receipt-history.jsonl").write_text("", encoding="utf-8")
+        local_session = "local-" + "a" * 64
+        turn_150 = f"{local_session}:{local_session}:01234567"
+        built = build_effort_record({
+            "session_id": local_session,
+            "turn_id": turn_150,
+            "mode": "auto",
+            "cap": "high",
+            "effort": "low",
+            "jev_called": True,
+            "jev_latency_ms": 20,
+        }, now=clock)
+        self.assertEqual(built["session_id"], local_session)
+        self.assertEqual(built["turn_id"], turn_150)
+        self.assertTrue(append_effort_record({
+            "session_id": local_session,
+            "turn_id": turn_150,
+            "mode": "auto",
+            "cap": "high",
+            "effort": "low",
+            "jev_called": True,
+            "jev_latency_ms": 20,
+        }, now=clock, data_dir=self.data))
+        report = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(report["sources"]["effort"]["state"], "available")
+        self.assertEqual(report["metrics"]["below_cap_turns"], {"count": 1, "n": 1, "status": "observed"})
+
+        overlong = dict(built, turn_id="t" * 257)
+        with (self.data / "effort-history.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(overlong) + "\n")
+        partial = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(partial["sources"]["effort"]["state"], "partial")
+        self.assertEqual(partial["metrics"]["below_cap_turns"], {"count": 1, "n": 1, "status": "partial"})
 
 
 if __name__ == "__main__":

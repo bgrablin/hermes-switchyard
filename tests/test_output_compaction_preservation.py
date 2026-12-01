@@ -128,6 +128,22 @@ class PreservationTests(unittest.TestCase):
             self.capture(task_id=f"sibling-{n}")
         self.assertIsNone(self.prune())
 
+    def test_long_turn_id_up_to_256_is_accepted_and_over_256_ignored(self):
+        local_session = "local-" + "a" * 64
+        turn_150 = f"{local_session}:{local_session}:01234567"
+        self.capture("report digest", session_id=local_session, task_id=local_session, turn_id=turn_150)
+        self.assertIsNotNone(self.prune(session_id=local_session, task_id=local_session, turn_id=turn_150))
+        turn_256 = "t" * 256
+        self.capture("report digest", turn_id=turn_256)
+        self.assertIsNotNone(self.prune(turn_id=turn_256))
+        turn_257 = "t" * 257
+        self.capture("report digest", turn_id=turn_257)
+        self.assertIsNone(self.prune(turn_id=turn_257))
+        self.capture("report digest", session_id="s" * 129, turn_id="t-ok")
+        self.assertIsNone(self.prune(session_id="s" * 129, turn_id="t-ok"))
+        self.capture("report digest", task_id="k" * 129, turn_id="t-ok")
+        self.assertIsNone(self.prune(task_id="k" * 129, turn_id="t-ok"))
+
 
 class EnvelopeTests(unittest.TestCase):
     def prune(self, raw, **extra):
