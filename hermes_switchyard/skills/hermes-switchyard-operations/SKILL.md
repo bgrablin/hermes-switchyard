@@ -174,8 +174,11 @@ Routing receipts and effort receipts describe different operations. Use
 when correlating routing history. Distinguish cache reuse, local selection,
 hosted selection, hosted abstention, hosted failure/local fallback, and hosting
 skipped. `selected` does not alone prove that the skill loaded or helped.
-`wow` summarizes retained local observations, not a benchmark or task-success
-certificate. A missing receipt is unavailable evidence, not success or failure.
+`wow` summarizes retained local observations (including provider-reported cost
+recorded in retained automatic routing receipts only, with uncosted
+adaptive-effort calls shown separately), not total spend, savings, a
+benchmark, or a task-success certificate. A missing receipt is unavailable
+evidence, not success or failure.
 
 For offline analysis, `python -m hermes_switchyard.outcome_labels` labels a copy
 of the receipt history. It needs three explicit paths (`--history-dir`,

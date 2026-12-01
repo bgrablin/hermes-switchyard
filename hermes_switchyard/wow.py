@@ -5,6 +5,7 @@ import json
 import math
 import stat
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,127 @@ def _valid_effort_record(record: dict[str, Any]) -> bool:
         except (OverflowError, ValueError):
             return False
     return True
+
+
+def _recorded_hosted_cost(receipt: dict[str, Any]) -> float | None:
+    """Return a finite non-negative cost for completed hosted turns, otherwise None."""
+    if (
+        receipt.get("hosted_succeeded") is not True
+        or receipt.get("hosted_error") is not None
+        or receipt.get("terminal_state") not in {"hosted_selection", "hosted_abstention"}
+    ):
+        return None
+    usage = receipt.get("total_usage")
+    if not isinstance(usage, dict):
+        return None
+    cost = usage.get("cost")
+    if type(cost) not in (int, float):
+        return None
+    try:
+        numeric = float(cost)
+    except (OverflowError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) and numeric >= 0 else None
+
+
+def _sum_finite_costs(costs: list[float]) -> float | None:
+    """Sum recorded finite costs without float addition drift or JSON-invalid overflow."""
+    total = Decimal(0)
+    try:
+        for cost in costs:
+            total += Decimal(str(cost))
+        numeric = float(total)
+    except (InvalidOperation, OverflowError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _is_hosted_routing_turn(receipt: dict[str, Any]) -> bool:
+    """Return whether a routing receipt attempted or made at least one hosted request."""
+    request_count = receipt.get("request_count")
+    return receipt.get("hosted_attempted") is True or (
+        type(request_count) is int and request_count > 0
+    )
+
+
+def _build_recorded_cost(
+    receipts: list[dict[str, Any]],
+    *,
+    routing_status: str,
+    routing_n: int,
+    effort_records: list[dict[str, Any]],
+    effort_status: str,
+) -> dict[str, Any]:
+    """Summarize provider-reported cost from retained routing receipts without guessing zeros."""
+    if effort_status == "unavailable" or (effort_status == "partial" and not effort_records):
+        uncosted_effort_jev_calls: int | None = None
+        uncosted_effort_jev_calls_status = "unknown"
+    else:
+        uncosted_effort_jev_calls = sum(record.get("jev_called") is True for record in effort_records)
+        uncosted_effort_jev_calls_status = "partial" if effort_status == "partial" else "observed"
+
+    if routing_status == "unavailable" or (routing_status == "partial" and routing_n == 0):
+        return {
+            "value": None,
+            "status": "unknown",
+            "n": 0,
+            "hosted_turns": None,
+            "costed_hosted_turns": None,
+            "unknown_cost_turns": None,
+            "uncosted_effort_jev_calls": uncosted_effort_jev_calls,
+            "uncosted_effort_jev_calls_status": uncosted_effort_jev_calls_status,
+            "scope": "automatic_skill_routing_receipts",
+            "unit": "provider_reported",
+        }
+    hosted = [receipt for receipt in receipts if _is_hosted_routing_turn(receipt)]
+    hosted_turns = len(hosted)
+    known_costs = [
+        cost
+        for receipt in hosted
+        if (cost := _recorded_hosted_cost(receipt)) is not None
+    ]
+    costed_hosted_turns = len(known_costs)
+    unknown_cost_turns = hosted_turns - costed_hosted_turns
+    if hosted_turns == 0:
+        value: float | None = 0.0
+        status = "partial" if routing_status == "partial" else "observed"
+    elif costed_hosted_turns == 0:
+        value = None
+        status = "unknown"
+    else:
+        total = _sum_finite_costs(known_costs)
+        if total is None:
+            value = None
+            status = "unknown"
+        else:
+            value = total
+            if unknown_cost_turns > 0:
+                status = "partial"
+            else:
+                status = "partial" if routing_status == "partial" else "observed"
+    return {
+        "value": value,
+        "status": status,
+        "n": routing_n,
+        "hosted_turns": hosted_turns,
+        "costed_hosted_turns": costed_hosted_turns,
+        "unknown_cost_turns": unknown_cost_turns,
+        "uncosted_effort_jev_calls": uncosted_effort_jev_calls,
+        "uncosted_effort_jev_calls_status": uncosted_effort_jev_calls_status,
+        "scope": "automatic_skill_routing_receipts",
+        "unit": "provider_reported",
+    }
+
+
+def _format_cost_value(value: float | None) -> str:
+    """Format recorded provider cost without rounding tiny non-zero spend to zero."""
+    if value is None or not math.isfinite(value):
+        return "unknown"
+    if value == 0:
+        return "0"
+    if 0 < value < 0.000001:
+        return "<0.000001"
+    return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
 def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_registered: bool = False,
@@ -162,6 +284,13 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
                                   "status": "partial" if median is not None and "partial" in {routing_status, effort_status} else
                                   "observed" if median is not None else "unknown"},
         },
+        "recorded_cost": _build_recorded_cost(
+            receipts,
+            routing_status=routing_status,
+            routing_n=routing_n,
+            effort_records=effort_records,
+            effort_status=effort_status,
+        ),
     }
 
 
@@ -189,6 +318,49 @@ def format_text(report: dict[str, Any]) -> str:
         value = metric.get("count", metric.get("value"))
         shown = "unknown" if value is None else str(value)
         lines.append(f"{label}: {shown} (n={metric['n']}, {days}d, {metric['status']})")
+    rc = report["recorded_cost"]
+    if rc["hosted_turns"] is None:
+        detail = (
+            "routing history unavailable"
+            if sources["routing"]["state"] == "unavailable"
+            else "routing history incomplete"
+        )
+        lines.append(
+            "Recorded Jev cost (routing receipts only, provider-reported): unknown "
+            f"({detail}; n={rc['n']}, {days}d, {rc['status']})"
+        )
+    elif rc["hosted_turns"] == 0 and rc["value"] == 0:
+        lines.append(
+            "Recorded Jev cost (routing receipts only, provider-reported): 0 "
+            f"(0 hosted routing turns; n={rc['n']}, {days}d, {rc['status']})"
+        )
+    else:
+        lines.append(
+            f"Recorded Jev cost (routing receipts only, provider-reported): {_format_cost_value(rc['value'])} "
+            f"({rc['costed_hosted_turns']}/{rc['hosted_turns']} hosted turns costed; "
+            f"n={rc['n']}, {days}d, {rc['status']})"
+        )
+    if rc["uncosted_effort_jev_calls"] is None:
+        if sources["effort"]["state"] == "unavailable":
+            lines.append(
+                "Not costed here: adaptive-effort Jev calls (effort history unavailable) "
+                "and explicit Jev tools. Recorded spend only."
+            )
+        else:
+            lines.append(
+                "Not costed here: adaptive-effort Jev calls (effort history partial, unknown count) "
+                "and explicit Jev tools. Recorded spend only."
+            )
+    elif rc.get("uncosted_effort_jev_calls_status") == "partial":
+        lines.append(
+            f"Not costed here: {rc['uncosted_effort_jev_calls']} adaptive-effort Jev calls (partial) "
+            "and explicit Jev tools. Recorded spend only."
+        )
+    else:
+        lines.append(
+            f"Not costed here: {rc['uncosted_effort_jev_calls']} adaptive-effort Jev calls "
+            "and explicit Jev tools. Recorded spend only."
+        )
     lines.append(report["coverage"])
     return "\n".join(lines)
 

@@ -15,7 +15,7 @@ hermes switchyard wow --days 14 --json
 
 ## Options and output
 
-The default window is the trailing 7 days. `--days N` accepts an integer from 1 to 3650. Both commands use the same report builder. JSON has `schema_version: 1` and top-level `plugin_state`, `window`, `coverage`, `sources`, and `metrics`. The `window` object gives the UTC start and end. Each metric gives a `count` (or `value` for latency), its denominator `n`, and `status`. Text shows the window and each metric's denominator and status.
+The default window is the trailing 7 days. `--days N` accepts an integer from 1 to 3650. Both commands use the same report builder. JSON has `schema_version: 1` and top-level `plugin_state`, `window`, `coverage`, `sources`, `metrics`, and `recorded_cost`. The `window` object gives the UTC start and end. Each metric gives a `count` (or `value` for latency), its denominator `n`, and `status`. Text shows the window, each metric's denominator and status, and the recorded routing-receipt cost summary.
 
 ## Metrics
 
@@ -31,10 +31,14 @@ The default window is the trailing 7 days. `--days N` accepts an integer from 1 
 | `median_latency_ms` | Nearest-rank p50 of recorded one-request routing latencies and effort Jev latencies; `n` is eligible latency samples. Multi-request routing totals are not per-call samples. |
 | `hosted_failures`, `hosted_abstentions` | Typed routing terminal states; `n` is routing receipts. |
 
+## Recorded cost (`recorded_cost`)
+
+Top-level `recorded_cost` sums finite provider-reported `total_usage.cost` values across completed retained automatic skill-routing receipts in the window (`scope: "automatic_skill_routing_receipts"`, `unit: "provider_reported"`), preserving full precision in JSON and rounding only for text display. It reports `hosted_turns`, `costed_hosted_turns`, `unknown_cost_turns`, `uncosted_effort_jev_calls` (adaptive-effort history records no usage/cost; `null` when effort history is unavailable or partial with zero retained records), and `uncosted_effort_jev_calls_status` (`"observed"`, `"partial"`, or `"unknown"`). When routing history is unavailable or partial with zero retained valid receipts (`n: 0`), `hosted_turns`, `costed_hosted_turns`, and `unknown_cost_turns` are `null` instead of `0`. Any incomplete, failed, or uncosted hosted attempt (`hosted_attempted: true` or `request_count > 0`, including failed multi-request turns with partial subtotals or `request_count: 0`) counts as `unknown_cost_turns`, never `0.0`: if hosted routing turns exist and none carry full cost (or if the sum overflows float precision), `value` is `null` and `status` is `"unknown"`; if only some carry cost, `value` is a partial sum and `status` is `"partial"`. Explicit Jev tool calls are outside this figure.
+
 ## Coverage and limits
 
 The two sources report `available`, `partial`, or `unavailable`. `partial` means invalid records or a retention boundary prevent a complete view; counts then describe only valid retained observations. An unavailable source produces `null`/`unknown` for metrics that need it, not a guessed zero. A valid empty source can report zero observations with `n=0`, but this says nothing about turns the plugin did not observe. The routing writer retains at most 500 records or 1 MiB; the effort writer retains at most 2,000 records or 1 MiB. A longer `--days` window cannot recover rotated or expired rows.
 
-`plugin_state: not_registered_here` means this CLI process has not registered the plugin. It does not prove the plugin is off in another session. An enabled plugin's `/switchyard wow` command reports registration in that session; a disabled plugin has no in-session command. The report never reads a session store and never emits prompt text, selected skill names, provider messages, paths, or raw receipt rows. It cannot establish complete turn coverage, avoided calls, dollars, saved time or tokens, auto-approvals, or an improvement caused by Switchyard.
+`plugin_state: not_registered_here` means this CLI process has not registered the plugin. It does not prove the plugin is off in another session. An enabled plugin's `/switchyard wow` command reports registration in that session; a disabled plugin has no in-session command. The report never reads a session store and never emits prompt text, selected skill names, provider messages, paths, or raw receipt rows. It cannot establish complete turn coverage, total spend across uncosted adaptive-effort calls or explicit Jev tools, avoided calls, savings, saved time or tokens, auto-approvals, or an improvement caused by Switchyard.
 
 The offline synthetic contract and its limits are in `evaluation/wow/PLAN.md` in the source repository; that evaluation file is not in the plugin archive. The comparative harness and any live outcome verdict remain separate and require their own authorization.

@@ -1574,6 +1574,12 @@ def register(ctx):
             setup_fn=_setup_cli,
             handler_fn=_cli_handler,
         )
+        ctx.register_cli_command(
+            name="hermes-switchyard",
+            help="Same as `hermes switchyard`; use it if another plugin claims `switchyard`",
+            setup_fn=_setup_cli,
+            handler_fn=_cli_handler,
+        )
     register_host_auxiliary_task(
         ctx,
         "hermes_switchyard_writer",

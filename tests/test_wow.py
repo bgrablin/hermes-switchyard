@@ -397,6 +397,376 @@ class WowCommandTests(unittest.TestCase):
                           "effort_records": 5, "raw_ms": samples_ms}))
         self.assertLess(median_ms, 200)
 
+    def assert_cost_lines_have_no_unmeasured_claims(self, text: str):
+        lower = text.lower()
+        for forbidden in ("$", "usd", "cheaper", "saved"):
+            self.assertNotIn(forbidden, lower)
+        cost_lines = [line for line in text.splitlines() if "Recorded Jev cost" in line or "Not costed here" in line]
+        self.assertEqual(len(cost_lines), 2)
+        for line in cost_lines:
+            self.assertNotIn("saving", line.lower())
+
+    def test_recorded_cost_unknown_when_hosted_turns_lack_cost_even_with_local_turns(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        for turn, result in (
+            ("local-1", {"selected": "local-a", "source": "local"}),
+            ("local-2", {"bypass_reason": "light_no_skill", "hosted_skipped": "light_no_skill"}),
+            ("hosted-none", {"hosted_attempted": True, "request_count": 1, "total_usage": {"cost": None, "total_tokens": 25}}),
+            ("hosted-empty", {"hosted_attempted": True, "request_count": 1, "total_usage": {}}),
+            ("hosted-absent", {"selected": "jev-a", "source": "jev", "hosted_attempted": True, "request_count": 2, "total_usage": {"total_tokens": 40}}),
+        ):
+            receipt = build_routing_receipt(result)
+            self.assertTrue(receipt_history.append_receipt_history(
+                receipt, session_id="s1", turn_id=turn, now=clock, data_dir=self.data
+            ))
+
+        report = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(
+            report["recorded_cost"],
+            {
+                "value": None,
+                "status": "unknown",
+                "n": 5,
+                "hosted_turns": 3,
+                "costed_hosted_turns": 0,
+                "unknown_cost_turns": 3,
+                "uncosted_effort_jev_calls": 0,
+                "uncosted_effort_jev_calls_status": "observed",
+                "scope": "automatic_skill_routing_receipts",
+                "unit": "provider_reported",
+            },
+        )
+        text = wow.format_text(report)
+        self.assertIn("Recorded Jev cost (routing receipts only, provider-reported): unknown (0/3 hosted turns costed; n=5, 7d, unknown)", text)
+        self.assert_cost_lines_have_no_unmeasured_claims(text)
+
+    def test_recorded_cost_failed_hosted_attempt_with_zero_requests_is_unknown_not_zero(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        receipt = build_routing_receipt({
+            "hosted_attempted": True,
+            "request_count": 0,
+            "hosted_error": "transport_or_execution_failure",
+            "total_usage": {},
+        })
+        self.assertTrue(receipt_history.append_receipt_history(
+            receipt, session_id="s1", turn_id="t1", now=clock, data_dir=self.data
+        ))
+        report = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertIsNone(report["recorded_cost"]["value"])
+        self.assertEqual(report["recorded_cost"]["status"], "unknown")
+        self.assertEqual(report["recorded_cost"]["hosted_turns"], 1)
+        self.assertEqual(report["recorded_cost"]["unknown_cost_turns"], 1)
+
+    def test_recorded_cost_partial_and_complete_sums_with_uncosted_effort_calls(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        for turn, cost in (("r1", 0.000055), ("r2", 0.00011), ("r3", None)):
+            receipt = build_routing_receipt({
+                "selected": "skill-a",
+                "source": "jev",
+                "hosted_attempted": True,
+                "request_count": 1,
+                "total_usage": {"cost": cost} if cost is not None else {},
+            })
+            self.assertTrue(receipt_history.append_receipt_history(
+                receipt, session_id="s1", turn_id=turn, now=clock, data_dir=self.data
+            ))
+        for turn, called in (("e1", True), ("e2", True), ("e3", False)):
+            self.assertTrue(append_effort_record({
+                "session_id": "s1",
+                "turn_id": turn,
+                "mode": "auto",
+                "cap": "high",
+                "effort": "low",
+                "jev_called": called,
+                "jev_latency_ms": 20 if called else None,
+            }, now=clock, data_dir=self.data))
+
+        partial = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(
+            partial["recorded_cost"],
+            {
+                "value": 0.000165,
+                "status": "partial",
+                "n": 3,
+                "hosted_turns": 3,
+                "costed_hosted_turns": 2,
+                "unknown_cost_turns": 1,
+                "uncosted_effort_jev_calls": 2,
+                "uncosted_effort_jev_calls_status": "observed",
+                "scope": "automatic_skill_routing_receipts",
+                "unit": "provider_reported",
+            },
+        )
+        partial_text = wow.format_text(partial)
+        self.assertIn("0.000165 (2/3 hosted turns costed; n=3, 7d, partial)", partial_text)
+        self.assertIn("Not costed here: 2 adaptive-effort Jev calls", partial_text)
+        self.assert_cost_lines_have_no_unmeasured_claims(partial_text)
+
+        receipt_r3 = build_routing_receipt({
+            "selected": "skill-a",
+            "source": "jev",
+            "hosted_attempted": True,
+            "request_count": 1,
+            "total_usage": {"cost": 0.000035},
+        })
+        self.assertTrue(receipt_history.append_receipt_history(
+            receipt_r3, session_id="s1", turn_id="r3", now=clock, data_dir=self.data
+        ))
+        complete = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(complete["recorded_cost"]["value"], 0.0002)
+        self.assertEqual(complete["recorded_cost"]["status"], "observed")
+        self.assertEqual(complete["recorded_cost"]["unknown_cost_turns"], 0)
+        complete_text = wow.format_text(complete)
+        self.assertIn("0.0002 (3/3 hosted turns costed; n=3, 7d, observed)", complete_text)
+        self.assert_cost_lines_have_no_unmeasured_claims(complete_text)
+
+    def test_recorded_cost_tiny_nonzero_value_does_not_round_to_zero_in_text(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        for turn, tiny in (("t1", 0.0000004), ("t2", 3e-9)):
+            with self.subTest(tiny=tiny):
+                (self.data / "receipt-history.jsonl").write_text("", encoding="utf-8")
+                receipt = build_routing_receipt({
+                    "selected": "skill-a",
+                    "source": "jev",
+                    "hosted_attempted": True,
+                    "request_count": 1,
+                    "total_usage": {"cost": tiny},
+                })
+                self.assertTrue(receipt_history.append_receipt_history(
+                    receipt, session_id="s1", turn_id=turn, now=clock, data_dir=self.data
+                ))
+                report = wow.build_report(days=7, data_dir=self.data, now=clock)
+                self.assertEqual(report["recorded_cost"]["value"], tiny)
+                self.assertGreater(report["recorded_cost"]["value"], 0)
+                text = wow.format_text(report)
+                self.assertIn(": <0.000001 (1/1 hosted turns costed", text)
+                self.assert_cost_lines_have_no_unmeasured_claims(text)
+
+    def test_recorded_cost_empty_valid_and_unavailable_and_malformed_sources(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        # Missing routing + missing effort -> both unknown/None
+        unavailable = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertIsNone(unavailable["recorded_cost"]["value"])
+        self.assertEqual(unavailable["recorded_cost"]["status"], "unknown")
+        self.assertIsNone(unavailable["recorded_cost"]["hosted_turns"])
+        self.assertIsNone(unavailable["recorded_cost"]["costed_hosted_turns"])
+        self.assertIsNone(unavailable["recorded_cost"]["unknown_cost_turns"])
+        self.assertIsNone(unavailable["recorded_cost"]["uncosted_effort_jev_calls"])
+        self.assertEqual(unavailable["recorded_cost"]["uncosted_effort_jev_calls_status"], "unknown")
+        unavailable_text = wow.format_text(unavailable)
+        self.assertIn("routing history unavailable", unavailable_text)
+        self.assertNotIn("0/0", unavailable_text)
+        self.assertIn("effort history unavailable", unavailable_text)
+        self.assert_cost_lines_have_no_unmeasured_claims(unavailable_text)
+
+        # Empty valid files -> 0.0 observed, 0 uncosted effort calls
+        (self.data / "receipt-history.jsonl").write_text("", encoding="utf-8")
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        empty = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(empty["recorded_cost"]["value"], 0.0)
+        self.assertEqual(empty["recorded_cost"]["status"], "observed")
+        self.assertEqual(empty["recorded_cost"]["hosted_turns"], 0)
+        self.assertEqual(empty["recorded_cost"]["uncosted_effort_jev_calls"], 0)
+        self.assertEqual(empty["recorded_cost"]["uncosted_effort_jev_calls_status"], "observed")
+        empty_text = wow.format_text(empty)
+        self.assertIn("0 (0 hosted routing turns; n=0, 7d, observed)", empty_text)
+        self.assert_cost_lines_have_no_unmeasured_claims(empty_text)
+
+        # Malformed-only routing -> partial source with n=0 keeps turn counts unknown, not 0
+        (self.data / "receipt-history.jsonl").write_text('{"bad": true}\n', encoding="utf-8")
+        malformed = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertIsNone(malformed["recorded_cost"]["value"])
+        self.assertEqual(malformed["recorded_cost"]["status"], "unknown")
+        self.assertIsNone(malformed["recorded_cost"]["hosted_turns"])
+        self.assertIsNone(malformed["recorded_cost"]["costed_hosted_turns"])
+        self.assertIsNone(malformed["recorded_cost"]["unknown_cost_turns"])
+        malformed_text = wow.format_text(malformed)
+        self.assertIn("routing history incomplete", malformed_text)
+        self.assertNotIn("0/0", malformed_text)
+        self.assert_cost_lines_have_no_unmeasured_claims(malformed_text)
+
+    def test_recorded_cost_slash_cli_parity_and_top_level_schema_keys(self):
+        clock = datetime.now(timezone.utc).replace(microsecond=0)
+        receipt = build_routing_receipt({
+            "selected": "skill-a",
+            "source": "jev",
+            "hosted_attempted": True,
+            "request_count": 1,
+            "total_usage": {"cost": 0.00012},
+        })
+        self.assertTrue(receipt_history.append_receipt_history(
+            receipt, session_id="s1", turn_id="t1", now=clock, data_dir=self.data
+        ))
+        self.assertTrue(append_effort_record({
+            "session_id": "s1",
+            "turn_id": "t1",
+            "mode": "auto",
+            "cap": "high",
+            "effort": "low",
+            "jev_called": True,
+            "jev_latency_ms": 15,
+        }, now=clock, data_dir=self.data))
+
+        controller = ReasoningEffortController(
+            client_factory=lambda: self.fail("client factory must not run")
+        )
+        with (mock.patch("hermes_switchyard.client.DecisionClient.decide",
+                         side_effect=AssertionError("provider called")),
+              mock.patch("socket.socket.connect", side_effect=AssertionError("network called")),
+              mock.patch("sqlite3.connect", side_effect=AssertionError("session store read")),
+              mock.patch.object(hermes_switchyard, "_secret",
+                                side_effect=AssertionError("secrets accessed"))):
+            slash_json = json.loads(controller.handle_command("wow --days 7 --json"))
+            slash_text = controller.handle_command("wow --days 7")
+            code, cli_text = self.command("wow", "--days", "7", "--json")
+
+        self.assertEqual(code, 0)
+        cli_json = json.loads(cli_text)
+        expected_top_keys = {
+            "schema_version",
+            "plugin_state",
+            "window",
+            "coverage",
+            "sources",
+            "metrics",
+            "recorded_cost",
+        }
+        self.assertEqual(set(cli_json), expected_top_keys)
+        self.assertEqual(set(slash_json), expected_top_keys)
+        self.assertEqual(slash_json["recorded_cost"], cli_json["recorded_cost"])
+        self.assertEqual(slash_json["recorded_cost"]["value"], 0.00012)
+        self.assertEqual(slash_json["recorded_cost"]["uncosted_effort_jev_calls"], 1)
+        self.assertEqual(slash_json["recorded_cost"]["uncosted_effort_jev_calls_status"], "observed")
+        self.assert_cost_lines_have_no_unmeasured_claims(slash_text)
+
+    def test_recorded_cost_excludes_failed_multi_request_partial_and_tracks_partial_metadata(self):
+        from hermes_switchyard.automatic import _partial_accounting_metadata
+
+        mixed = _partial_accounting_metadata([
+            {"request_count": 1, "usage": {"cost": 0.01}},
+            {"request_count": 1, "usage": {"total_tokens": 25}},
+        ])
+        self.assertEqual(mixed["request_count"], 2)
+        self.assertIsNone(mixed["total_usage"]["cost"])
+
+        missing_usage = _partial_accounting_metadata([
+            {"request_count": 1, "usage": {"cost": 0.01}},
+            {"request_count": 1, "latency_ms": 5.0},
+        ])
+        self.assertEqual(missing_usage["request_count"], 2)
+        self.assertIsNone(missing_usage["total_usage"]["cost"])
+
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        failed = build_routing_receipt({
+            "hosted_attempted": True,
+            "request_count": 2,
+            "hosted_error": "timeout",
+            "total_usage": {"cost": 0.01},
+        })
+        self.assertTrue(receipt_history.append_receipt_history(
+            failed, session_id="s1", turn_id="f1", now=clock, data_dir=self.data
+        ))
+        only_failed = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertIsNone(only_failed["recorded_cost"]["value"])
+        self.assertEqual(only_failed["recorded_cost"]["status"], "unknown")
+        self.assertEqual(only_failed["recorded_cost"]["hosted_turns"], 1)
+        self.assertEqual(only_failed["recorded_cost"]["costed_hosted_turns"], 0)
+        self.assertEqual(only_failed["recorded_cost"]["unknown_cost_turns"], 1)
+
+        completed = build_routing_receipt({
+            "selected": "skill-a",
+            "source": "jev",
+            "hosted_attempted": True,
+            "request_count": 1,
+            "total_usage": {"cost": 0.002},
+        })
+        self.assertTrue(receipt_history.append_receipt_history(
+            completed, session_id="s1", turn_id="c1", now=clock, data_dir=self.data
+        ))
+        paired = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(paired["recorded_cost"]["value"], 0.002)
+        self.assertEqual(paired["recorded_cost"]["status"], "partial")
+        self.assertEqual(paired["recorded_cost"]["hosted_turns"], 2)
+        self.assertEqual(paired["recorded_cost"]["costed_hosted_turns"], 1)
+        self.assertEqual(paired["recorded_cost"]["unknown_cost_turns"], 1)
+
+    def test_recorded_cost_overflowing_sum_reports_unknown_and_valid_json(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        for turn in ("o1", "o2"):
+            receipt = build_routing_receipt({
+                "selected": "skill-a",
+                "source": "jev",
+                "hosted_attempted": True,
+                "request_count": 1,
+                "total_usage": {"cost": 1e308},
+            })
+            self.assertTrue(receipt_history.append_receipt_history(
+                receipt, session_id="s1", turn_id=turn, now=clock, data_dir=self.data
+            ))
+        report = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertIsNone(report["recorded_cost"]["value"])
+        self.assertEqual(report["recorded_cost"]["status"], "unknown")
+        encoded = json.dumps(report, sort_keys=True, allow_nan=False)
+        self.assertIn('"value": null', encoded)
+        text = wow.format_text(report)
+        self.assertIn("unknown (2/2 hosted turns costed; n=2, 7d, unknown)", text)
+        self.assert_cost_lines_have_no_unmeasured_claims(text)
+
+    def test_recorded_cost_preserves_full_precision_beyond_eight_decimals_in_json(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        for turn, cost in (("p1", 0.000123456789), ("p2", 0.000000000001)):
+            receipt = build_routing_receipt({
+                "selected": "skill-a",
+                "source": "jev",
+                "hosted_attempted": True,
+                "request_count": 1,
+                "total_usage": {"cost": cost},
+            })
+            self.assertTrue(receipt_history.append_receipt_history(
+                receipt, session_id="s1", turn_id=turn, now=clock, data_dir=self.data
+            ))
+        report = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(report["recorded_cost"]["value"], 0.00012345679)
+        self.assertEqual(report["recorded_cost"]["status"], "observed")
+        text = wow.format_text(report)
+        self.assertIn(": 0.000123 (2/2 hosted turns costed", text)
+        self.assert_cost_lines_have_no_unmeasured_claims(text)
+
+    def test_recorded_cost_effort_partial_and_malformed_empty_status(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "receipt-history.jsonl").write_text("", encoding="utf-8")
+        self.assertTrue(append_effort_record({
+            "session_id": "s1",
+            "turn_id": "e1",
+            "mode": "auto",
+            "cap": "high",
+            "effort": "low",
+            "jev_called": True,
+            "jev_latency_ms": 20,
+        }, now=clock, data_dir=self.data))
+        with (self.data / "effort-history.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write('{"bad": true}\n')
+        partial = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(partial["recorded_cost"]["uncosted_effort_jev_calls"], 1)
+        self.assertEqual(partial["recorded_cost"]["uncosted_effort_jev_calls_status"], "partial")
+        partial_text = wow.format_text(partial)
+        self.assertIn("Not costed here: 1 adaptive-effort Jev calls (partial)", partial_text)
+        self.assert_cost_lines_have_no_unmeasured_claims(partial_text)
+
+        (self.data / "effort-history.jsonl").write_text('{"bad": true}\n', encoding="utf-8")
+        malformed = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertIsNone(malformed["recorded_cost"]["uncosted_effort_jev_calls"])
+        self.assertEqual(malformed["recorded_cost"]["uncosted_effort_jev_calls_status"], "unknown")
+        malformed_text = wow.format_text(malformed)
+        self.assertIn("effort history partial, unknown count", malformed_text)
+        self.assert_cost_lines_have_no_unmeasured_claims(malformed_text)
+
 
 if __name__ == "__main__":
     unittest.main()
