@@ -15,6 +15,7 @@
 ### Changed
 
 - Native compatibility CI runs on Python 3.14 with dependencies from the pinned Hermes lockfile. A separate job runs the approval tests against current Hermes `main` and fails if a required native import or test fails. (#243, #246)
+- Refreshed the live skill selection, multi-skill, model recommendation and typed assessment benchmarks on OpenRouter Jev 1.13. The [unreleased scorecard](docs/BENCHMARKS.md#unreleased-measurements) includes comparison results, per-case evidence and provider-reported cost.
 
 ## 0.6.1 (2026-12-01)
 

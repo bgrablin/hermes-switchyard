@@ -68,6 +68,8 @@ RELEASE_FILES = (
     "docs/benchmarks/live-selector-c8e6008.json",
     "docs/benchmarks/live-selector-7dc77c8.json",
     "docs/benchmarks/live-selector-dd4477a.json",
+    "docs/benchmarks/live-selector-e044434.json",
+    "docs/benchmarks/text-scorecard-e044434.json",
     "docs/benchmarks/multi-skill-dd4477a.json",
     "docs/benchmarks/feature-battery-c8e6008.json",
     "docs/benchmarks/computer-use-goal-verified-felidae.json",

@@ -2,6 +2,17 @@
 
 ## Unreleased measurements
 
+On December 2, 2026, the four text benchmarks made 35 requests to OpenRouter `typesafe/jev-1.13` at Switchyard commit `e0444349dfb92f1e19b3ba1b5fcb420d77343ea3`. The total provider-reported cost was **$0.001762568**.
+
+| Task | Comparison on the same cases | Live Switchyard | Median provider latency |
+| --- | --- | --- | ---: |
+| Single-skill pick | Lexical match picked 7/12 correctly | Picked 12/12 correctly. Both arms abstained on all 6 no-fit tasks. | 149.7 ms |
+| Multi-skill pick | Single-pick API covered 0/5 required sets | Covered all 5 sets. Four selections matched exactly, and one included an extra skill. | 136.6 ms |
+| Model recommendation | Cheapest eligible local candidate matched 3/3 | Matched 3/3 | 130.8 ms |
+| Typed assessment | First listed answer was correct on 2/3 | Answered 3/3 correctly | 138.4 ms |
+
+The selector used all 24 frozen cases. Multi-skill used its five required-set cases and reused the single-pick observations. For model routing and assessment, the earlier artifact retained scenario descriptions and outcomes. This run reconstructed the inputs before collection and records them with the results. Those six cases are smoke tests. Computer use and whole-session outcomes were outside this run. [Selector report](benchmarks/live-selector-e044434.json) · [Supplemental cases, selections and costs](benchmarks/text-scorecard-e044434.json)
+
 At commit `a2a2ae327255131daeeb954087c1057caa21ca6a`, the automatic skill recommender ran in `local_only` and `off` modes on the 24 frozen selector tasks with the same 12-skill catalog. With routing off, all 24 turns were silent. With local routing on, it selected the expected skill in 5 of 12 single-skill cases, abstained on the other 7, and stayed silent on all 6 no-fit tasks. On 3 of the 5 required-set tasks, it selected one of the required skills. It abstained on the other 2 and on the ambiguous task. Both arms ran without a provider call. The earlier three-task automatic-routing smoke used different inputs. [Per-case results](benchmarks/automatic-routing-a2a2ae3.json)
 
 ## Released scorecard
