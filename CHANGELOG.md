@@ -16,7 +16,7 @@
 
 ### Changed
 
-- Names-only routing sends each skill name once in the request state, cutting measured cost by 23% on the frozen 72-skill cases. Opt-in description routing can nominate a finalist using its local description. On a separate 18-case suite, correct selections rose from 15 to 16. Default routing still missed all three #224 examples.
+- Names-only routing sends each skill name once in the request state, cutting measured cost by 23% on the frozen 72-skill cases. Opt-in description routing can nominate a finalist using its local description. On a separate suite, correct selections rose from 15 to 16 across 18 positive cases. Both versions abstained on all 16 no-fit cases. Default routing still missed all three #224 examples.
 
 - Native compatibility CI runs on Python 3.14 with dependencies from the pinned Hermes lockfile. A separate job runs the approval tests against current Hermes `main` and fails if a required native import or test fails. (#243, #246)
 - Refreshed the live skill selection, multi-skill, model recommendation and typed assessment benchmarks on OpenRouter Jev 1.13. The [v0.6.2 scorecard](docs/BENCHMARKS.md#v062-measurements) includes findings and provider-reported cost.

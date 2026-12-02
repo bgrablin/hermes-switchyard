@@ -2556,11 +2556,23 @@ class BrowserReliabilityTests(unittest.TestCase):
             "Read the docs without authentication.",
             "Read the public docs; do not sign in but browse without authentication.",
             "Inspect the docs without logging in.",
+            "Skip authentication and read the public docs.",
+            "Do not sign in; read the docs without approval.",
+            "Do not sign in to my account and browse without authentication.",
             "Check the homepage and never authenticate.",
         ):
             with self.subTest(goal=goal):
                 codes = browser_use.unsupported_dom_capabilities(goal, None, None)
                 self.assertEqual(codes, [])
+        for goal in (
+            "Do not skip authentication.",
+            "Never avoid authentication.",
+            "Do not sign in without approval.",
+            "Do not sign in to the dashboard without approval.",
+        ):
+            with self.subTest(goal=goal):
+                self.assertIn("dom_authentication_unsupported",
+                              browser_use.unsupported_dom_capabilities(goal, None, None))
         self.assertIn(
             "dom_authentication_unsupported",
             browser_use.unsupported_dom_capabilities("Sign in to the dashboard", None, None),
