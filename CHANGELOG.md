@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Fixed
+
+- `hermes switchyard stats` reports unknown cost for a failed hosted turn, including when no response was recorded or only a partial subtotal is available. A local skip and a completed hosted turn with an explicit zero cost still count as known zero. (#239)
+- Browser preflight accepts public-page requests that explicitly forbid signing in. It still declines requests that require authentication. (#240)
+- Successful native terminal results with `"error": null` are eligible for output compaction. (#241)
+- Human-readable routing receipts show `Skill load: Skipped (no skill selected)` when the router picks no skill. (#242)
+- Approval previews preserve the command separator after a masked container-login password on current Hermes, so the next command stays visible for review. (#243)
+- The reasoning-effort replay uses the Codex reasoning parameters supported by the installed Hermes version. (#244)
+- When Hermes has no hook for applying a model selection, the adapter reports `host_has_no_model_selection_apply_seam`. (#245)
+
+### Changed
+
+- Native compatibility CI runs on Python 3.14 with dependencies from the pinned Hermes lockfile. A separate job runs the approval tests against current Hermes `main` and fails if a required native import or test fails. (#243, #246)
+
 ## 0.6.1 (2026-12-01)
 
 This patch release fixes skill pre-loading and spill truncation, single-request catalog shortlisting, OpenRouter reasoning-mandatory Claude verbosity adaptation, Jev 1.14 alias resolution, and manifest metadata, and adds routing/re-fetch observability, `wow` recorded routing cost, and a secondary CLI alias.
