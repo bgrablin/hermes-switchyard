@@ -1,6 +1,6 @@
 # Hermes Switchyard benchmark results
 
-## Unreleased measurements
+## v0.6.2 measurements
 
 On December 2, 2026, the four text benchmarks made 35 requests to OpenRouter `typesafe/jev-1.13` at Switchyard commit `e0444349dfb92f1e19b3ba1b5fcb420d77343ea3`. The total provider-reported cost was **$0.001762568**.
 
@@ -15,7 +15,20 @@ The selector used all 24 frozen cases. Multi-skill used its five required-set ca
 
 At commit `a2a2ae327255131daeeb954087c1057caa21ca6a`, the automatic skill recommender ran in `local_only` and `off` modes on the 24 frozen selector tasks with the same 12-skill catalog. With routing off, all 24 turns were silent. With local routing on, it selected the expected skill in 5 of 12 single-skill cases, abstained on the other 7, and stayed silent on all 6 no-fit tasks. On 3 of the 5 required-set tasks, it selected one of the required skills. It abstained on the other 2 and on the ambiguous task. Both arms ran without a provider call. The earlier three-task automatic-routing smoke used different inputs. [Per-case results](benchmarks/automatic-routing-a2a2ae3.json)
 
-## Released scorecard
+### Full-catalog automatic routing (#224)
+
+At commit `69c436819f8ab63bc3cd12b5e1887539e5f91426`, OpenRouter Jev 1.13 received all 72 synthetic skill names on each of four requests. The router used its default selection thresholds. The expected skill was present in all three positive cases. Jev ranked a different skill first each time, and the router abstained on all three. It also correctly abstained on the no-fit control. Total provider-reported cost was **$0.000551460**. [Per-case rankings, gate reasons and usage](benchmarks/full-catalog-69c4368.json)
+
+| Public task | Expected skill | Highest-ranked skill | Router action |
+| --- | --- | --- | --- |
+| File or update an issue | `github` | `issue-triage` | Abstained |
+| Update a plugin across profiles | `hermes-plugin-configuration` | `hermes-profiles` | Abstained |
+| Explain the default slash commands | `hermes-agent` | `api-reference` | Abstained |
+| Explain why a shadow changes length | None | `literature-review` | Abstained |
+
+This run reproduces the missed selections on public paraphrases using a names-only catalog. The reporter's original catalog and an earlier Switchyard version were outside the measurement. [Issue #224](https://github.com/bgrablin/hermes-switchyard/issues/224)
+
+## Historical scorecard through v0.6.1
 
 **In plain words:**
 

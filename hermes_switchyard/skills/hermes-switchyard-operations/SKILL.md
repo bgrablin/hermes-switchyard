@@ -1,7 +1,7 @@
 ---
 name: hermes-switchyard-operations
 description: Use when operating or diagnosing Switchyard.
-version: 0.6.1
+version: 0.6.2
 author: bgrablin
 license: MIT
 platforms: [linux, macos, windows]

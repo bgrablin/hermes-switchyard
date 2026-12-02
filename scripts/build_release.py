@@ -64,6 +64,7 @@ RELEASE_FILES = (
     "docs/WOW-LOCAL-REPORT.md",
     "docs/benchmarks/awesome-jev-native-v2.json",
     "docs/benchmarks/automatic-routing-a2a2ae3.json",
+    "docs/benchmarks/full-catalog-69c4368.json",
     "docs/benchmarks/live-selector-c6d9b28.json",
     "docs/benchmarks/live-selector-c8e6008.json",
     "docs/benchmarks/live-selector-7dc77c8.json",
