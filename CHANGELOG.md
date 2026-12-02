@@ -17,8 +17,9 @@
 ### Changed
 
 - Native compatibility CI runs on Python 3.14 with dependencies from the pinned Hermes lockfile. A separate job runs the approval tests against current Hermes `main` and fails if a required native import or test fails. (#243, #246)
-- Refreshed the live skill selection, multi-skill, model recommendation and typed assessment benchmarks on OpenRouter Jev 1.13. The [v0.6.2 scorecard](docs/BENCHMARKS.md#v062-measurements) includes comparison results, per-case evidence and provider-reported cost.
+- Refreshed the live skill selection, multi-skill, model recommendation and typed assessment benchmarks on OpenRouter Jev 1.13. The [v0.6.2 scorecard](docs/BENCHMARKS.md#v062-measurements) includes findings and provider-reported cost.
 - Added a full-catalog automatic routing benchmark for #224. The hosted router missed all three reported examples with all 72 synthetic skills available and correctly abstained on the no-fit control.
+- The release ZIP includes the Markdown benchmark findings and omits individual benchmark result files.
 
 ## 0.6.1 (2026-12-01)
 

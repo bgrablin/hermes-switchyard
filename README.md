@@ -295,7 +295,7 @@ Switchyard v0.6.2 fixes approval previews on current Hermes, failed-turn cost re
 
 **Not included:** Research Navigator (F1) and DOM Progress & Recovery (F2) remain excluded after failing their release evaluations ([PR #132](https://github.com/bgrablin/hermes-switchyard/pull/132), [PR #135](https://github.com/bgrablin/hermes-switchyard/pull/135)). Don't install those PRs or copy their settings. Follow-up work is tracked in [issue #139](https://github.com/bgrablin/hermes-switchyard/issues/139).
 
-**v0.6.2 benchmarks.** In 35 live Jev 1.13 requests, explicit single-skill selection scored 12/12 (lexical baseline 7/12), multi-skill selection covered all 5 required sets with one extra skill, and model routing and typed assessment each passed 3/3 smoke cases. In a separate four-request automatic-routing benchmark for #224, all 72 synthetic skills reached the model. The router missed all three positive examples and correctly abstained on the no-fit control. Browser and desktop performance were last measured for v0.5.0. [Measured revisions, per-case results and historical comparisons](docs/BENCHMARKS.md#v062-measurements)
+**v0.6.2 benchmarks.** In 35 live Jev 1.13 requests, explicit single-skill selection scored 12/12 (lexical baseline 7/12), multi-skill selection covered all 5 required sets with one extra skill, and model routing and typed assessment each passed 3/3 smoke cases. In a separate four-request automatic-routing benchmark for #224, all 72 synthetic skills reached the model. The router missed all three positive examples and correctly abstained on the no-fit control. Browser and desktop performance were last measured for v0.5.0. [Measured revisions, findings and historical comparisons](docs/BENCHMARKS.md#v062-measurements)
 
 ## Learn more
 

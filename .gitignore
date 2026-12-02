@@ -24,6 +24,7 @@ __pycache__/
 .cache/
 
 # Evaluation output, release archives, raw runs, and local evidence
+/docs/benchmarks/
 evaluation/*results*.json
 dist/
 HANDOFF*.md

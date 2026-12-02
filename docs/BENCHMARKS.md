@@ -11,13 +11,13 @@ On December 2, 2026, the four text benchmarks made 35 requests to OpenRouter `ty
 | Model recommendation | Cheapest eligible local candidate matched 3/3 | Matched 3/3 | 130.8 ms |
 | Typed assessment | First listed answer was correct on 2/3 | Answered 3/3 correctly | 138.4 ms |
 
-The selector used all 24 frozen cases. Multi-skill used its five required-set cases and reused the single-pick observations. For model routing and assessment, the earlier artifact retained scenario descriptions and outcomes. This run reconstructed the inputs before collection and records them with the results. Those six cases are smoke tests. Computer use and whole-session outcomes were outside this run. [Selector report](benchmarks/live-selector-e044434.json) · [Supplemental cases, selections and costs](benchmarks/text-scorecard-e044434.json)
+The selector used all 24 frozen cases. Multi-skill used its five required-set cases and reused the single-pick observations. For model routing and assessment, the earlier artifact retained scenario descriptions and outcomes. This run reconstructed the inputs from those descriptions before collection. Those six cases are smoke tests. Computer use and whole-session outcomes were outside this run.
 
-At commit `a2a2ae327255131daeeb954087c1057caa21ca6a`, the automatic skill recommender ran in `local_only` and `off` modes on the 24 frozen selector tasks with the same 12-skill catalog. With routing off, all 24 turns were silent. With local routing on, it selected the expected skill in 5 of 12 single-skill cases, abstained on the other 7, and stayed silent on all 6 no-fit tasks. On 3 of the 5 required-set tasks, it selected one of the required skills. It abstained on the other 2 and on the ambiguous task. Both arms ran without a provider call. The earlier three-task automatic-routing smoke used different inputs. [Per-case results](benchmarks/automatic-routing-a2a2ae3.json)
+At commit `a2a2ae327255131daeeb954087c1057caa21ca6a`, the automatic skill recommender ran in `local_only` and `off` modes on the 24 frozen selector tasks with the same 12-skill catalog. With routing off, all 24 turns were silent. With local routing on, it selected the expected skill in 5 of 12 single-skill cases, abstained on the other 7, and stayed silent on all 6 no-fit tasks. On 3 of the 5 required-set tasks, it selected one of the required skills. It abstained on the other 2 and on the ambiguous task. Both arms ran without a provider call. The earlier three-task automatic-routing smoke used different inputs.
 
 ### Full-catalog automatic routing (#224)
 
-At commit `69c436819f8ab63bc3cd12b5e1887539e5f91426`, OpenRouter Jev 1.13 received all 72 synthetic skill names on each of four requests. The router used its default selection thresholds. The expected skill was present in all three positive cases. Jev ranked a different skill first each time, and the router abstained on all three. It also correctly abstained on the no-fit control. Total provider-reported cost was **$0.000551460**. [Per-case rankings, gate reasons and usage](benchmarks/full-catalog-69c4368.json)
+At commit `69c436819f8ab63bc3cd12b5e1887539e5f91426`, OpenRouter Jev 1.13 received all 72 synthetic skill names on each of four requests. The router used its default selection thresholds. The expected skill was present in all three positive cases. Jev ranked a different skill first each time, and the router abstained on all three. It also correctly abstained on the no-fit control. Total provider-reported cost was **$0.000551460**.
 
 | Public task | Expected skill | Highest-ranked skill | Router action |
 | --- | --- | --- | --- |
@@ -40,7 +40,7 @@ This run reproduces the missed selections on public paraphrases using a names-on
 
 The detailed tables, sources, and reproduction steps follow.
 
-**Scorecard currency (0.6.1):** Although `0.6.1` changed scored features (`#227`/`#231` on `client.py` alias resolution on the selector's request path, plus `#232`–`#235` on automatic skill routing and effort), no scorecard row was re-collected for **0.6.1** (re-collection remains pending). The single-skill (`jev_skill_select`) and multi-skill (`jev_skill_select_many`) rows were last collected for **0.6.0** against public commit `04786f3427625784a3568757a974b52009a63724` (#214) plus release-prep edits (`dd4477a` in the artifact filenames below was an unpublished local `release/v0.6.0` prep commit containing release-prep edits only—version bumps and release notes, with no plugin code change—over `04786f3427625784a3568757a974b52009a63724`). Plugin code changed after that measurement (#215, plus 0.6.1 changes `#227`/`#231` and `#232`–`#235`), so the 0.6.1 plugin source hash differs from the measured one. The selector baseline used OpenRouter `typesafe/jev-1.13-20260917` (and the multi-skill artifact recorded `requested_model: typesafe/jev-1.13` via OpenRouter without a resolved slug); direct TypeSafe `jev-latest` resolving to `jev-1.14.0` and OpenRouter `typesafe/jev-1.14` are unmeasured. The other feature-battery rows below—model route, assess, automatic skill routing, and computer use—remain **0.5.0-only**: their feature-battery measurements were collected at `c8e6008c6314e182fd7b100a30efb384db542ee8`, and computer-use DOM was re-bound to tip-main commit `a8dae196b0b9892eeb627829d97363ec3d4bb9c9` after #57+#58. Those rows were **not re-collected for 0.5.1 through 0.6.1**. Comparison arms vary by row. Human-readable benefits first. Hashes and reproduce steps are under [Proof](#proof). This page does not claim whole-agent improvement.
+**Scorecard currency (0.6.1):** Although `0.6.1` changed scored features (`#227`/`#231` on `client.py` alias resolution on the selector's request path, plus `#232`–`#235` on automatic skill routing and effort), no scorecard row was re-collected for **0.6.1**. The single-skill (`jev_skill_select`) and multi-skill (`jev_skill_select_many`) rows were last collected for **0.6.0** against public commit `04786f3427625784a3568757a974b52009a63724` (#214) plus release-prep edits (`dd4477a` was an unpublished local `release/v0.6.0` prep commit containing release-prep edits only—version bumps and release notes, with no plugin code change—over `04786f3427625784a3568757a974b52009a63724`). Plugin code changed after that measurement (#215, plus 0.6.1 changes `#227`/`#231` and `#232`–`#235`), so the 0.6.1 plugin source hash differs from the measured one. The selector baseline used OpenRouter `typesafe/jev-1.13-20260917` (and the multi-skill artifact recorded `requested_model: typesafe/jev-1.13` via OpenRouter without a resolved slug); direct TypeSafe `jev-latest` resolving to `jev-1.14.0` and OpenRouter `typesafe/jev-1.14` are unmeasured. The other feature-battery rows below—model route, assess, automatic skill routing, and computer use—remain **0.5.0-only**: their feature-battery measurements were collected at `c8e6008c6314e182fd7b100a30efb384db542ee8`, and computer-use DOM was re-bound to tip-main commit `a8dae196b0b9892eeb627829d97363ec3d4bb9c9` after #57+#58. Those rows were **not re-collected for 0.5.1 through 0.6.1**. Comparison arms vary by row. Human-readable benefits first. Hashes and reproduce steps are under [Proof](#proof). This page does not claim whole-agent improvement.
 
 ## Per-feature scorecard
 
@@ -130,7 +130,7 @@ Install-default path: `AutomaticSkillRecommender` **`local_only`** vs **`off`** 
 
 ### Switchyard DOM (re-measured on tip-main dual-gate)
 
-Public Cat → Felidae Wikipedia race via `run_browser_goal` on tip-main `a8dae19` (includes [PR #57](https://github.com/bgrablin/hermes-switchyard/pull/57) dual-gate + #58). Artifact: [`computer-use-goal-verified-felidae.json`](benchmarks/computer-use-goal-verified-felidae.json).
+Public Cat → Felidae Wikipedia race via `run_browser_goal` on tip-main `a8dae19` (includes [PR #57](https://github.com/bgrablin/hermes-switchyard/pull/57) dual-gate + #58).
 
 | Field | Value |
 | --- | --- |
@@ -161,7 +161,6 @@ A concurrent Windows validation (Hermes 0.21.x) showed `jev_computer_use` callab
 
 | Field | Value |
 | --- | --- |
-| Report | [`live-selector-dd4477a.json`](benchmarks/live-selector-dd4477a.json) |
 | Report hash | `33fdf9abc371109505df813663c8bcd6ad691f43dee651c3ecf45af898194cfd` |
 | Plugin source hash | `350abb3f31f162fc53fa352cc051ab989de4ec53f866a83c38dbd8194cff8495` |
 | Collector source hash | `f9027bc10c214ba744a1aecaeeb388a00cef28c08e0c1ba410ade4c9d539d07b` |
@@ -171,15 +170,7 @@ A concurrent Windows validation (Hermes 0.21.x) showed `jev_computer_use` callab
 | Jev model | `typesafe/jev-1.13-20260917` via OpenRouter |
 | Provider calls | 24; report status `ok` |
 
-Earlier selector summaries remain available for historical comparison: [`live-selector-7dc77c8.json`](benchmarks/live-selector-7dc77c8.json) (0.5.4), [`live-selector-c8e6008.json`](benchmarks/live-selector-c8e6008.json), and [`live-selector-c6d9b28.json`](benchmarks/live-selector-c6d9b28.json). Each report is bound to its own plugin/collector hashes; do not mix hashes when citing results.
-
-### Multi-skill artifact (0.6.0: `04786f3` + release-prep edits, local prep `dd4477a`)
-
-[`multi-skill-dd4477a.json`](benchmarks/multi-skill-dd4477a.json) holds the per-task selections, scores, provider latency, and reported cost for the 5 required-set tasks. It records the same plugin source, dataset, and catalog hashes as the selector report above. The repository has no collector script for this row. The artifact states the method: call `routing.select_skills` with the frozen 12-skill catalog and the default threshold, through the same client and secret scope as the selector collector. 5 provider calls.
-
-### Feature battery artifact
-
-[`feature-battery-c8e6008.json`](benchmarks/feature-battery-c8e6008.json) holds the historical **0.5.0-only** multi-skill, model-route, assess, automatic, and computer-use rows. Its multi-skill row is superseded by the `dd4477a` artifact above. Its `plugin_tips` metadata records the selector/feature-microbench source tip as `c8e6008` and computer-use DOM tip as `a8dae19` (see the artifact).
+The v0.6.0 multi-skill test used five calls to `routing.select_skills` with the same frozen 12-skill catalog, default threshold and provider as the single-skill test. The older v0.5.0 feature measurements used `c8e6008` for the selector and `a8dae19` for the DOM run.
 
 ### Reproduce selector value report
 
@@ -199,7 +190,7 @@ PYTHONPATH=evaluation/benchmark:. python3 evaluation/benchmark/value_report.py \
   --output value-report.json
 ```
 
-The report refuses partial case sets, missing acknowledgement, dataset/catalog/source mismatches, failed provider rows, simulated rows, missing provider timing, or request-cap violations. Collectors resolve `OPENROUTER_API_KEY` through Hermes’ secret scope and never print it.
+The report refuses partial case sets, missing acknowledgement, dataset/catalog/source mismatches, failed provider rows, simulated rows, missing provider timing, or request-cap violations. Keep generated reports local. Publish summary findings in this document.
 
 ## Boundaries
 

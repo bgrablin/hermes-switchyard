@@ -81,7 +81,8 @@ class WindowsInstalledArchiveTests(unittest.TestCase):
         self.assertEqual(
             set(hashes), set(RELEASE_FILES) | {SOURCE_MANIFEST_NAME, CHECKSUMS_NAME}
         )
-        self.assertIn("docs/benchmarks/live-selector-7dc77c8.json", hashes)
+        self.assertIn("docs/BENCHMARKS.md", hashes)
+        self.assertFalse(any(path.startswith("docs/benchmarks/") for path in hashes))
         self.assertEqual(
             (installed / "plugin.yaml").read_bytes(),
             (ROOT / "plugin.yaml").read_bytes(),
