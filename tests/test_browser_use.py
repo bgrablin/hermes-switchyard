@@ -2552,15 +2552,25 @@ class BrowserReliabilityTests(unittest.TestCase):
         # Issue #240: read-only goals that explicitly say not to sign in must not be rejected.
         for goal in (
             "Read the public pricing page; do not sign in.",
+            "Read the public pricing page; do not sign in to my account.",
+            "Read the docs without authentication.",
             "Inspect the docs without logging in.",
             "Check the homepage and never authenticate.",
         ):
             with self.subTest(goal=goal):
                 codes = browser_use.unsupported_dom_capabilities(goal, None, None)
-                self.assertNotIn("dom_authentication_unsupported", codes)
+                self.assertEqual(codes, [])
         self.assertIn(
             "dom_authentication_unsupported",
             browser_use.unsupported_dom_capabilities("Sign in to the dashboard", None, None),
+        )
+        self.assertIn(
+            "dom_authentication_unsupported",
+            browser_use.unsupported_dom_capabilities("Open the dashboard; do not proceed without authentication.", None, None),
+        )
+        self.assertIn(
+            "dom_existing_session_unsupported",
+            browser_use.unsupported_dom_capabilities("Do not sign in, but use my account.", None, None),
         )
 
     def test_dom_type_text_uses_caller_value_without_provider_value(self):

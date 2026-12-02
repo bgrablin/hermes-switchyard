@@ -565,6 +565,10 @@ def _rate(numerator: int, denominator: int) -> float | None:
 
 def _turn_cost(receipt: Mapping[str, Any]) -> float | None:
     """Return a known cost, 0.0 when no hosted request ran, or None if unknown."""
+    if receipt.get("hosted_attempted") is True and (
+        receipt.get("hosted_succeeded") is False or receipt.get("hosted_error") is not None
+    ):
+        return None
     usage = receipt.get("total_usage")
     if not isinstance(usage, Mapping):
         return None

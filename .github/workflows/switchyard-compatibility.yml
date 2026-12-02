@@ -1,11 +1,10 @@
 name: Switchyard compatibility
 
 # CI coverage and retention:
-# - Every PR retains the required Ubuntu / Python 3.11 native Hermes check.
-# - Main pushes retain the full 2 OS x 3 Python matrix: standard hosted runner
-#   minutes are free for this public repository.
-# - Weekly and manual runs add non-required Python 3.14 pre-qualification and
-#   the report-only upstream HEAD job.
+# - Every PR retains the required Ubuntu / Python 3.14 native Hermes check
+#   (upstream Hermes pins runtime dependencies to Python 3.14).
+# - Main pushes and weekly/manual runs test both Ubuntu and Windows on Python 3.14.
+# - Weekly and manual runs also execute the report-only upstream HEAD job.
 # - One compatibility job defines all checks; only the planned matrix varies.
 #   tests/test_ci_contracts.py protects the event -> matrix coverage contract.
 on:
@@ -41,25 +40,16 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.11"}]}'
+            matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.14"}]}'
           elif [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             matrix='{"include":[
-              {"os":"ubuntu-latest","python-version":"3.11"},
-              {"os":"ubuntu-latest","python-version":"3.12"},
-              {"os":"ubuntu-latest","python-version":"3.13"},
-              {"os":"windows-latest","python-version":"3.11"},
-              {"os":"windows-latest","python-version":"3.12"},
-              {"os":"windows-latest","python-version":"3.13"},
-              {"os":"ubuntu-latest","python-version":"3.14"}
+              {"os":"ubuntu-latest","python-version":"3.14"},
+              {"os":"windows-latest","python-version":"3.14"}
             ]}'
           else
             matrix='{"include":[
-              {"os":"ubuntu-latest","python-version":"3.11"},
-              {"os":"ubuntu-latest","python-version":"3.12"},
-              {"os":"ubuntu-latest","python-version":"3.13"},
-              {"os":"windows-latest","python-version":"3.11"},
-              {"os":"windows-latest","python-version":"3.12"},
-              {"os":"windows-latest","python-version":"3.13"}
+              {"os":"ubuntu-latest","python-version":"3.14"},
+              {"os":"windows-latest","python-version":"3.14"}
             ]}'
           fi
           compact="$(printf '%s' "$matrix" | tr -d '\n ')"
@@ -73,7 +63,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
-    continue-on-error: ${{ matrix.python-version == '3.14' }}
     steps:
       - name: Check out candidate source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -127,7 +116,7 @@ jobs:
           fi
           # The installed wire replay exercises Anthropic's SDK, which is an
           # upstream optional extra outside [all]; use its upstream version pin.
-          UV_NO_CONFIG=1 uv pip install --python "$hermes_python" -e "${hermes_root}[all,dev,anthropic]"
+          UV_NO_CONFIG=1 uv pip install --python "$hermes_python" -e "${hermes_root}[all,anthropic]"
           test "$(git -C "$hermes_root" rev-parse --verify HEAD)" = "$HERMES_UPSTREAM_SHA"
           export PATH="$hermes_bin:$PATH"
           command -v hermes
@@ -184,7 +173,7 @@ jobs:
           UV_NO_CONFIG=1 uvx --from ruff==0.11.13 ruff check .
 
       - name: Populate the required Hermes job with an installed skill
-        if: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' }}
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -307,7 +296,7 @@ jobs:
           if [ "$last_rc" -eq 0 ] && [ -x "$hermes_venv/bin/python" ]; then
             hermes_python="$hermes_venv/bin/python"
             export PATH="$hermes_venv/bin:$PATH"
-            run_gate install uv pip install --python "$hermes_python" -e "${hermes_root}[all,dev,anthropic]"
+            run_gate install uv pip install --python "$hermes_python" -e "${hermes_root}[all,anthropic]"
           else
             not_run install
             last_rc=1

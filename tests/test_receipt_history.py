@@ -528,15 +528,17 @@ class GitSourceShaTests(unittest.TestCase):
         self.assertEqual(rh.resolve_git_source_sha(repo), expected)
 
     def test_failed_hosted_turn_with_zero_requests_has_unknown_cost(self):
-        # Issue #239: hosted_attempted=True with request_count=0 and empty usage
-        # must count as unknown cost, not $0.
-        failed_hosted = {"hosted_attempted": True, "request_count": 0, "total_usage": {}}
+        # Issue #239: failed hosted turns must count as unknown cost even with
+        # request_count=0 and empty usage or a partial subtotal from earlier calls.
+        failed_hosted = {"hosted_attempted": True, "hosted_succeeded": False, "request_count": 0, "total_usage": {}}
+        failed_partial = {"hosted_attempted": True, "hosted_succeeded": False, "hosted_error": "timeout", "request_count": 1, "total_usage": {"cost": 0.002}}
         local_only = {"hosted_attempted": False, "request_count": 0, "total_usage": {}}
         self.assertIsNone(rh._turn_cost(failed_hosted))
+        self.assertIsNone(rh._turn_cost(failed_partial))
         self.assertEqual(rh._turn_cost(local_only), 0.0)
-        stats = rh.compute_stats([{"receipt": failed_hosted}])
+        stats = rh.compute_stats([{"receipt": failed_hosted}, {"receipt": failed_partial}])
         self.assertEqual(stats["cost_known_turns"], 0)
-        self.assertEqual(stats["cost_unknown_turns"], 1)
+        self.assertEqual(stats["cost_unknown_turns"], 2)
 
 
 if __name__ == "__main__":

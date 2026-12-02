@@ -93,39 +93,29 @@ class CiContractTests(unittest.TestCase):
         prequal_cells = matrix_cells(guard.group("prequal_branch"))
         default_cells = matrix_cells(guard.group("default_branch"))
         required_cells = [
-            ("ubuntu-latest", "3.11"),
-            ("ubuntu-latest", "3.12"),
-            ("ubuntu-latest", "3.13"),
-            ("windows-latest", "3.11"),
-            ("windows-latest", "3.12"),
-            ("windows-latest", "3.13"),
+            ("ubuntu-latest", "3.14"),
+            ("windows-latest", "3.14"),
         ]
 
         self.assertEqual(
             pr_cells,
-            [("ubuntu-latest", "3.11")],
+            [("ubuntu-latest", "3.14")],
             "pull_request events must plan exactly one fast combo",
         )
         self.assertEqual(
             sorted(default_cells),
             sorted(required_cells),
-            "push events must plan the full 2 OS x 3 Python matrix",
+            "push events must plan the Ubuntu and Windows Python 3.14 matrix",
         )
         self.assertEqual(
             sorted(prequal_cells),
-            sorted(required_cells + [("ubuntu-latest", "3.14")]),
-            "schedule and workflow_dispatch events must add only the "
-            "Ubuntu/Python 3.14 pre-qualification cell",
+            sorted(required_cells),
+            "schedule and workflow_dispatch events must plan the Ubuntu and Windows Python 3.14 matrix",
         )
         self.assertNotIn(
-            '"python-version":"3.14"',
-            guard.group("pr_branch"),
-            "Python 3.14 must stay out of the required pull-request matrix",
-        )
-        self.assertIn(
             "continue-on-error: ${{ matrix.python-version == '3.14' }}",
             workflow,
-            "the Python 3.14 pre-qualification cell must be non-required",
+            "Python 3.14 is now the required native Hermes runtime",
         )
 
     def test_ruff_pin_matches_the_lint_configuration(self):
@@ -394,7 +384,7 @@ class CiContractTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         ubuntu, windows = workflow.split("\n  windows-installed-archive:\n", 1)
         for job in (ubuntu, windows):
-            self.assertIn('-e "${hermes_root}[all,dev,anthropic]"', job)
+            self.assertIn('-e "${hermes_root}[all,anthropic]"', job)
         self.assertIn("--source-sha \"$SWITCHYARD_SOURCE_SHA\"", workflow)
         self.assertIn("--version 0.6.1", workflow)
         self.assertIn("archive-sha256.json", workflow)
@@ -403,7 +393,7 @@ class CiContractTests(unittest.TestCase):
         self.assertIn("needs: build-verify-upload", windows)
         self.assertIn("runs-on: windows-latest", windows)
         self.assertIn("timeout-minutes: 30", windows)
-        self.assertIn("python-version: '3.11'", windows)
+        self.assertIn("python-version: '3.14'", windows)
         self.assertIn(
             "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", windows
         )

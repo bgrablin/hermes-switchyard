@@ -94,14 +94,20 @@ _CAPABILITY_SIGNALS = (
     ("dom_existing_session_unsupported", re.compile(r"(?i)\b(?:my (?:account|inbox|browser|session)|already (?:open|signed in|logged in|authenticated)|existing (?:session|browser|profile)|the browser i have open|current (?:session|browser|profile))\b")),
 )
 _NEGATED_CAPABILITY_PREFIX = re.compile(
-    r"(?i)(?:\b(?:do\s+not|don't|dont|never|without|avoid|no|not|skip|refuse\s+to|must\s+not|should\s+not)\s+(?:(?:try|attempt|need|have)\s+to\s+)?)$"
+    r"(?i)(?:\b(?:do\s+not|don't|dont|never|without|avoid|no|not|skip|refuse\s+to|must\s+not|should\s+not)\s+"
+    r"(?:(?:try|attempt|need|have)\s+to\s+)?"
+    r"(?:(?:sign\s*in|log\s*in|log\s*into|sign\s*into|log\s*on|authenticat\w*|access|use|open)\s+(?:(?:to|into|with|using)\s+)?)?)$"
+)
+_DOUBLE_NEGATION_WITHOUT = re.compile(
+    r"(?i)\b(?:do\s+not|don't|dont|never|cannot|can't|cant|must\s+not|should\s+not|won't|will\s+not|refuse\s+to)\s+"
+    r"[^,.;:!?]{0,32}\bwithout\s+$"
 )
 
 
 def _has_unnegated_signal(pattern: re.Pattern[str], text: str) -> bool:
     for match in pattern.finditer(text):
-        prefix = text[max(0, match.start() - 48):match.start()]
-        if not _NEGATED_CAPABILITY_PREFIX.search(prefix):
+        prefix = text[max(0, match.start() - 64):match.start()]
+        if _DOUBLE_NEGATION_WITHOUT.search(prefix) or not _NEGATED_CAPABILITY_PREFIX.search(prefix):
             return True
     return False
 _URL_IN_TEXT = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+", re.I)
