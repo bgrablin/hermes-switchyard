@@ -277,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
             bundled = work / "bundled"
             bundled.mkdir()
             env = _sparse_child_env(("PATH", "LANG", "TMPDIR"))
-            env.update({"HOME": str(work), "HERMES_HOME": str(home), "HERMES_BUNDLED_PLUGINS": str(bundled)})
+            env.update({"HOME": str(work), "USERPROFILE": str(work), "HERMES_HOME": str(home), "HERMES_BUNDLED_PLUGINS": str(bundled)})
             command = [sys.executable, str(Path(__file__).resolve()), "--child", str(home / "plugins" / "hermes-switchyard"),
                 args.source_sha, tree, args.provider, str(args.secret_home.resolve())]
             child = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=60)

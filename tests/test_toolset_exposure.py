@@ -724,8 +724,7 @@ class RealHermesExposureTests(unittest.TestCase):
                    parse_status=True, home=None, retain_home=False, catalog_error=False):
         """Run a hermes switchyard command for real and return plugin/Hermes answers.
 
-        When ``retain_home`` is true, the disposable HERMES_HOME is copied to a retained
-        directory returned as ``.home`` so a follow-up call can pass ``home=`` and reuse it.
+        When ``retain_home`` is true, the disposable HERMES_HOME is retained until test cleanup and returned as ``.home`` so a follow-up call can pass ``home=`` and reuse it.
         When ``home`` is provided, the existing profile is reused (plugin files not rewritten).
         """
         python, extra_environment = self.runner
@@ -794,19 +793,12 @@ class RealHermesExposureTests(unittest.TestCase):
             if completed.returncode != 0:
                 self.fail(f"probe failed with {completed.returncode}: {completed.stderr.strip()[-1500:]}")
             result = json.loads((base / "result.json").read_text(encoding="utf-8"))
-            retained_home = home
-            if retain_home and owns_temp:
-                retained_ctx = tempfile.TemporaryDirectory(prefix="switchyard-retained-", ignore_cleanup_errors=True)
-                self.addCleanup(retained_ctx.cleanup)
-                retained = Path(retained_ctx.name)
-                shutil.copytree(home, retained / "home")
-                # Preserve config mutations from ensure-toolsets
-                retained_home = retained / "home"
         finally:
-            if scratch_ctx is not None and not retain_home:
-                scratch_ctx.__exit__(None, None, None)
-            elif scratch_ctx is not None and retain_home:
-                scratch_ctx.__exit__(None, None, None)
+            if scratch_ctx is not None:
+                if retain_home:
+                    self.addCleanup(scratch_ctx.cleanup)
+                else:
+                    scratch_ctx.cleanup()
 
         self.assertEqual(result["exit_code"], expect_exit, result["stdout"])
         lines = result["stdout"].strip().splitlines()
@@ -829,7 +821,7 @@ class RealHermesExposureTests(unittest.TestCase):
             disabled=result["disabled_toolsets"],
             platform_toolsets=result.get("platform_toolsets"),
             exit_code=result["exit_code"],
-            home=retained_home,
+            home=home,
         )
 
     def assert_status_agrees_with_hermes(self, status, catalog_tools):

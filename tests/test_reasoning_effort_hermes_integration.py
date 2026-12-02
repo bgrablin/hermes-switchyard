@@ -549,7 +549,8 @@ class InstalledHermesEffortIntegrationTests(unittest.TestCase):
         self.assertIn("sYsTeMrOoT", env)
         self.assertEqual(env["sYsTeMrOoT"], parent["sYsTeMrOoT"])
         self.assertEqual(set(env), {"PATH", "PYTHONPATH", "TMPDIR", "LANG", "sYsTeMrOoT",
-            "HOME", "HERMES_HOME", "HERMES_BUNDLED_PLUGINS"})
+            "HOME", "USERPROFILE", "HERMES_HOME", "HERMES_BUNDLED_PLUGINS"})
+        self.assertEqual(env["USERPROFILE"], env["HOME"])
         self.assertNotEqual(env["HOME"], parent["HOME"])
         self.assertNotEqual(env["HERMES_HOME"], parent["HERMES_HOME"])
 
@@ -573,7 +574,7 @@ class InstalledHermesEffortIntegrationTests(unittest.TestCase):
             bundled = workspace / "bundled"
             bundled.mkdir()
             env = replay._sparse_child_env(("PATH", "PYTHONPATH", "TMPDIR", "LANG"))
-            env.update({"HOME": str(workspace), "HERMES_HOME": str(home),
+            env.update({"HOME": str(workspace), "USERPROFILE": str(workspace), "HERMES_HOME": str(home),
                         "HERMES_BUNDLED_PLUGINS": str(bundled)})
             result = subprocess.run(
                 [sys.executable, "-m", "tests.test_reasoning_effort_hermes_integration", "--child", str(plugin)],

@@ -54,7 +54,8 @@ class LiveEffortReplayTests(unittest.TestCase):
             self.assertIn("sYsTeMrOoT", env)
             self.assertEqual(env["sYsTeMrOoT"], parent["sYsTeMrOoT"])
             self.assertEqual(set(env), {"PATH", "LANG", "TMPDIR", "sYsTeMrOoT",
-                "HOME", "HERMES_HOME", "HERMES_BUNDLED_PLUGINS"})
+                "HOME", "USERPROFILE", "HERMES_HOME", "HERMES_BUNDLED_PLUGINS"})
+            self.assertEqual(env["USERPROFILE"], env["HOME"])
             self.assertNotEqual(env["HOME"], parent["HOME"])
             self.assertNotEqual(env["HERMES_HOME"], parent["HERMES_HOME"])
 
@@ -89,7 +90,7 @@ class LiveEffortReplayTests(unittest.TestCase):
         self.assertIn("sYsTeMrOoT", env)
         self.assertEqual(env["sYsTeMrOoT"], parent["sYsTeMrOoT"])
         self.assertEqual(set(env), {"PATH", "LANG", "TMPDIR", "sYsTeMrOoT",
-            "HOME", "HERMES_HOME", "HERMES_BUNDLED_PLUGINS", "PYTHONPATH"})
+            "HOME", "USERPROFILE", "HERMES_HOME", "HERMES_BUNDLED_PLUGINS", "PYTHONPATH"})
         self.assertNotEqual(env["HOME"], parent["HOME"])
         self.assertNotEqual(env["HERMES_HOME"], parent["HERMES_HOME"])
 
@@ -222,7 +223,7 @@ result = run_installed(Path(sys.argv[1]), sys.argv[2], sys.argv[3], 'openrouter'
 print(json.dumps(result))
 """
             env = replay._sparse_child_env(("PATH", "LANG", "TMPDIR"))
-            env.update({"HOME": str(work), "HERMES_HOME": str(home),
+            env.update({"HOME": str(work), "USERPROFILE": str(work), "HERMES_HOME": str(home),
                 "HERMES_BUNDLED_PLUGINS": str(bundled), "PYTHONPATH": str(ROOT)})
             result = subprocess.run([sys.executable, "-c", code,
                 str(home / "plugins" / "hermes-switchyard"), source_sha, tree, str(secret_home)],

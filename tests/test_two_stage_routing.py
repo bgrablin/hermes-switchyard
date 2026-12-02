@@ -507,13 +507,23 @@ class ExecutionTests(unittest.TestCase):
 
     def test_parallel_wall_time_beats_sequential_sum(self):
         delay = 0.3
-        transports = [responder(delay=delay) for _ in range(4)]
-        clients = [client_for(item) for item in transports]
-        started = time.monotonic()
+        intervals = []
+        respond = responder(delay=delay)
+
+        def timed_transport(payload):
+            started = time.monotonic()
+            response = respond(payload)
+            intervals.append((started, time.monotonic()))
+            return response
+
+        clients = [client_for(timed_transport) for _ in range(4)]
         result = run_two_stage(task=TASK, candidates=catalog(), client=clients[0],
                                client_pool=clients[1:], deadline_seconds=10.0)
-        elapsed = time.monotonic() - started
-        sequential = result["request_count"] * delay
+        self.assertEqual(len(intervals), result["request_count"])
+        # Compare actual transport time. Planning and host scheduling before
+        # the first request are outside the region that can run in parallel.
+        elapsed = max(end for _, end in intervals) - min(start for start, _ in intervals)
+        sequential = sum(end - start for start, end in intervals)
         self.assertLess(elapsed, sequential - delay * 0.5)
 
     def test_deadline_bounds_wall_time_and_reports_partial_accounting(self):
