@@ -45,6 +45,7 @@ from hermes_switchyard.two_stage_routing import (
     platform_decision,
     rank_stage1,
     run_two_stage,
+    select_stage2_finalists,
     skill_excerpt,
 )
 
@@ -207,6 +208,61 @@ class PlanTests(unittest.TestCase):
             min_probability=0.05,
         )
         self.assertEqual(ranked, ["c", "a", "b"])
+
+    def test_select_stage2_finalists_respects_detail_boundary_and_top_k(self):
+        candidates = {
+            "opaque-mail": {"name": "opaque-mail", "description": "Read and reply to email over IMAP and SMTP."},
+            "alpha": {"name": "alpha", "description": "alpha"},
+            "beta": {"name": "beta", "description": "Generic beta workflow."},
+            "gamma": {"name": "gamma", "description": "Generic gamma workflow."},
+        }
+        empty_stage1 = [(("opaque-mail", "alpha", "beta", "gamma"), {NONE: 0.99, "opaque-mail": 0.005, "alpha": 0.005})]
+        # Names-only never adds local description nominees.
+        names_only, added = select_stage2_finalists(
+            empty_stage1,
+            task="Read email over IMAP and reply via SMTP",
+            candidates_by_name=candidates,
+            hosted_detail=HOSTED_DETAIL_NAMES,
+            top_k=3,
+            min_probability=0.05,
+        )
+        self.assertEqual((names_only, added), ([], 0))
+
+        # Descriptions mode backfills empty stage-1 results from local descriptions.
+        backfilled, added = select_stage2_finalists(
+            empty_stage1,
+            task="Read email over IMAP and reply via SMTP",
+            candidates_by_name=candidates,
+            hosted_detail=HOSTED_DETAIL_DESCRIPTIONS,
+            top_k=3,
+            min_probability=0.05,
+        )
+        self.assertEqual(backfilled, ["opaque-mail"])
+        self.assertEqual(added, 1)
+
+        # When stage 1 fills top_k, a strong local description match claims the last slot without displacing rank 1.
+        full_stage1 = [(("opaque-mail", "alpha", "beta", "gamma"), {"alpha": 0.5, "beta": 0.3, "gamma": 0.19, "opaque-mail": 0.01})]
+        promoted, added = select_stage2_finalists(
+            full_stage1,
+            task="Read email over IMAP and reply via SMTP",
+            candidates_by_name=candidates,
+            hosted_detail=HOSTED_DETAIL_DESCRIPTIONS,
+            top_k=3,
+            min_probability=0.05,
+        )
+        self.assertEqual(promoted, ["alpha", "beta", "opaque-mail"])
+        self.assertEqual(added, 1)
+
+        # Name-only overlap without description match is ignored.
+        name_trap, added = select_stage2_finalists(
+            empty_stage1,
+            task="Explain what opaque mail means",
+            candidates_by_name={"opaque-mail": {"name": "opaque-mail", "description": "Unrelated astronomy guide."}},
+            hosted_detail=HOSTED_DETAIL_DESCRIPTIONS,
+            top_k=3,
+            min_probability=0.05,
+        )
+        self.assertEqual((name_trap, added), ([], 0))
 
 
 class DataBoundaryTests(unittest.TestCase):
@@ -509,6 +565,51 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(len(transport.payloads), 1)
         self.assertEqual(result["selected"], "songsee")
         self.assertEqual(result["shortlist_policy"], SHORTLIST_POLICY_TWO_STAGE_SINGLE)
+        # Names-only direct requests omit redundant description == name entries in state.
+        for row in transport.payloads[0]["state"]["skills"]:
+            self.assertEqual(set(row), {"name"})
+
+    def test_stage2_local_description_nomination_rescues_opaque_skill(self):
+        rows = catalog(40, at=7)
+        rows[7] = {
+            "name": "himalaya",
+            "description": "Read, search, and send email over IMAP and SMTP from the terminal.",
+        }
+
+        def opaque_transport(payload: dict) -> dict:
+            answers = {}
+            for name, question in payload["questions"].items():
+                if question["type"] == "noul":
+                    answers[name] = {"noul": 0.92}
+                    continue
+                keys = list(question["criteria"])
+                if payload["state"].get("stage") == 2 and "himalaya" in keys:
+                    pick = "himalaya"
+                else:
+                    pick = NONE
+                rest = [key for key in keys if key != pick]
+                probabilities = {key: 0.01 / len(rest) for key in rest} if rest else {}
+                probabilities[pick] = 0.99 if rest else 1.0
+                answers[name] = {"choice": pick, "probabilities": probabilities, "confidence": 0.99}
+            return {"model": EXPECTED_MODEL, "answers": answers, "usage": {"cost": 0.0001}, "latency_ms": 10.0}
+
+        captured: list[dict] = []
+
+        def recording(payload: dict) -> dict:
+            captured.append(json.loads(json.dumps(payload)))
+            return opaque_transport(payload)
+
+        result = run_two_stage(
+            task="Check my inbox over IMAP and reply to the latest email from the terminal.",
+            candidates=rows,
+            client=client_for(recording),
+            config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_DESCRIPTIONS),
+        )
+        self.assertEqual(result["selected"], "himalaya")
+        self.assertEqual(result["stage2_local_nominee_count"], 1)
+        self.assertEqual(len(captured), 2)
+        self.assertIn("without descriptions", captured[0]["questions"]["needs_skill"]["instructions"])
+        self.assertIn("himalaya", captured[1]["questions"]["skill"]["criteria"])
 
     def test_result_feeds_a_valid_privacy_safe_receipt(self):
         transport = responder()

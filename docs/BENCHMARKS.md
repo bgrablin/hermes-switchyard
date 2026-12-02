@@ -28,6 +28,38 @@ At commit `69c436819f8ab63bc3cd12b5e1887539e5f91426`, OpenRouter Jev 1.13 receiv
 
 This run reproduces the missed selections on public paraphrases using a names-only catalog. The reporter's original catalog and an earlier Switchyard version were outside the measurement. [Issue #224](https://github.com/bgrablin/hermes-switchyard/issues/224)
 
+#### Follow-up diagnosis and live paired validation (#224)
+
+Tracing production configuration, wire ballots, ranking, and the `0.80` gates showed that the three positive bare-name cases in `evaluation/benchmark/full_catalog_cases.json` are **underdetermined from 72 bare names alone**:
+
+- Jev 1.13 ranked the expected skill in its top 3 on all three cases (`github` #2 behind `issue-triage`, `hermes-plugin-configuration` #2 behind `hermes-profiles`, `hermes-agent` #3 behind `api-reference` and `hermes-skills`).
+- Neither a cleaner names-only ballot with `__jev_none_of_these__`, nor an oracle-narrowed stage-2 recheck of only those 2–3 bare-name finalists, nor 72 independent `noul` questions resolves all three cases without descriptions.
+- Lowering the `0.80` gates on names-only ballots is unsafe: wrong top-1 `issue-triage` (`0.69`, runner-up `0.31`, `needs_skill=0.82`) outscored valid top-1 `git-change-preparation` (`0.60`, runner-up `0.35`, `needs_skill=0.91`).
+- The default `automatic_skill_hosted_detail=names` privacy boundary stays unchanged. Two general routing fixes were implemented instead: omitting redundant `"description": name` duplicates in `state["skills"]` for names-only direct requests (`hermes_switchyard/routing.py`), and adding local-description stage-2 finalist nomination (strictly bounded by `automatic_skill_recheck_top_k`, stage 1 still names-only, early-stop unchanged) plus accurate single-partition early-stop wording for opt-in `descriptions` and `excerpt` modes (`hermes_switchyard/two_stage_routing.py`).
+
+On December 2, 2026, a bounded live paired validation ran against OpenRouter `typesafe/jev-1.13` (resolving to `typesafe/jev-1.13-20260917`) across four frozen public synthetic evaluations (**249 paired requests**, total provider-reported cost **$0.025310040**; separate diagnostic probes added 47 requests / **$0.00540**):
+
+| Frozen 72-skill suite & arm | Positives hit | Positives abstained | Positives wrong | No-fit FP | Ambiguous abstained | Requests | Provider cost | Median latency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `two_stage/fixtures.json` (18 pos, 16 no-fit incl. 4 name traps) — `names` (patched) | 8/18 | 10/18 | 0/18 | 0/16 (0/4 traps) | n/a | 33 | $0.004588500 | 162.6 ms |
+| `two_stage/fixtures.json` — opt-in `descriptions` (unmodified `f213672`) | 15/18 | 3/18 | 0/18 | 0/16 (0/4 traps) | n/a | 48 | $0.004976412 | 147.6 ms |
+| `two_stage/fixtures.json` — opt-in `descriptions` (patched, local nomination) | **16/18** | **2/18** | **0/18** | **0/16** (0/4 traps) | n/a | 49 | $0.004999386 | 149.6 ms |
+| `benchmark/fixtures.json` in 72 skills (12 single, 6 no-fit, 1 ambig) — `names` (patched) | 7/12 | 4/12 | 1/12 | 0/6 | 1/1 | 19 | $0.002040570 | 144.8 ms |
+| `benchmark/fixtures.json` in 72 skills — opt-in `descriptions` (patched) | **11/12** | **0/12** | 1/12 | **0/6** | 1/1 | 32 | $0.002374596 | 139.9 ms |
+| `full_catalog_cases.json` (3 bare-name pos, 1 no-fit, no descriptions) — `names` (patched) | 0/3 | 3/3 | 0/3 | 0/1 | n/a | 4 | $0.000424284 | — |
+| Enriched 72-skill #224 + 8 frozen controls (3 #224 pos, 5 ctrl pos, 4 no-fit) — `names` (unmodified `f213672`) | 4/8 (0/3 #224, 4/5 ctrl) | 4/8 | 0/8 | 0/4 | n/a | 12 | $0.001654170 | 168.6 ms |
+| Enriched 72-skill #224 + 8 frozen controls — `names` (patched) | 4/8 (0/3 #224, 4/5 ctrl) | 4/8 | 0/8 | 0/4 | n/a | 12 | $0.001272642 | 154.6 ms |
+| Enriched 72-skill #224 + 8 frozen controls — opt-in `descriptions` (unmodified `f213672`) | **8/8** (3/3 #224, 5/5 ctrl) | **0/8** | **0/8** | **0/4** | n/a | 20 | $0.001484238 | 144.6 ms |
+| Enriched 72-skill #224 + 8 frozen controls — opt-in `descriptions` (patched) | **8/8** (3/3 #224, 5/5 ctrl) | **0/8** | **0/8** | **0/4** | n/a | 20 | $0.001495242 | 140.7 ms |
+
+**Key deltas and limits:**
+
+- **Names-only token/cost reduction:** Removing duplicate `"description": name` from `state["skills"]` cut input tokens and provider-reported cost by **23.1%** across all three `names`-only evaluations (`full_catalog_cases.json`: `3,279–3,286` → `2,522–2,529` input tokens/request, **$0.000551460** → **$0.000424284**; 19-case selector suite: **$0.002652640** → **$0.002040570**; 12-case enriched #224 + controls suite: `39,385` → `30,301` input tokens, **$0.001654170** → **$0.001272642**), with identical accuracy and `0` no-fit false positives.
+- **Default `names` vs opt-in `descriptions` on the enriched 72-skill #224 + controls suite:** With neutral local descriptions attached to all 72 names, default `names` egress still abstained on all 3 #224 positives plus `ctrl_ci_workflow` (`4/8` hits, `0/8` wrong, `0/4` no-fit FP across `no-fit`, slash punctuation, painted side profile, and ambiguous generic ticket). Opt-in `descriptions` recovered all 8 positives (`3/3` #224 + `5/5` independent controls at `0.98–1.00` confidence, `0/8` wrong) while early-stopping all 4 no-fits at stage 1 (`needs_skill` `0.03–0.27`, `0` descriptions sent).
+- **Opt-in `descriptions` with local-description nomination:** In the 72-skill `benchmark/fixtures.json` suite, opt-in `descriptions` recovered all 4 names-only abstentions (`7/12` → `11/12`, `0/6` no-fit FP, all 6 no-fits early-stopped at stage 1 with 0 descriptions sent; the sole wrong pick was `clear_postgres_migration_001` matching added filler `database-migrations`, whose task does not name PostgreSQL). In the 72-skill `two_stage/fixtures.json` suite, local-description nomination rescued opaque skill `himalaya` (`p01`) from `no_stage1_candidate` to an exact hit (`15/18` → `16/18`, `0/16` no-fit FP, `0/4` adversarial trap FP). The remaining 2 misses (`p02` `himalaya`, `p05` `qmd`) stopped at stage-1 `needs_skill_early_stop` (`0.24` and `0.29 < 0.30`) because stage 1 sees bare names only.
+- **Offline 403-skill simulation (non-claimable):** On `evaluation/two_stage/benchmark.py` (`FieldBoundOracle`, 18 positives / 16 no-fits across 403 skills), local-description nomination raised `two_stage_descriptions` hit rate from `11/18` (`0.6111`) to `15/18` (`0.8333`) and `two_stage_excerpt` from `13/18` (`0.7222`) to `18/18` (`1.0000`), with `0/16` false loads and `0` description bytes sent in `names` arms.
+- **Remaining boundary:** All measurements use public synthetic fixtures and single-turn routing calls; whole-agent session outcomes and real private catalogs remain unmeasured, `issue-followup` still omits an explicit "GitHub" mention in its prompt (relying on `github`'s description covering filing/commenting on issues versus `issue-triage` categorizing/labeling), and default `names`-only routing still abstains whenever bare skill slugs are ambiguous or opaque without descriptions.
+
 ## Historical scorecard through v0.6.1
 
 **In plain words:**
