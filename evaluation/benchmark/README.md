@@ -122,3 +122,11 @@ For `switchyard`, the resolved model must be one of the actual Jev aliases and t
 Scope boundary
 
 Live collection is operator-initiated and is not run by import, offline tests, or the normal CI workflow. Retained live evidence must be inspected at its exact source and request hashes; failed measurements remain failed and cannot enter a comparative report. Luna `max` is a user-selected baseline setting, not Hermes' quickest default. No numerical improvement is claimed. A whole-agent study must use fresh Hermes runs with and without the advisor, the same Luna model/reasoning/toolset, the same synthetic tasks, and independently verified outcomes. This directory enables that evidence collection; it is not proof of whole-agent gains.
+
+## Automatic routing with a full catalog (#224)
+
+From the repository root, use the pinned Hermes Python environment so the host redactor is available. This benchmark drives `AutomaticSkillRecommender.recommend` in hosted, always-call, names-only mode with default selection thresholds. It uses the three public task paraphrases from #224, one no-fit control, and a fixed synthetic 72-skill catalog. The expected skill names come from the report and stay out of the request labels. The original Windows catalog, private turns, and later agent skill loads are outside this reproduction.
+
+    PYTHONPATH=. python evaluation/benchmark/full_catalog.py
+
+The default uses a simulated decision client to check the instrumentation. For a separately authorized provider measurement, add `--live --public-synthetic-ack --max-requests 4 --output report.json`. Each case permits one OpenRouter Jev 1.13 request. Receipts go to a temporary Hermes home. The report records the actual Choice ballot size, whether it included the expected skill, the router's decision and its hosted gate reasons. A missing or incomplete ballot or provider error exits nonzero. A measured abstention on a positive case remains in the results as a miss.
