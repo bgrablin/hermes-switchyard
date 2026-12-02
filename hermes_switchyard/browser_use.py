@@ -102,11 +102,13 @@ _DOUBLE_NEGATION_WITHOUT = re.compile(
     r"(?i)\b(?:do\s+not|don't|dont|never|cannot|can't|cant|must\s+not|should\s+not|won't|will\s+not|refuse\s+to)\s+"
     r"[^,.;:!?]{0,32}\bwithout\s+$"
 )
+_CONTRASTING_CLAUSE = re.compile(r"\bbut\b", re.I)
 
 
 def _has_unnegated_signal(pattern: re.Pattern[str], text: str) -> bool:
     for match in pattern.finditer(text):
         prefix = text[max(0, match.start() - 64):match.start()]
+        prefix = _CONTRASTING_CLAUSE.split(prefix)[-1]
         if _DOUBLE_NEGATION_WITHOUT.search(prefix) or not _NEGATED_CAPABILITY_PREFIX.search(prefix):
             return True
     return False

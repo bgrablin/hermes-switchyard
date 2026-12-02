@@ -2554,6 +2554,7 @@ class BrowserReliabilityTests(unittest.TestCase):
             "Read the public pricing page; do not sign in.",
             "Read the public pricing page; do not sign in to my account.",
             "Read the docs without authentication.",
+            "Read the public docs; do not sign in but browse without authentication.",
             "Inspect the docs without logging in.",
             "Check the homepage and never authenticate.",
         ):
@@ -2567,6 +2568,10 @@ class BrowserReliabilityTests(unittest.TestCase):
         self.assertIn(
             "dom_authentication_unsupported",
             browser_use.unsupported_dom_capabilities("Open the dashboard; do not proceed without authentication.", None, None),
+        )
+        self.assertIn(
+            "dom_authentication_unsupported",
+            browser_use.unsupported_dom_capabilities("Open the dashboard but do not proceed without authentication.", None, None),
         )
         self.assertIn(
             "dom_existing_session_unsupported",

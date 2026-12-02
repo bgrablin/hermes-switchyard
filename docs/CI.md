@@ -40,8 +40,8 @@ Local equivalent from the Switchyard checkout with the pinned Hermes source at a
 SWITCHYARD_ROOT="$(pwd)"
 HERMES_SOURCE_ROOT="/path/to/hermes-agent"
 HERMES_VENV="$(mktemp -d)/hermes-switchyard-ci-venv"
-uv venv "$HERMES_VENV" --python 3.11
-uv pip install --python "$HERMES_VENV/bin/python" -e "$HERMES_SOURCE_ROOT[all,dev,anthropic]"
+uv venv "$HERMES_VENV" --python 3.14
+UV_NO_CONFIG=1 UV_PROJECT_ENVIRONMENT="$HERMES_VENV" uv sync --project "$HERMES_SOURCE_ROOT" --frozen --python 3.14 --extra all --extra anthropic
 HERMES_HOME="$(mktemp -d)" "$HERMES_VENV/bin/hermes" plugins validate --json "$SWITCHYARD_ROOT"
 HERMES_HOME="$(mktemp -d)" "$HERMES_VENV/bin/hermes" plugins doctor --ci "$SWITCHYARD_ROOT"
 REPORT="$(mktemp)"
