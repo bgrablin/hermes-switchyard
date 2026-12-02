@@ -1,0 +1,485 @@
+{
+  "actual_provider_calls": 0,
+  "candidate_catalog_hash": "d16e9d6e2c6850b9624083f7102004bea3ba9f6b3c0db8dd51988b544df8c070",
+  "dataset_hash": "97a7702c0fa0474a8b13e8b018f4a1c86d4b9f84cbe5cba4c5d7122df73b6c28",
+  "feature": "automatic_skill_routing",
+  "method": "Run AutomaticSkillRecommender.recommend once per heldout task in each mode, using the frozen candidate catalog and default thresholds. Each case and mode starts with a fresh recommender. Receipts are stored in an isolated Hermes home.",
+  "plugin_source_hash": "626c1df0bb1d8feb04b6657e1fef8de3e6117d7463729ab92eef171069327232",
+  "rows": [
+    {
+      "case_id": "clear_git_identity_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "git-change-preparation"
+        ],
+        "selected": "git-change-preparation",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": "git-change-preparation",
+        "status": "local_selection"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "clear_pr_permissions_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "github-code-review"
+        ],
+        "selected": "github-code-review",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": "github-code-review",
+        "status": "local_selection"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "clear_compose_health_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "docker-management"
+        ],
+        "selected": "docker-management",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": "docker-management",
+        "status": "local_selection"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "clear_postgres_migration_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "postgres-patterns"
+        ],
+        "selected": "postgres-patterns",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "clear_network_review_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "network-config-validation"
+        ],
+        "selected": "network-config-validation",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": "network-config-validation",
+        "status": "local_selection"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "clear_public_pdf_obligations_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "document-intelligence"
+        ],
+        "selected": "document-intelligence",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "no_fit_unit_conversion_001",
+      "expected": {
+        "label_type": "no_fit",
+        "required_skills": [],
+        "selected": null,
+        "status": "abstained"
+      },
+      "label_type": "no_fit",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "no_fit_sky_explanation_001",
+      "expected": {
+        "label_type": "no_fit",
+        "required_skills": [],
+        "selected": null,
+        "status": "abstained"
+      },
+      "label_type": "no_fit",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "no_fit_sort_words_001",
+      "expected": {
+        "label_type": "no_fit",
+        "required_skills": [],
+        "selected": null,
+        "status": "abstained"
+      },
+      "label_type": "no_fit",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "no_fit_reminder_rewrite_001",
+      "expected": {
+        "label_type": "no_fit",
+        "required_skills": [],
+        "selected": null,
+        "status": "abstained"
+      },
+      "label_type": "no_fit",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "no_fit_python_basics_001",
+      "expected": {
+        "label_type": "no_fit",
+        "required_skills": [],
+        "selected": null,
+        "status": "abstained"
+      },
+      "label_type": "no_fit",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "no_fit_button_colors_001",
+      "expected": {
+        "label_type": "no_fit",
+        "required_skills": [],
+        "selected": null,
+        "status": "abstained"
+      },
+      "label_type": "no_fit",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "near_cluster_rollout_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "kubernetes-patterns"
+        ],
+        "selected": "kubernetes-patterns",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "near_release_provenance_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "software-release-governance"
+        ],
+        "selected": "software-release-governance",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "near_dashboard_sql_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "postgres-patterns"
+        ],
+        "selected": "postgres-patterns",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "near_smart_plug_api_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "smart-home-local-apis"
+        ],
+        "selected": "smart-home-local-apis",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": "smart-home-local-apis",
+        "status": "local_selection"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "near_survey_sources_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "literature-review"
+        ],
+        "selected": "literature-review",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "near_workbook_export_001",
+      "expected": {
+        "label_type": "single",
+        "required_skills": [
+          "spreadsheet-delivery-certification"
+        ],
+        "selected": "spreadsheet-delivery-certification",
+        "status": "selected"
+      },
+      "label_type": "single",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "multi_git_pr_review_001",
+      "expected": {
+        "label_type": "required_set",
+        "required_skills": [
+          "git-change-preparation",
+          "github-code-review"
+        ],
+        "selected": null,
+        "status": "selected"
+      },
+      "label_type": "required_set",
+      "local_only": {
+        "selected": "github-code-review",
+        "status": "local_selection"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "multi_postgres_backup_001",
+      "expected": {
+        "label_type": "required_set",
+        "required_skills": [
+          "postgres-patterns",
+          "docker-management"
+        ],
+        "selected": null,
+        "status": "selected"
+      },
+      "label_type": "required_set",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "multi_report_studies_001",
+      "expected": {
+        "label_type": "required_set",
+        "required_skills": [
+          "document-intelligence",
+          "literature-review"
+        ],
+        "selected": null,
+        "status": "selected"
+      },
+      "label_type": "required_set",
+      "local_only": {
+        "selected": "document-intelligence",
+        "status": "local_selection"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "multi_vlan_home_automation_001",
+      "expected": {
+        "label_type": "required_set",
+        "required_skills": [
+          "network-config-validation",
+          "smart-home-local-apis"
+        ],
+        "selected": null,
+        "status": "selected"
+      },
+      "label_type": "required_set",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "multi_release_pr_proof_001",
+      "expected": {
+        "label_type": "required_set",
+        "required_skills": [
+          "github-code-review",
+          "software-release-governance"
+        ],
+        "selected": null,
+        "status": "selected"
+      },
+      "label_type": "required_set",
+      "local_only": {
+        "selected": "github-code-review",
+        "status": "local_selection"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    },
+    {
+      "case_id": "ambiguous_container_cluster_001",
+      "expected": {
+        "acceptable_skills": [
+          "docker-management",
+          "kubernetes-patterns"
+        ],
+        "label_type": "ambiguous",
+        "selected": null,
+        "status": "selected"
+      },
+      "label_type": "ambiguous",
+      "local_only": {
+        "selected": null,
+        "status": "local_abstention"
+      },
+      "off": {
+        "selected": null,
+        "status": "disabled"
+      }
+    }
+  ],
+  "source_sha": "a2a2ae327255131daeeb954087c1057caa21ca6a"
+}
