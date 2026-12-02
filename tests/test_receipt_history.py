@@ -527,6 +527,17 @@ class GitSourceShaTests(unittest.TestCase):
             self.skipTest("git rev-parse unavailable")
         self.assertEqual(rh.resolve_git_source_sha(repo), expected)
 
+    def test_failed_hosted_turn_with_zero_requests_has_unknown_cost(self):
+        # Issue #239: hosted_attempted=True with request_count=0 and empty usage
+        # must count as unknown cost, not $0.
+        failed_hosted = {"hosted_attempted": True, "request_count": 0, "total_usage": {}}
+        local_only = {"hosted_attempted": False, "request_count": 0, "total_usage": {}}
+        self.assertIsNone(rh._turn_cost(failed_hosted))
+        self.assertEqual(rh._turn_cost(local_only), 0.0)
+        stats = rh.compute_stats([{"receipt": failed_hosted}])
+        self.assertEqual(stats["cost_known_turns"], 0)
+        self.assertEqual(stats["cost_unknown_turns"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

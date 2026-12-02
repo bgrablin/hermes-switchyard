@@ -571,7 +571,7 @@ def _turn_cost(receipt: Mapping[str, Any]) -> float | None:
     cost = usage.get("cost")
     if isinstance(cost, (int, float)) and not isinstance(cost, bool):
         return float(cost)
-    if "cost" not in usage and receipt.get("request_count") == 0:
+    if "cost" not in usage and receipt.get("request_count") == 0 and receipt.get("hosted_attempted") is not True:
         return 0.0
     return None
 

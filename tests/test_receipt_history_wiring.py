@@ -306,6 +306,9 @@ class CliReceiptHistoryTests(_IsolatedHome):
         rendered = receipt_output.format_routing_receipt(failed)
         self.assertIn("Jev: 1 request in 87.5 ms; error: deadline exceeded", rendered)
         self.assertIn("Reason: deadline exceeded", rendered)
+        # Issue #242: abstention/no-selection in load mode must not claim advisory-only.
+        self.assertIn("Skill load: Skipped (no skill selected)", rendered)
+        self.assertNotIn("Not loaded (advisory only)", rendered)
 
     def test_human_empty_history_and_no_match_use_plain_language(self):
         code, output = self.run_command("receipt", "--last", "3", "--human")

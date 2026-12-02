@@ -181,10 +181,14 @@ class EnvelopeTests(unittest.TestCase):
                                               error_message="", truncated=False)))
 
     def test_malformed_failure_and_truncation_field_types_preserve_output(self):
-        for field in ("stderr", "error", "error_type", "error_message"):
+        for field in ("stderr", "error_type", "error_message"):
             for value in (None, False, 0, [], {}):
                 with self.subTest(field=field, value=value):
                     self.assertIsNone(self.prune(result(**{field: value})))
+        for value in (False, 0, [], {}):
+            with self.subTest(field="error", value=value):
+                self.assertIsNone(self.prune(result(error=value)))
+        self.assertIsNotNone(self.prune(result(error=None)))
         for value in (None, 0, "", "false", [], {}):
             with self.subTest(truncated=value):
                 self.assertIsNone(self.prune(result(truncated=value)))

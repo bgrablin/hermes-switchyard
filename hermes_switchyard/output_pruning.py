@@ -166,7 +166,8 @@ def prune_terminal_result(
         return None
     if (
         any(key in data and (not isinstance(data[key], str) or data[key] != "")
-            for key in ("stderr", "error", "error_type", "error_message"))
+            for key in ("stderr", "error_type", "error_message"))
+        or "error" in data and data["error"] is not None and (not isinstance(data["error"], str) or data["error"] != "")
         or "truncated" in data and data["truncated"] is not False
         or any(key in data and data[key] is not True for key in ("ok", "success"))
         or not _valid_result_status(data.get("status", "ok"))

@@ -2548,6 +2548,21 @@ class BrowserReliabilityTests(unittest.TestCase):
                 self.assertFalse(result["capabilities"]["upload"])
                 self.assertFalse(result["capabilities"]["existing_session"])
 
+    def test_negated_authentication_constraints_do_not_trigger_dom_preflight_refusal(self):
+        # Issue #240: read-only goals that explicitly say not to sign in must not be rejected.
+        for goal in (
+            "Read the public pricing page; do not sign in.",
+            "Inspect the docs without logging in.",
+            "Check the homepage and never authenticate.",
+        ):
+            with self.subTest(goal=goal):
+                codes = browser_use.unsupported_dom_capabilities(goal, None, None)
+                self.assertNotIn("dom_authentication_unsupported", codes)
+        self.assertIn(
+            "dom_authentication_unsupported",
+            browser_use.unsupported_dom_capabilities("Sign in to the dashboard", None, None),
+        )
+
     def test_dom_type_text_uses_caller_value_without_provider_value(self):
         session = FakeSession(
             {
