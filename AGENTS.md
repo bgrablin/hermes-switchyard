@@ -47,7 +47,7 @@ automatic reviews are paused.
 
 Watch the checks that start on that pull request and fix failures this
 change caused. Do not shrink or disable existing workflows to get green.
-The required check is Ubuntu / Python 3.11 / native Hermes. Workflow
+The required check is ubuntu-latest / Python 3.14 / native Hermes. Workflow
 lint, CodeQL, and Sourcery may also run. Do not treat a bot review as
 the merge decision.
 

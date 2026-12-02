@@ -154,7 +154,7 @@ class CiContractTests(unittest.TestCase):
         expected = {
             "live-jev.yml": [expected_pin],
             "release-candidate.yml": [expected_pin, expected_pin],
-            "switchyard-compatibility.yml": [expected_pin, expected_pin],
+            "switchyard-compatibility.yml": [expected_pin, expected_pin, expected_pin],
         }
         actual = {}
         for path in sorted(workflows.iterdir()):
@@ -262,6 +262,19 @@ class CiContractTests(unittest.TestCase):
             )
             self.assertEqual(self._unpinned_workflow_dependencies(workflows), [])
 
+    def test_approval_suite_gates_current_hermes_main(self):
+        from ruamel.yaml import YAML
+
+        workflow = YAML(typ="safe", pure=True).load(self._workflow_text())
+        job = workflow["jobs"]["approval-main"]
+        self.assertNotIn("if", job)
+        self.assertFalse(job.get("continue-on-error"))
+        for step in job["steps"]:
+            self.assertFalse(step.get("continue-on-error"))
+        commands = "\n".join(step.get("run", "") for step in job["steps"])
+        self.assertIn("--branch main", commands)
+        self.assertIn("-m unittest tests.test_approval_review tests.test_openrouter_model_aliases", commands)
+
     def test_upstream_head_report_runs_only_weekly_and_manually(self):
         """Keep the optional upstream report out of PR and main-push usage."""
         from ruamel.yaml import YAML
@@ -273,7 +286,7 @@ class CiContractTests(unittest.TestCase):
             {"push", "pull_request", "schedule", "workflow_dispatch"},
         )
         self.assertEqual(workflow["permissions"], {"contents": "read"})
-        self.assertEqual(set(workflow["jobs"]), {"plan", "compatibility", "upstream-head"})
+        self.assertEqual(set(workflow["jobs"]), {"plan", "compatibility", "approval-main", "upstream-head"})
         job = workflow["jobs"]["upstream-head"]
         self.assertEqual(
             job["if"],
@@ -372,7 +385,7 @@ class CiContractTests(unittest.TestCase):
         job_names = re.findall(r"(?m)^  ([a-zA-Z0-9_-]+):\n", jobs_section)
         self.assertEqual(
             job_names,
-            ["plan", "compatibility", "upstream-head"],
+            ["plan", "compatibility", "approval-main", "upstream-head"],
             "the pinned compatibility sequence must remain one job; the "
             "upstream report is a separate non-gating job",
         )

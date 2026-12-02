@@ -12,26 +12,21 @@ This repository has three separate CI boundaries. Offline checks never call Open
 
 ## Offline compatibility
 
-`.github/workflows/switchyard-compatibility.yml` runs the plugin's Python test and hygiene surface with the pinned Hermes range `>=3.11,<3.15`. Python 3.14 runs only as non-required pre-qualification on the weekly and manual extra lane; it is not part of the pinned Hermes runtime range or the required PR gate. One `plan` job computes an event-dependent matrix; one `compatibility` job runs the exact same pinned step sequence for every planned cell, so a future dependency, security, or test-command change updates one lane instead of two that could drift apart (`tests/test_ci_contracts.py` pins this).
+`.github/workflows/switchyard-compatibility.yml` runs the pinned native Hermes suite on Python 3.14. The pinned Hermes range `>=3.11,<3.15` describes the package metadata. Its runtime dependencies require Python 3.14. Pull requests run on Ubuntu. Pushes to `main`, weekly scheduled runs and manual dispatches run on both Ubuntu and Windows.
 
-- **Pull requests** run one fast combo: Ubuntu, Python 3.11. This fast check is the required branch-protection status check on `main`.
-- **Push to `main`** runs the full six-entry matrix: Ubuntu and Windows on Python 3.11/3.12/3.13. Standard GitHub-hosted runner minutes are free for this public repository, so every merge retains coverage across all supported OS and Python combinations.
-- **A weekly schedule (Monday 06:17 UTC) and manual `workflow_dispatch`** run the full six-entry matrix plus one Ubuntu / Python 3.14 pre-qualification cell. The 3.14 job has `continue-on-error`, is not included in the pull-request matrix, and is not a required status check. A failure is early compatibility signal while the pinned Hermes range stays `>=3.11,<3.15`.
+Every compatibility run also checks out current Hermes `main` on Ubuntu, records its SHA in the job summary, and runs the approval-review and OpenRouter model-alias suites against that checkout. A failing approval test fails the workflow.
 
 - **Lint** runs in every compatibility cell with the pinned runner and config: `uvx --from ruff==0.11.13 ruff check .` reads `ruff.toml`. Both files carry the same version, and `tests/test_ci_contracts.py` fails when the two drift.
 
 Superseded runs for the same pull request or branch are cancelled. Maintainers can still use `workflow_dispatch` for an explicit full-matrix rerun on any branch.
 
-The `upstream-head` job in the same compatibility workflow runs only on the weekly schedule or manual dispatch, never on a pull request or push. It fetches the public Hermes default-branch HEAD, records its exact SHA, and runs the native loader, seven-handler dispatch, hygiene checks, unit suite, and evaluation validation in one Ubuntu/Python 3.14 cell. The cell uploads per-step logs and receipts and writes the upstream SHA, exit codes, and unit-test count to its summary. It has `continue-on-error`; a failure is a report to investigate, not permission to move the pin or weaken the required Ubuntu/Python 3.11 check. Dispatch `Switchyard compatibility` on the candidate ref to inspect this job before merge.
-
-- Current upstream Hermes supports only Python 3.14; its broader `requires-python` range permits legacy upgrades, while core dependencies use `python_version >= '3.14'` markers.
-- The retained pin is the last upstream revision that installs on Python 3.11–3.13; the report-only job does not test current upstream on those interpreters.
+The `upstream-head` job in the same compatibility workflow runs only on the weekly schedule or manual dispatch, never on a pull request or push. It fetches the public Hermes default-branch HEAD, records its exact SHA, and runs the native loader, seven-handler dispatch, hygiene checks, unit suite, and evaluation validation in one Ubuntu/Python 3.14 cell. The cell uploads per-step logs and receipts and writes the upstream SHA, exit codes, and unit-test count to its summary. Its failures are advisory. Dispatch `Switchyard compatibility` on the candidate ref to inspect this broader report before merge.
 
 Each pinned compatibility matrix job:
 
 1. Fetches Hermes Agent at `d3fc37d081d254498a46226bdd2670f04fd082ad` into the runner's temporary directory outside the candidate workspace.
 2. Creates a venv outside the Hermes checkout with `uv venv`.
-3. Installs the pinned checkout with the upstream contributor setup, `uv pip install -e ".[all,dev,anthropic]"`.
+3. Installs the pinned checkout from the upstream lockfile with `uv sync --frozen --extra all --extra anthropic`.
 4. Runs `hermes plugins validate --json` and `hermes plugins doctor --ci` against this candidate.
 5. Runs `scripts/ci/check_native_hermes.py`, which uses Hermes' real manifest parser, directory loader, registration path, registry entries, and tool schemas. This proves every declared tool is registered with a well-formed schema; it does not call a handler.
 6. Runs `scripts/ci/check_native_tool_invocation.py`, which loads the same real registry entries and calls all seven registered handlers (`jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_assess`, `jev_model_route_approved`, `jev_session_search_rerank`, and `jev_computer_use`). Jev decisions use a synthetic HTTPS transport; computer-use actions use an in-memory synthetic native dispatcher that rejects every unexpected target instead of forwarding it to the host. No live network call, GUI action, credential, or cost; it exercises the real handler closures and validates meaningful terminal outcomes. A synthetic fixture does not prove live Jev or desktop behavior; those remain separate manual contracts.
@@ -188,9 +183,7 @@ required reviews, branch protection, or code-scanning workflows. See GitHub's
 This is a public repository using standard GitHub-hosted runners. Its runner
 minutes do not consume the private-repository included-minute allowance; reducing
 the main matrix would trade away immediate version coverage without saving paid
-Actions minutes. Main therefore retains all six supported OS/Python combinations,
-with the seventh pinned pre-qualification cell and upstream report on weekly and
-manual runs. See [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions).
+Actions minutes. Main tests both supported operating systems on Python 3.14. See [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions).
 
 Routine receipt retention is seven days. Compared with 14 days, that should
 roughly halve retained receipt bytes at a stable run rate. This is a storage

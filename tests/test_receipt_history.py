@@ -388,6 +388,22 @@ class StatsTests(_Isolated):
         self.assertAlmostEqual(stats["cost_per_turn_known"], 0.00075)
         json.dumps(stats, allow_nan=False)
 
+    def test_failed_hosted_usage_is_unknown_and_confirmed_zero_is_known(self):
+        failed = _hosted_failure("late_result_discarded")
+        cases = (
+            ("no-response", dict(failed, request_count=0, total_usage={}), None),
+            ("partial-response", dict(failed, total_usage={"cost": 0.002}), None),
+            ("local-skip", _receipt(), 0.0),
+            ("completed-hosted-zero", _hosted_selection(cost=0.0), 0.0),
+        )
+        for session, receipt, expected in cases:
+            with self.subTest(session=session):
+                self.assertTrue(self.append(receipt, session_id=session, turn_id="t"))
+                stats = rh.routing_stats(data_dir=self.data, session_id=session)
+                self.assertEqual(stats["cost_total_known"], expected)
+                self.assertEqual(stats["cost_known_turns"], int(expected is not None))
+                self.assertEqual(stats["cost_unknown_turns"], int(expected is None))
+
     def test_bypass_and_input_size_stats(self):
         bypassed = dict(_receipt(), hosted_skip_reason="trivial_turn", bypass_reason="trivial_turn", input_chars=0)
         hosted = dict(_hosted_selection(), bypass_reason=None, input_chars=120)
@@ -526,19 +542,6 @@ class GitSourceShaTests(unittest.TestCase):
         if not receipt_state.SOURCE_SHA_RE.fullmatch(expected):
             self.skipTest("git rev-parse unavailable")
         self.assertEqual(rh.resolve_git_source_sha(repo), expected)
-
-    def test_failed_hosted_turn_with_zero_requests_has_unknown_cost(self):
-        # Issue #239: failed hosted turns must count as unknown cost even with
-        # request_count=0 and empty usage or a partial subtotal from earlier calls.
-        failed_hosted = {"hosted_attempted": True, "hosted_succeeded": False, "request_count": 0, "total_usage": {}}
-        failed_partial = {"hosted_attempted": True, "hosted_succeeded": False, "hosted_error": "timeout", "request_count": 1, "total_usage": {"cost": 0.002}}
-        local_only = {"hosted_attempted": False, "request_count": 0, "total_usage": {}}
-        self.assertIsNone(rh._turn_cost(failed_hosted))
-        self.assertIsNone(rh._turn_cost(failed_partial))
-        self.assertEqual(rh._turn_cost(local_only), 0.0)
-        stats = rh.compute_stats([{"receipt": failed_hosted}, {"receipt": failed_partial}])
-        self.assertEqual(stats["cost_known_turns"], 0)
-        self.assertEqual(stats["cost_unknown_turns"], 2)
 
 
 if __name__ == "__main__":

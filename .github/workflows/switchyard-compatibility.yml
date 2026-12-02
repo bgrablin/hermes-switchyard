@@ -216,6 +216,40 @@ jobs:
           retention-days: 7
           compression-level: 9
 
+  approval-main:
+    name: Approval tests / current Hermes main
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out candidate source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Run approval tests against current Hermes main
+        shell: bash
+        run: |
+          set -euo pipefail
+          hermes_root="$RUNNER_TEMP/hermes-main"
+          git clone --quiet --depth 1 --branch main https://github.com/NousResearch/hermes-agent.git "$hermes_root"
+          git -C "$hermes_root" rev-parse HEAD >> "$GITHUB_STEP_SUMMARY"
+          export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/approval-venv"
+          export HERMES_HOME="$RUNNER_TEMP/approval-home"
+          uv sync --project "$hermes_root" --frozen --python 3.14 --extra all --extra anthropic
+          # Fail on missing native surfaces even when the offline suite would skip them.
+          PYTEST_CURRENT_TEST="offline approval test" "$UV_PROJECT_ENVIRONMENT/bin/python" - <<'PYTHON'
+          from agent.redact import redact_for_egress
+          from hermes_cli.plugins import resolve_pre_tool_block
+          from tools import approval
+          from tui_gateway.server import _approval_request_payload
+          PYTHON
+          "$UV_PROJECT_ENVIRONMENT/bin/python" -m unittest tests.test_approval_review tests.test_openrouter_model_aliases -v
+
   upstream-head:
     name: Upstream HEAD / Python ${{ matrix.python-version }} / report only
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
