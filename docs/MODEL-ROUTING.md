@@ -104,7 +104,7 @@ Offline tests prove registry validation, expiry, cheapest-qualified selection, p
 
 ### Checked upstream status
 
-The repository's reviewed Hermes Agent pin is commit `dad0057271f14da3278a91afd438c901b2fcc5f3`. Hermes exposes `llm_request` middleware that can change a request's model string on the existing provider connection. This is a possible application seam for a future evaluated router, including cross-vendor models on OpenRouter; it does not by itself select another provider connection. Switchyard still returns `applied: false` and does not use the seam for model switching. The model-routing follow-up is tabled in #165. Its first candidate should preserve the parent conversation and prefix cache, consider delegated children only through supported public interfaces, and evaluate shadow/replay evidence before application.
+The repository's reviewed Hermes Agent pin is commit `d3fc37d081d254498a46226bdd2670f04fd082ad`. Hermes exposes `llm_request` middleware that can change a request's model string on the existing provider connection. This is a possible application seam for a future evaluated router, including cross-vendor models on OpenRouter; it does not by itself select another provider connection. Switchyard still returns `applied: false` and does not use the seam for model switching. The model-routing follow-up is tabled in #165. Its first candidate should preserve the parent conversation and prefix cache, consider delegated children only through supported public interfaces, and evaluate shadow/replay evidence before application.
 
 ### Required host contract
 

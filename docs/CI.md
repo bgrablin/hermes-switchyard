@@ -12,11 +12,11 @@ This repository has three separate CI boundaries. Offline checks never call Open
 
 ## Offline compatibility
 
-`.github/workflows/switchyard-compatibility.yml` runs the plugin's Python test and hygiene surface with the pinned Hermes range `>=3.11,<3.14`. Python 3.14 runs only as non-required pre-qualification on the weekly and manual extra lane; it is not part of the pinned Hermes runtime range or the required PR gate. One `plan` job computes an event-dependent matrix; one `compatibility` job runs the exact same pinned step sequence for every planned cell, so a future dependency, security, or test-command change updates one lane instead of two that could drift apart (`tests/test_ci_contracts.py` pins this).
+`.github/workflows/switchyard-compatibility.yml` runs the plugin's Python test and hygiene surface with the pinned Hermes range `>=3.11,<3.15`. Python 3.14 runs only as non-required pre-qualification on the weekly and manual extra lane; it is not part of the pinned Hermes runtime range or the required PR gate. One `plan` job computes an event-dependent matrix; one `compatibility` job runs the exact same pinned step sequence for every planned cell, so a future dependency, security, or test-command change updates one lane instead of two that could drift apart (`tests/test_ci_contracts.py` pins this).
 
 - **Pull requests** run one fast combo: Ubuntu, Python 3.11. This fast check is the required branch-protection status check on `main`.
 - **Push to `main`** runs the full six-entry matrix: Ubuntu and Windows on Python 3.11/3.12/3.13. Standard GitHub-hosted runner minutes are free for this public repository, so every merge retains coverage across all supported OS and Python combinations.
-- **A weekly schedule (Monday 06:17 UTC) and manual `workflow_dispatch`** run the full six-entry matrix plus one Ubuntu / Python 3.14 pre-qualification cell. The 3.14 job has `continue-on-error`, is not included in the pull-request matrix, and is not a required status check. A failure is early compatibility signal while the pinned Hermes range stays `>=3.11,<3.14`.
+- **A weekly schedule (Monday 06:17 UTC) and manual `workflow_dispatch`** run the full six-entry matrix plus one Ubuntu / Python 3.14 pre-qualification cell. The 3.14 job has `continue-on-error`, is not included in the pull-request matrix, and is not a required status check. A failure is early compatibility signal while the pinned Hermes range stays `>=3.11,<3.15`.
 
 - **Lint** runs in every compatibility cell with the pinned runner and config: `uvx --from ruff==0.11.13 ruff check .` reads `ruff.toml`. Both files carry the same version, and `tests/test_ci_contracts.py` fails when the two drift.
 
@@ -29,7 +29,7 @@ The `upstream-head` job in the same compatibility workflow runs only on the week
 
 Each pinned compatibility matrix job:
 
-1. Fetches Hermes Agent at `dad0057271f14da3278a91afd438c901b2fcc5f3` into the runner's temporary directory outside the candidate workspace.
+1. Fetches Hermes Agent at `d3fc37d081d254498a46226bdd2670f04fd082ad` into the runner's temporary directory outside the candidate workspace.
 2. Creates a venv outside the Hermes checkout with `uv venv`.
 3. Installs the pinned checkout with the upstream contributor setup, `uv pip install -e ".[all,dev,anthropic]"`.
 4. Runs `hermes plugins validate --json` and `hermes plugins doctor --ci` against this candidate.
@@ -53,7 +53,7 @@ REPORT="$(mktemp)"
 HERMES_HOME="$(mktemp -d)" "$HERMES_VENV/bin/python" "$SWITCHYARD_ROOT/scripts/ci/check_native_hermes.py" \
   --plugin-root "$SWITCHYARD_ROOT" \
   --upstream-root "$HERMES_SOURCE_ROOT" \
-  --upstream-sha dad0057271f14da3278a91afd438c901b2fcc5f3 \
+  --upstream-sha d3fc37d081d254498a46226bdd2670f04fd082ad \
   --source-sha "$(git -C "$SWITCHYARD_ROOT" rev-parse --verify HEAD)" \
   --report "$REPORT"
 ```
@@ -89,7 +89,7 @@ HERMES_HOME="$(mktemp -d)" \
   --plugin-root "$SWITCHYARD_ROOT" \
   --upstream-root "$HERMES_SOURCE_ROOT" \
   --source-sha "$(git -C "$SWITCHYARD_ROOT" rev-parse --verify HEAD)" \
-  --upstream-sha dad0057271f14da3278a91afd438c901b2fcc5f3 \
+  --upstream-sha d3fc37d081d254498a46226bdd2670f04fd082ad \
   --secret-home "$HOME/.hermes" \
   --report "$(mktemp)"
 ```

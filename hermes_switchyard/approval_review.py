@@ -388,7 +388,7 @@ def _protect_display_substitutions(text, reserve, redact, *, double_quoted=False
     return "".join(parts)
 
 
-def _redact_command_credentials(text, mask, *, credential_context=False):
+def _redact_command_credentials(text, mask, *, credential_context=False, reserve=None):
     """Interpret short credential flags only within their own simple command."""
     edits = []
     words = []
@@ -525,6 +525,7 @@ def _redact_command_credentials(text, mask, *, credential_context=False):
             ):
                 raise ValueError("unknown_credential_scope")
             return
+        is_container_login = container and args[:1] == ["login"]
         i = start + 1
         while i < len(tokens):
             value = tokens[i]
@@ -539,14 +540,14 @@ def _redact_command_credentials(text, mask, *, credential_context=False):
                     if not mysql and i + 1 < len(tokens):
                         i += 1
                         match = matches[i]
-                        edits.append((match.start(), match.end(), mask(match.group())))
+                        edits.append((match.start(), match.end(), mask(match.group()), is_container_login))
                     break
                 if value.startswith(flag + "=") or (not flag.startswith("--") and value.startswith(flag) and len(value) > len(flag)):
                     raw = matches[i].group()
                     offset = raw.index(flag) + len(flag)
                     equal = "=" if raw[offset:offset + 1] == "=" else ""
                     replacement = flag + equal + mask(raw[offset + len(equal):])
-                    edits.append((matches[i].start(), matches[i].end(), replacement))
+                    edits.append((matches[i].start(), matches[i].end(), replacement, is_container_login))
                     break
             i += 1
 
@@ -565,14 +566,24 @@ def _redact_command_credentials(text, mask, *, credential_context=False):
     command()
     parts = []
     end = 0
-    for start, stop, replacement in sorted(edits):
+    for edit in sorted(edits):
+        start, stop, replacement = edit[:3]
+        pad_after = edit[3] if len(edit) > 3 else False
+        if pad_after and "[REDACTED]" in replacement:
+            # Keep [REDACTED] whitespace-delimited so host CLI-flag redactors
+            # recognize it as an existing marker instead of swallowing a
+            # following ';', substitution, or JSON closing quote.
+            tail = text[stop:stop + 1]
+            replacement = re.sub(r"\[REDACTED\](?! )", "[REDACTED] ", replacement) if tail != " " else re.sub(r"\[REDACTED\](?=[^ ])", "[REDACTED] ", replacement)
+        if reserve and "[REDACTED]" in replacement:
+            replacement = replacement.replace("[REDACTED]", reserve("[REDACTED]"))
         parts.extend((text[end:start], replacement))
         end = stop
     parts.append(text[end:])
     return "".join(parts)
 
 
-def _redact_data_credentials(text, mask):
+def _redact_data_credentials(text, mask, *, reserve=None):
     """Data has no shell operators; credentials consume the rest of their line."""
     lines = []
     folded = False
@@ -591,7 +602,12 @@ def _redact_data_credentials(text, mask):
         if matches:
             first = min(matches, key=lambda match: match.start("flag")
                         if match.re is _DATA_CREDENTIAL and match.group("flag") else match.start())
-            line = line[:first.end()] + mask(line[first.end():], quoted=True)
+            masked = mask(line[first.end():], quoted=True)
+            if first.re is not _DATA_HEADER and "[REDACTED]" in masked:
+                masked = re.sub(r"\[REDACTED\](?! )", "[REDACTED] ", masked)
+            if reserve and "[REDACTED]" in masked:
+                masked = masked.replace("[REDACTED]", reserve("[REDACTED]"))
+            line = line[:first.end()] + masked
         lines.append(line + ending)
         # Comments are passed one line at a time, so folding cannot consume a
         # later shell line. Heredoc data can include header continuations.
@@ -655,7 +671,7 @@ def _redact_display_text(text: str, cache=None, *, data=False, expand=True, cred
             double_quoted=data, credential_context=credential_context,
         )
     if not data:
-        text = _redact_command_credentials(text, mask, credential_context=credential_context)
+        text = _redact_command_credentials(text, mask, credential_context=credential_context, reserve=reserve)
     text = _DISPLAY_URL.sub(url, text)
 
     def scrub(value):
@@ -684,7 +700,7 @@ def _redact_display_text(text: str, cache=None, *, data=False, expand=True, cred
         return reserve(scrub(prefix + mask(body[:-1], quoted=True) + quote))
 
     if data:
-        text = _redact_data_credentials(text, mask)
+        text = _redact_data_credentials(text, mask, reserve=reserve)
     else:
         text = re.sub(_DISPLAY_QUOTED_HEADER.pattern + r"(?:\2|$)", quoted_header, text)
         for pattern in (_DISPLAY_HEADER, _DISPLAY_AUTH, _DISPLAY_ASSIGN, _DISPLAY_FLAG):

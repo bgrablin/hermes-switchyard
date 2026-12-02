@@ -638,12 +638,24 @@ class ApprovalScopeTests(unittest.TestCase):
             ("unicode quotes", "# {" + unicode_quote + "password" + unicode_quote + ": " +
              unicode_quote + secret + unicode_quote + "}\nrm tail", "withheld"),
         )
+        from hermes_switchyard.approval_review import redact_for_jev
+
         for name, command, expected in cases:
             with self.subTest(name=name):
+                # Without host scrubbing, Switchyard must always withhold escaped credentials.
+                self.approval_previews(command, host_scrubber=False, expected=expected, canaries=(secret,))
+                # With the real host scrubber, withhold whenever the secret survives host redaction;
+                # if the host redactor already scrubbed it cleanly, never leak the secret.
                 result = pre_tool_gate(tool_name="terminal", args={"command": command})
                 assert result is not None
                 self.assertNotIn(secret, result["message"])
-                self.approval_previews(command, expected=expected, canaries=(secret,))
+                scrubbed, _ = redact_for_jev(command)
+                if isinstance(scrubbed, str) and secret in scrubbed:
+                    self.approval_previews(command, expected=expected, canaries=(secret,))
+                elif ":uninspectable:" in result["rule_key"]:
+                    self.assert_withheld_preview("terminal", {"command": command}, "irreversible_operation", "command", (secret,))
+                else:
+                    self.assert_display_indicators(result["message"], command, "terminal", "irreversible_operation", "command", (secret,))
 
     def test_escaped_credential_controls_keep_display_outcomes(self):
         secret = "orch" + "id"
@@ -746,13 +758,25 @@ class ApprovalScopeTests(unittest.TestCase):
             captured.append(data["description"])
             return {"resolved": True, "choice": "deny"}
 
+        from hermes_switchyard.approval_review import redact_for_jev
+
         for name, tool, text in self.residual_credential_cases():
             field = "code" if tool == "execute_code" else "command"
             args = {field: text}
             with self.subTest(case=name):
-                self.assert_withheld_preview(tool, args, "irreversible_operation", field, (secret,))
+                # Without host scrubbing, every residual credential case must be withheld.
+                with patch("hermes_switchyard.approval_review.redact_for_jev", lambda x: (x, None)):
+                    self.assert_withheld_preview(tool, args, "irreversible_operation", field, (secret,))
+                scrubbed, _ = redact_for_jev(text)
+                host_left_residual = not isinstance(scrubbed, str) or secret in scrubbed
+                if host_left_residual:
+                    self.assert_withheld_preview(tool, args, "irreversible_operation", field, (secret,))
                 result = pre_tool_gate(tool_name=tool, args=args)
+                assert result is not None
                 self.assertNotIn(secret, result["message"])
+                is_withheld = ":uninspectable:" in result["rule_key"]
+                if host_left_residual:
+                    self.assertTrue(is_withheld)
                 for surface in ("cli", "gateway"):
                     with self.subTest(surface=surface), patch.object(
                         approval, "_yolo_active", return_value=False,
@@ -768,8 +792,9 @@ class ApprovalScopeTests(unittest.TestCase):
                         self.assertFalse(decision["approved"])
                         self.assertEqual(len(captured), before + 1)
                         self.assertNotIn(secret, captured[-1])
-                        self.assertIn("Input and target withheld", captured[-1])
-                        self.assertIn("only to this invocation", captured[-1])
+                        if is_withheld:
+                            self.assertIn("Input and target withheld", captured[-1])
+                            self.assertIn("only to this invocation", captured[-1])
                 self.assertEqual(args, {field: text})
 
     def test_cut_marker_text_in_paths_is_data(self):
@@ -1853,9 +1878,23 @@ class ApprovalScopeTests(unittest.TestCase):
                         for preview in self.approval_previews(combined):
                             self.assertNotIn("orchid", preview)
                             self.assertIn(operator + command, preview)
-        for command in ("mysql -p visible-db", "tar -u alice:orchid", "printf docker login -p orchid"):
+        for command in ("mysql -p visible-db", "tar -u alice:orchid"):
             for preview in self.approval_previews(command + "; rm after.txt"):
                 self.assertIn(command, preview)
+        # Switchyard's own command-boundary parser does not treat `docker login -p` inside
+        # `printf` as a credential flag (current Hermes's host redactor still matches it).
+        for preview in self.approval_previews("printf docker login -p orchid; rm after.txt", host_scrubber=False):
+            self.assertIn("printf docker login -p orchid", preview)
+
+    def test_host_masked_login_p_preserves_separator_and_distinct_withheld_keys(self):
+        # Issue #243: keep `;` separator visible with real host redaction and preserve
+        # distinct per-call rule_keys when a prompt with a host-masked value is withheld.
+        for preview in self.approval_previews("docker login -p orchid; rm after.txt"):
+            self.assertNotIn("orchid", preview)
+            self.assertIn("[REDACTED]", preview)
+            self.assertIn("; rm after.txt", preview)
+        withheld_cmd = "docker login -p orchid; echo " + "x" * 800 + "; rm tail"
+        self.assert_withheld_preview("terminal", {"command": withheld_cmd}, "irreversible_operation", "command", ("orchid",))
 
     def test_command_credential_values_keep_executable_substitutions(self):
         for prefix in ("curl -u", "curl --user=", "docker login -p ", "mysql -p", "sshpass -p "):
