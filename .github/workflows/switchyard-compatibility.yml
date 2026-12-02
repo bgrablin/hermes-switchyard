@@ -116,7 +116,7 @@ jobs:
           fi
           # The installed wire replay exercises Anthropic's SDK, which is an
           # upstream optional extra outside [all]; use its upstream version pin.
-          UV_NO_CONFIG=1 uv pip install --python "$hermes_python" -e "${hermes_root}[all,anthropic]"
+          UV_NO_CONFIG=1 UV_PROJECT_ENVIRONMENT="$hermes_venv" uv sync --project "$hermes_root" --frozen --python "${{ matrix.python-version }}" --extra all --extra anthropic
           test "$(git -C "$hermes_root" rev-parse --verify HEAD)" = "$HERMES_UPSTREAM_SHA"
           export PATH="$hermes_bin:$PATH"
           command -v hermes
@@ -296,7 +296,7 @@ jobs:
           if [ "$last_rc" -eq 0 ] && [ -x "$hermes_venv/bin/python" ]; then
             hermes_python="$hermes_venv/bin/python"
             export PATH="$hermes_venv/bin:$PATH"
-            run_gate install uv pip install --python "$hermes_python" -e "${hermes_root}[all,anthropic]"
+            run_gate install env UV_PROJECT_ENVIRONMENT="$hermes_venv" uv sync --project "$hermes_root" --frozen --python "${{ matrix.python-version }}" --extra all --extra anthropic
           else
             not_run install
             last_rc=1
