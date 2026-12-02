@@ -13,8 +13,8 @@ from typing import Any
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
-PINNED_HERMES_SHA = "dad0057271f14da3278a91afd438c901b2fcc5f3"
-PINNED_HERMES_PYTHON = ">=3.11,<3.14"
+PINNED_HERMES_SHA = "d3fc37d081d254498a46226bdd2670f04fd082ad"
+PINNED_HERMES_PYTHON = ">=3.11,<3.15"
 EXPECTED_PLUGIN = "hermes-switchyard"
 EXPECTED_MANIFEST_VERSION = 1
 EXPECTED_TOOLS = frozenset({

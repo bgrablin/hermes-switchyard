@@ -13,7 +13,7 @@ body:
     attributes:
       label: Plugin version
       description: Give the version from `hermes plugins list`, `hermes switchyard status --json`, or `plugin.yaml`.
-      placeholder: "0.6.1"
+      placeholder: "0.6.2"
     validations:
       required: true
   - type: dropdown

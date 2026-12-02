@@ -123,6 +123,8 @@ def run_installed(plugin: Path, source_sha: str, tree: str, provider: str, secre
         command = manager._plugin_commands["switchyard"]["handler"]
         from gateway.session_context import scoped_current_session_id
 
+        import inspect
+        reasoning_params = set(inspect.signature(_reasoning_fields).parameters)
         routes = (
             ("codex", "openai-codex", "gpt-6-astra-900k", "codex_responses"),
             ("anthropic", "anthropic", "claude-opus-5-5", "anthropic_messages"),
@@ -131,8 +133,17 @@ def run_installed(plugin: Path, source_sha: str, tree: str, provider: str, secre
         for label, route, model, api_mode in routes:
             def request_for(effort: str) -> dict:
                 if label == "codex":
-                    fields = _reasoning_fields(model, {}, effort=effort, enabled=True,
-                        replay_encrypted_reasoning=False, is_xai_responses=False, is_github_responses=False)
+                    kwargs = {
+                        "effort": effort,
+                        "enabled": True,
+                        "replay_encrypted_reasoning": False,
+                        "is_xai_responses": False,
+                    }
+                    if "is_github_responses" in reasoning_params:
+                        kwargs["is_github_responses"] = False
+                    if "profile_reasoning" in reasoning_params:
+                        kwargs["profile_reasoning"] = False
+                    fields = _reasoning_fields(model, {}, **kwargs)
                     return {"model": model, "input": "Synthetic public status.", **fields}
                 return {"model": model, "messages": [{"role": "user", "content": "Synthetic public status."}],
                     "max_tokens": 32, "thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
@@ -266,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
             bundled = work / "bundled"
             bundled.mkdir()
             env = _sparse_child_env(("PATH", "LANG", "TMPDIR"))
-            env.update({"HOME": str(work), "HERMES_HOME": str(home), "HERMES_BUNDLED_PLUGINS": str(bundled)})
+            env.update({"HOME": str(work), "USERPROFILE": str(work), "HERMES_HOME": str(home), "HERMES_BUNDLED_PLUGINS": str(bundled)})
             command = [sys.executable, str(Path(__file__).resolve()), "--child", str(home / "plugins" / "hermes-switchyard"),
                 args.source_sha, tree, args.provider, str(args.secret_home.resolve())]
             child = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=60)

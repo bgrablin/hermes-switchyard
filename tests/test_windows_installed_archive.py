@@ -69,7 +69,7 @@ class WindowsInstalledArchiveTests(unittest.TestCase):
         path, data, digest = verify_downloaded_artifact(
             self.folder / "download", ROOT, self.source_sha
         )
-        self.assertEqual(path.name, "hermes-switchyard-0.6.1.zip")
+        self.assertEqual(path.name, "hermes-switchyard-0.6.2.zip")
         self.assertEqual(digest, self.digest)
         return data
 
@@ -81,7 +81,8 @@ class WindowsInstalledArchiveTests(unittest.TestCase):
         self.assertEqual(
             set(hashes), set(RELEASE_FILES) | {SOURCE_MANIFEST_NAME, CHECKSUMS_NAME}
         )
-        self.assertIn("docs/benchmarks/live-selector-7dc77c8.json", hashes)
+        self.assertIn("docs/BENCHMARKS.md", hashes)
+        self.assertFalse(any(path.startswith("docs/benchmarks/") for path in hashes))
         self.assertEqual(
             (installed / "plugin.yaml").read_bytes(),
             (ROOT / "plugin.yaml").read_bytes(),
@@ -132,7 +133,7 @@ class WindowsInstalledArchiveTests(unittest.TestCase):
         loaded = SimpleNamespace(
             enabled=True, error=None, manifest=SimpleNamespace(
                 source="user", path=str(installed), name="hermes-switchyard",
-                version="0.6.1", provides_tools=["jev_assess"],
+                version="0.6.2", provides_tools=["jev_assess"],
             ), module=SimpleNamespace(__file__=str(installed / "__init__.py"), __name__=module_name),
             tools_registered=["jev_assess"],
         )
@@ -191,7 +192,7 @@ class WindowsInstalledArchiveTests(unittest.TestCase):
                 "--artifact-dir", str(self.folder / "download"),
                 "--source-root", str(ROOT), "--source-sha", self.source_sha,
                 "--upstream-root", str(ROOT),
-                "--upstream-sha", "dad0057271f14da3278a91afd438c901b2fcc5f3",
+                "--upstream-sha", "d3fc37d081d254498a46226bdd2670f04fd082ad",
                 "--hermes-home", str(self.folder / "nonexistent-home"),
                 "--report", str(report),
             ])
@@ -207,7 +208,7 @@ class WindowsInstalledArchiveTests(unittest.TestCase):
 
         args = argparse.Namespace(
             source_sha=self.source_sha,
-            upstream_sha="dad0057271f14da3278a91afd438c901b2fcc5f3",
+            upstream_sha="d3fc37d081d254498a46226bdd2670f04fd082ad",
             hermes_home=self.folder / "outside",
             artifact_dir=self.folder / "download",
             source_root=ROOT,
@@ -226,7 +227,7 @@ class WindowsInstalledArchiveTests(unittest.TestCase):
         home = self.folder / "runner-temp" / "candidate-home"
         args = argparse.Namespace(
             source_sha=self.source_sha,
-            upstream_sha="dad0057271f14da3278a91afd438c901b2fcc5f3",
+            upstream_sha="d3fc37d081d254498a46226bdd2670f04fd082ad",
             hermes_home=home,
             artifact_dir=self.folder / "download",
             source_root=ROOT,

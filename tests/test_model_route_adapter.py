@@ -193,6 +193,7 @@ class ModelRouteAdapterTests(unittest.TestCase):
         receipt = register_model_route_adapter(ctx)
         self.assertIs(receipt["registered"], True)
         self.assertEqual(receipt["mode"], "noop_seam_unavailable")
+        self.assertEqual(receipt["reason"], "host_has_no_model_selection_apply_seam")
         self.assertIs(receipt["applied_by_default"], False)
         self.assertEqual(last_registration()["mode"], "noop_seam_unavailable")
 

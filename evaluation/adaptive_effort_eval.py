@@ -623,7 +623,7 @@ def install_candidate(plugin_parent: Path, home: Path) -> Path:
 
 def child_environment(workspace: Path, home: Path, bundled: Path, *, live: bool) -> dict[str, str]:
     env = {key: os.environ[key] for key in CHILD_ENV_ALLOW if key in os.environ}
-    env.update({"HOME": str(workspace), "HERMES_HOME": str(home), "HERMES_BUNDLED_PLUGINS": str(bundled),
+    env.update({"HOME": str(workspace), "USERPROFILE": str(workspace), "HERMES_HOME": str(home), "HERMES_BUNDLED_PLUGINS": str(bundled),
                 "PYTHONDONTWRITEBYTECODE": "1"})
     if live:
         for key in CREDENTIAL_ENV:

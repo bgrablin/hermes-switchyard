@@ -1,6 +1,6 @@
 # Hermes Switchyard
 
-Version: 0.6.1
+Version: 0.6.2
 
 **Switchyard routes small turn decisions in [Hermes Agent](https://github.com/NousResearch/hermes-agent) through Jev, acts only within local limits you set, and writes a local receipt for each one.**
 
@@ -291,21 +291,11 @@ Before removing, save any receipts you want from the profile's `plugin-data/herm
 
 ## What's in this release
 
-This is version 0.6.1. The [changelog](CHANGELOG.md) lists every change and what is not included.
-
-**Highlights in 0.6.1:**
-
-- **Framed, spill-safe skill pre-loads and re-fetch tracking:** `load` mode frames pre-loaded skills, defers oversized bodies (`load_deferred`) instead of spilling them, skips setup-pending skills, and records `model_skill_views` / `skill_refetched` in history, `stats`, and `wow` (`automatic_skill_record_skill_view` stays opt-in/off).
-- **Single-request shortlist bypass and hosted-gate visibility:** catalogs that fit one Choice request skip prefiltering, larger catalogs enforce a 16-skill shortlist floor, and receipts/stats/human output surface `hosted_gate` and `offered_names`.
-- **OpenRouter Claude verbosity and router exclusion:** reasoning-mandatory Claude models on OpenRouter adapt top-level `verbosity`, and `adaptive_reasoning_effort_exclude_models` defaults to `["typesafe/jev-router*"]`.
-- **Jev 1.14 alias support:** admits TypeSafe `jev-1.14` / `jev-1.14.0` (so `jev-latest` can resolve to `jev-1.14.0`) and opt-in OpenRouter `typesafe/jev-1.14` / `typesafe/jev-1.14-20261014` with per-endpoint resolution tables (OpenRouter default stays `typesafe/jev-1.13`).
-- **Setup UX, CLI alias, and `wow` recorded cost:** `plugin.yaml` adds `requires_hermes: ">=0.21.3"`, settings labels/choices, and `.env`-backed secret fields; registers `hermes hermes-switchyard` as a secondary CLI alias; and adds top-level `recorded_cost` to `wow`.
-
-*Verification note:* the `0.6.1` OpenRouter Claude `verbosity` path (#233), pre-load framing / spill gate (#235), and 16-skill shortlist floor (#232) are verified offline with synthetic fixtures only; no live OpenRouter run, live re-fetch rate, or re-measured abstention recall has been collected yet.
+Switchyard v0.6.2 fixes approval previews on current Hermes, failed-turn cost reporting, browser preflight for public pages, native terminal output compaction, and routing receipts. The [changelog](CHANGELOG.md) lists the fixes and compatibility changes.
 
 **Not included:** Research Navigator (F1) and DOM Progress & Recovery (F2) remain excluded after failing their release evaluations ([PR #132](https://github.com/bgrablin/hermes-switchyard/pull/132), [PR #135](https://github.com/bgrablin/hermes-switchyard/pull/135)). Don't install those PRs or copy their settings. Follow-up work is tracked in [issue #139](https://github.com/bgrablin/hermes-switchyard/issues/139).
 
-**Benchmarks and scorecard currency:** Although `0.6.1` changed scored features (`#227`/`#231` on `client.py` alias resolution on the selector's request path, plus `#232`–`#235`), no scorecard row was re-collected for **0.6.1** (re-collection remains pending). Single-skill (`jev_skill_select`, 12/12 vs 7/12 lexical) and multi-skill (`jev_skill_select_many`, 5/5) rows were last collected for **0.6.0** against public commit `04786f3427625784a3568757a974b52009a63724` plus release-prep edits (unpublished local prep `dd4477a`, no plugin code change). All other feature-battery rows (model route, assess, automatic skill routing, and computer use) remain **0.5.0-only** (`c8e6008c6314e182fd7b100a30efb384db542ee8`; computer-use DOM re-bound at `a8dae196b0b9892eeb627829d97363ec3d4bb9c9`) and were **not re-collected for 0.5.1 through 0.6.1**. The selector baseline used OpenRouter `typesafe/jev-1.13-20260917` (multi-skill recorded `requested_model: typesafe/jev-1.13`); direct TypeSafe `jev-latest` (`jev-1.14.0`) and OpenRouter `typesafe/jev-1.14` are unmeasured. See the [benchmark report](docs/BENCHMARKS.md) for hashes and limits.
+**v0.6.2 benchmarks.** In 35 live Jev 1.13 requests, explicit single-skill selection scored 12/12 (lexical baseline 7/12), multi-skill selection covered all 5 required sets with one extra skill, and model routing and typed assessment each passed 3/3 smoke cases. In a separate four-request automatic-routing benchmark for #224, all 72 synthetic skills reached the model. The router missed all three positive examples and correctly abstained on the no-fit control. Browser and desktop performance were last measured for v0.5.0. [Measured revisions, findings and historical comparisons](docs/BENCHMARKS.md#v062-measurements)
 
 ## Learn more
 

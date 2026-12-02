@@ -388,6 +388,22 @@ class StatsTests(_Isolated):
         self.assertAlmostEqual(stats["cost_per_turn_known"], 0.00075)
         json.dumps(stats, allow_nan=False)
 
+    def test_failed_hosted_usage_is_unknown_and_confirmed_zero_is_known(self):
+        failed = _hosted_failure("late_result_discarded")
+        cases = (
+            ("no-response", dict(failed, request_count=0, total_usage={}), None),
+            ("partial-response", dict(failed, total_usage={"cost": 0.002}), None),
+            ("local-skip", _receipt(), 0.0),
+            ("completed-hosted-zero", _hosted_selection(cost=0.0), 0.0),
+        )
+        for session, receipt, expected in cases:
+            with self.subTest(session=session):
+                self.assertTrue(self.append(receipt, session_id=session, turn_id="t"))
+                stats = rh.routing_stats(data_dir=self.data, session_id=session)
+                self.assertEqual(stats["cost_total_known"], expected)
+                self.assertEqual(stats["cost_known_turns"], int(expected is not None))
+                self.assertEqual(stats["cost_unknown_turns"], int(expected is None))
+
     def test_bypass_and_input_size_stats(self):
         bypassed = dict(_receipt(), hosted_skip_reason="trivial_turn", bypass_reason="trivial_turn", input_chars=0)
         hosted = dict(_hosted_selection(), bypass_reason=None, input_chars=120)

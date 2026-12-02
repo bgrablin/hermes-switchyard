@@ -1,5 +1,5 @@
 name: hermes-switchyard
-version: 0.6.1
+version: 0.6.2
 author: bgrablin
 manifest_version: 1
 requires_hermes: ">=0.21.3"

@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  HERMES_UPSTREAM_SHA: dad0057271f14da3278a91afd438c901b2fcc5f3
+  HERMES_UPSTREAM_SHA: d3fc37d081d254498a46226bdd2670f04fd082ad
   TRUSTED_REPOSITORY: bgrablin/hermes-switchyard
 
 jobs:
@@ -129,10 +129,10 @@ jobs:
             --source-sha "$TRUSTED_SHA" \
             --checkout "$GITHUB_WORKSPACE"
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.14
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: '3.14'
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -158,8 +158,8 @@ jobs:
           set -euo pipefail
           hermes_root="$RUNNER_TEMP/hermes-agent"
           hermes_venv="$RUNNER_TEMP/switchyard-hermes-venv"
-          uv venv "$hermes_venv" --python 3.11
-          UV_NO_CONFIG=1 uv pip install --python "$hermes_venv/bin/python" -e "${hermes_root}[all,dev]"
+          uv venv "$hermes_venv" --python 3.14
+          UV_NO_CONFIG=1 UV_PROJECT_ENVIRONMENT="$hermes_venv" uv sync --project "$hermes_root" --frozen --python 3.14 --extra all
           test "$(git -C "$hermes_root" rev-parse --verify HEAD)" = "$HERMES_UPSTREAM_SHA"
           printf 'HERMES_PYTHON=%s\n' "$hermes_venv/bin/python" >> "$GITHUB_ENV"
           printf 'HERMES_HOME=%s\n' "$RUNNER_TEMP/switchyard-hermes-home" >> "$GITHUB_ENV"

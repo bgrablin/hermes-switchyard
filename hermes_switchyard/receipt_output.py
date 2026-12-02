@@ -63,6 +63,8 @@ def format_routing_receipt(
         lines.append("Skill load: Skipped (explicit override)")
     elif consumer_status == "mandatory_conflict":
         lines.append("Skill load: Skipped (mandatory skill conflict)")
+    elif not selected:
+        lines.append("Skill load: Skipped (no skill selected)")
     elif canonical["advisory_only"]:
         lines.append("Skill load: Not loaded (advisory only)")
     else:

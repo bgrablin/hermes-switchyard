@@ -93,6 +93,31 @@ _CAPABILITY_SIGNALS = (
     ("dom_authentication_unsupported", re.compile(r"(?i)\b(?:log ?in|log ?into|log ?out|sign ?in|sign ?into|sign ?up|sign ?out|log ?on|authenticat\w*|authoriz\w*|register(?:s|ed|ing|ation)?|credentials?)\b|\bpassword\b|\b2fa\b|verification code")),
     ("dom_existing_session_unsupported", re.compile(r"(?i)\b(?:my (?:account|inbox|browser|session)|already (?:open|signed in|logged in|authenticated)|existing (?:session|browser|profile)|the browser i have open|current (?:session|browser|profile))\b")),
 )
+_NEGATED_CAPABILITY_PREFIX = re.compile(
+    r"(?i)(?:\b(?:do\s+not|don't|dont|never|without|avoid|no|not|skip|refuse\s+to|must\s+not|should\s+not)\s+"
+    r"(?:(?:try|attempt|need|have)\s+to\s+)?"
+    r"(?:(?:sign\s*in|log\s*in|log\s*into|sign\s*into|log\s*on|authenticat\w*|access|use|open)\s+(?:(?:to|into|with|using)\s+)?)?)$"
+)
+_NEGATED_PREREQUISITE = re.compile(
+    r"(?i)\b(?:do\s+not|don't|dont|never|cannot|can't|cant|must\s+not|should\s+not|won't|will\s+not|refuse\s+to)\s+"
+    r"(?:[^,.;:!?]{0,32}\bwithout|(?:skip|avoid))\s+$"
+)
+# A trailing prerequisite may attach directly or after the sign-in destination.
+_TRAILING_PREREQUISITE = re.compile(
+    r"\s+(?:(?:to|into|with|using)\s+(?:(?!(?:and|or|but|without)\b)[\w'-]+\s+){1,6})?without\b",
+    re.I,
+)
+_CONTRASTING_CLAUSE = re.compile(r"\bbut\b", re.I)
+
+
+def _has_unnegated_signal(pattern: re.Pattern[str], text: str) -> bool:
+    for match in pattern.finditer(text):
+        prefix = text[max(0, match.start() - 64):match.start()]
+        prefix = _CONTRASTING_CLAUSE.split(prefix)[-1]
+        if (_NEGATED_PREREQUISITE.search(prefix) or not _NEGATED_CAPABILITY_PREFIX.search(prefix)
+                or _TRAILING_PREREQUISITE.match(text, match.end())):
+            return True
+    return False
 _URL_IN_TEXT = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+", re.I)
 _UNSAFE_URI = re.compile(r"(?i)\b(?:file|javascript|data|about|vbscript|blob):")
 _WIKI_FROM = re.compile(
@@ -893,7 +918,7 @@ def unsupported_dom_capabilities(goal: Any, text_inputs: Any, allowed_hotkeys: A
                 break
     text = goal if isinstance(goal, str) else ""
     for code, pattern in _CAPABILITY_SIGNALS:
-        if code not in codes and pattern.search(text):
+        if code not in codes and _has_unnegated_signal(pattern, text):
             codes.append(code)
     # Typing is available, but only with caller-supplied values. Detect the need
     # before any request so the loop does not burn Jev discovering a missing value.

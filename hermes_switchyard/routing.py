@@ -310,7 +310,10 @@ def _small_skill_request_parts(
     }
     state = {
         "task": task,
-        "skills": [{"name": key, "description": value} for key, value in criteria.items()],
+        "skills": [
+            {"name": key} if value == key else {"name": key, "description": value}
+            for key, value in criteria.items()
+        ],
     }
     return state, questions
 

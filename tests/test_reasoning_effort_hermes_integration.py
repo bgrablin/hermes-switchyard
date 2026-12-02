@@ -73,20 +73,7 @@ def _closed_origin_receipt(stdout: str) -> dict[str, str | bool] | None:
     return receipt
 
 
-def _isolated_replay(plugin_dir: Path) -> None:
-    # Imports happen only after the child has an isolated HOME and HERMES_HOME.
-    import anthropic
-    import httpx
-    import openai
-    from agent.anthropic_message_convert import convert_messages_to_anthropic
-    from agent.transports.codex import _reasoning_fields
-    from agent.turn_context import compose_user_api_content
-    from gateway.session_context import scoped_current_session_id
-    from hermes_cli.commands import resolve_command
-    from hermes_cli.middleware import apply_llm_request_middleware
-    from hermes_cli.plugins import get_plugin_manager, invoke_hook
-
-    manager = get_plugin_manager()
+def _installed_controller(manager, plugin_dir: Path):
     manager.discover_and_load(force=True)
     loaded = manager._plugins.get("hermes-switchyard")
     assert loaded is not None and loaded.enabled and loaded.error is None, "installed_plugin_not_enabled"
@@ -104,6 +91,24 @@ def _isolated_replay(plugin_dir: Path) -> None:
             and provenance["entrypoint_origin"] == "installed"
             and provenance["controller_origin"] == "installed"):
         raise AssertionError("installed_plugin_origin_mismatch")
+    return controller, provenance
+
+
+def _isolated_replay(plugin_dir: Path) -> None:
+    # Imports happen only after the child has an isolated HOME and HERMES_HOME.
+    import anthropic
+    import httpx
+    import openai
+    from agent.anthropic_message_convert import convert_messages_to_anthropic
+    from agent.transports.codex import _reasoning_fields
+    from agent.turn_context import compose_user_api_content
+    from gateway.session_context import scoped_current_session_id
+    from hermes_cli.commands import resolve_command
+    from hermes_cli.middleware import apply_llm_request_middleware
+    from hermes_cli.plugins import get_plugin_manager, invoke_hook
+
+    manager = get_plugin_manager()
+    controller, provenance = _installed_controller(manager, plugin_dir)
     assert resolve_command("switchyard") is None
     command = manager._plugin_commands["switchyard"]["handler"]
 
@@ -357,10 +362,6 @@ def _isolated_replay(plugin_dir: Path) -> None:
     manager.unload()
 
 
-class _ReachedPostProvenance(Exception):
-    """The local origin probe stops before SDK or provider behavior."""
-
-
 def _probe_origin(plugin_dir: Path, manifest_dir: Path, entrypoint: Path,
                   controller_file: Path) -> tuple[bool, str]:
     module_name = "hermes_plugins.synthetic_test.hermes_switchyard.reasoning_effort_adapter"
@@ -378,16 +379,12 @@ def _probe_origin(plugin_dir: Path, manifest_dir: Path, entrypoint: Path,
         _plugins={"hermes-switchyard": loaded}, _middleware={"llm_request": [controller.middleware]})
     output = io.StringIO()
     with (patch.dict(sys.modules, {module_name: SimpleNamespace(__file__=str(controller_file))}),
-          patch("hermes_cli.plugins.get_plugin_manager", return_value=manager),
-          patch("hermes_cli.commands.resolve_command", side_effect=_ReachedPostProvenance),
           redirect_stdout(output)):
         try:
-            _isolated_replay(plugin_dir)
-        except _ReachedPostProvenance:
-            return True, output.getvalue()
+            _installed_controller(manager, plugin_dir)
         except AssertionError:
             return False, output.getvalue()
-    raise AssertionError("origin probe reached SDK path unexpectedly")
+    return True, output.getvalue()
 
 
 class InstalledHermesEffortIntegrationTests(unittest.TestCase):
@@ -404,7 +401,8 @@ class InstalledHermesEffortIntegrationTests(unittest.TestCase):
             alias = base / "alias-parent" / ".." / "installed"
             self.assertEqual(alias.resolve(strict=True), installed.resolve(strict=True))
             self.assertFalse(adapter.resolve(strict=True).is_relative_to(alias))
-            accepted, output = _probe_origin(alias, alias, alias / "__init__.py", adapter)
+            with patch.dict(sys.modules, {"anthropic": None}):
+                accepted, output = _probe_origin(alias, alias, alias / "__init__.py", adapter)
             self.assertTrue(accepted)
             self.assertTrue(output.strip())
             receipt = json.loads(output.splitlines()[-1])
@@ -551,7 +549,8 @@ class InstalledHermesEffortIntegrationTests(unittest.TestCase):
         self.assertIn("sYsTeMrOoT", env)
         self.assertEqual(env["sYsTeMrOoT"], parent["sYsTeMrOoT"])
         self.assertEqual(set(env), {"PATH", "PYTHONPATH", "TMPDIR", "LANG", "sYsTeMrOoT",
-            "HOME", "HERMES_HOME", "HERMES_BUNDLED_PLUGINS"})
+            "HOME", "USERPROFILE", "HERMES_HOME", "HERMES_BUNDLED_PLUGINS"})
+        self.assertEqual(env["USERPROFILE"], env["HOME"])
         self.assertNotEqual(env["HOME"], parent["HOME"])
         self.assertNotEqual(env["HERMES_HOME"], parent["HERMES_HOME"])
 
@@ -575,7 +574,7 @@ class InstalledHermesEffortIntegrationTests(unittest.TestCase):
             bundled = workspace / "bundled"
             bundled.mkdir()
             env = replay._sparse_child_env(("PATH", "PYTHONPATH", "TMPDIR", "LANG"))
-            env.update({"HOME": str(workspace), "HERMES_HOME": str(home),
+            env.update({"HOME": str(workspace), "USERPROFILE": str(workspace), "HERMES_HOME": str(home),
                         "HERMES_BUNDLED_PLUGINS": str(bundled)})
             result = subprocess.run(
                 [sys.executable, "-m", "tests.test_reasoning_effort_hermes_integration", "--child", str(plugin)],

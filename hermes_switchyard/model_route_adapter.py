@@ -267,7 +267,7 @@ def register_model_route_adapter(ctx: Any) -> dict[str, Any]:
             "registered": True,
             "mode": "noop_seam_unavailable",
             "hermes_seam": seam,
-            "reason": "hermes_0_19_has_no_model_selection_apply_seam",
+            "reason": "host_has_no_model_selection_apply_seam",
             "integration_point": (
                 "hermes_switchyard.model_route_adapter.recommend_model_route"
             ),

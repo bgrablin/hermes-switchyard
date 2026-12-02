@@ -91,11 +91,17 @@ MAX_DETAIL_EXCERPT_CHARS = 1_200
 
 DEFAULT_RECHECK_TOP_K = 3
 MAX_RECHECK_TOP_K = 8
-# Local policy value, not a calibrated probability. Stop only when the hosted
+# Local policy values, not calibrated probabilities. Stop only when the hosted
 # needs_skill signal is clearly low; the final gate still uses the stricter
 # DEFAULT_SKILL_NEEDS_THRESHOLD.
 DEFAULT_EARLY_STOP_THRESHOLD = 0.30
 DEFAULT_STAGE1_MIN_PROBABILITY = 0.05
+# Local description nomination floors for opt-in stage-2 detail modes
+# (descriptions / excerpt). Backfill fills unused stage-2 slots; promote can
+# claim the last slot (when recheck_top_k >= 2) for a strong local description
+# match whose bare name stage 1 could not recognize.
+DEFAULT_STAGE2_LOCAL_MIN_SCORE = 0.15
+DEFAULT_STAGE2_LOCAL_PROMOTE_SCORE = 0.20
 DEFAULT_PARALLEL_REQUESTS = 4
 MAX_PARALLEL_REQUESTS = 8
 # Stage 1 partitions plus one stage-2 request, bounded like the legacy
@@ -134,6 +140,18 @@ _EARLY_STOP_QUESTION = {
         "Does this task need a specialized skill from the full catalog? The state lists only "
         "one partition; candidate_count is the full catalog size. Judge the task itself, not "
         "only the listed names."
+    ),
+    "criteria": {
+        "true": "The task needs a specialized procedure, tool, or domain constraint",
+        "false": "The task is conversational, trivial, or general knowledge",
+    },
+}
+_SINGLE_PARTITION_EARLY_STOP_QUESTION = {
+    "type": "noul",
+    "instructions": (
+        "Does this task need a specialized skill from the full catalog? The state lists "
+        "candidate names without descriptions; candidate_count is the full catalog size. "
+        "Judge the task itself, not only the listed names."
     ),
     "criteria": {
         "true": "The task needs a specialized procedure, tool, or domain constraint",
@@ -320,6 +338,7 @@ def _partition_parts(
     total_count: int,
     partition: int,
     include_needs_skill: bool,
+    single_partition: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Build the exact stage-1 state and questions for one partition."""
     state, questions = _skill_request_parts(
@@ -330,7 +349,9 @@ def _partition_parts(
         include_needs_skill=False,
     )
     if include_needs_skill:
-        questions["needs_skill"] = dict(_EARLY_STOP_QUESTION)
+        questions["needs_skill"] = dict(
+            _SINGLE_PARTITION_EARLY_STOP_QUESTION if single_partition else _EARLY_STOP_QUESTION
+        )
     return state, questions
 
 
@@ -348,7 +369,12 @@ def _partition_names(names: list[str], task: str) -> tuple[tuple[str, ...], ...]
             index = len(partitions)
             trial = current + [name]
             state, questions = _partition_parts(
-                trial, task=task, total_count=total, partition=index, include_needs_skill=index == 0
+                trial,
+                task=task,
+                total_count=total,
+                partition=index,
+                include_needs_skill=index == 0,
+                single_partition=index == 0,
             )
             criteria_bytes = len(
                 json.dumps(questions[f"skill_chunk_{index}"]["criteria"], ensure_ascii=False).encode("utf-8")
@@ -557,6 +583,93 @@ def rank_stage1(
     return [item[3] for item in scored[:top_k]]
 
 
+def _rank_local_descriptions(
+    task: str,
+    candidates_by_name: Mapping[str, Mapping[str, Any]],
+) -> list[tuple[float, int, str]]:
+    """Score local candidate descriptions against *task* without crossing the wire.
+
+    Only candidates whose local description adds text beyond the bare name are
+    scored; stage 1 already evaluated bare names. Ties preserve catalog order.
+    """
+    from .automatic import _tokens  # late import: automatic imports two_stage_routing
+
+    task_tokens = _tokens(task)
+    if not task_tokens:
+        return []
+    scored: list[tuple[float, int, str]] = []
+    for position, (name, row) in enumerate(candidates_by_name.items()):
+        if name == _SKILL_NONE:
+            continue
+        description = row.get("description") if isinstance(row, Mapping) else None
+        if not isinstance(description, str):
+            continue
+        stripped = description.strip()
+        if not stripped or stripped == name:
+            continue
+        desc_tokens = _tokens(stripped)
+        if not desc_tokens:
+            continue
+        overlap = task_tokens & desc_tokens
+        if not overlap:
+            continue
+        task_coverage = len(overlap) / len(task_tokens)
+        desc_coverage = len(overlap) / len(desc_tokens)
+        score = round((task_coverage * 0.6) + (desc_coverage * 0.4), 6)
+        scored.append((score, position, name))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return scored
+
+
+def select_stage2_finalists(
+    partition_answers: Sequence[tuple[tuple[str, ...], Mapping[str, float]]],
+    *,
+    task: str,
+    candidates_by_name: Mapping[str, Mapping[str, Any]],
+    hosted_detail: str,
+    top_k: int,
+    min_probability: float,
+    local_min_score: float = DEFAULT_STAGE2_LOCAL_MIN_SCORE,
+    local_promote_score: float = DEFAULT_STAGE2_LOCAL_PROMOTE_SCORE,
+) -> tuple[list[str], int]:
+    """Select up to *top_k* stage-2 finalists and report local-nominee count.
+
+    Under ``names`` detail, finalists come strictly from stage-1 hosted
+    probabilities (:func:`rank_stage1`). Under opt-in ``descriptions`` or
+    ``excerpt`` detail, local description matches can backfill unused stage-2
+    slots (``>= local_min_score``) and, when ``top_k >= 2``, a strong top-1
+    local description match (``>= local_promote_score``) not already present
+    claims the last slot without displacing stage-1 rank 1. The finalist list
+    never exceeds *top_k*.
+    """
+    finalists = rank_stage1(
+        partition_answers, top_k=top_k, min_probability=min_probability
+    )
+    if hosted_detail == HOSTED_DETAIL_NAMES or top_k < 1:
+        return finalists, 0
+    local_ranked = _rank_local_descriptions(task, candidates_by_name)
+    if not local_ranked:
+        return finalists, 0
+    added = 0
+    seen = set(finalists)
+    if len(finalists) < top_k:
+        for score, _position, name in local_ranked:
+            if len(finalists) >= top_k:
+                break
+            if score < local_min_score:
+                break
+            if name not in seen:
+                finalists.append(name)
+                seen.add(name)
+                added += 1
+        return finalists, added
+    top_score, _position, top_name = local_ranked[0]
+    if top_k >= 2 and top_name not in seen and top_score >= local_promote_score:
+        finalists[-1] = top_name
+        added = 1
+    return finalists, added
+
+
 # Execution -----------------------------------------------------------------------
 
 
@@ -611,6 +724,7 @@ def _decide_partition(
     partition: int,
     total_count: int,
     include_needs_skill: bool,
+    single_partition: bool = False,
 ) -> _PartitionResult:
     state, questions = _partition_parts(
         names,
@@ -618,6 +732,7 @@ def _decide_partition(
         total_count=total_count,
         partition=partition,
         include_needs_skill=include_needs_skill,
+        single_partition=single_partition,
     )
     key = f"skill_chunk_{partition}"
     operation_remaining_deadline()
@@ -800,6 +915,7 @@ def run_two_stage(
                 partition=index,
                 total_count=total,
                 include_needs_skill=index == 0,
+                single_partition=len(plan.partitions) == 1,
             )
 
         return job
@@ -938,8 +1054,11 @@ def _run_planned(
                     confidence=first.confidence,
                 )
 
-            finalists = rank_stage1(
+            finalists, local_nominees = select_stage2_finalists(
                 stage1,
+                task=task,
+                candidates_by_name=candidates_by_name,
+                hosted_detail=plan.hosted_detail,
                 top_k=plan.recheck_top_k,
                 min_probability=config.stage1_min_probability,
             )
@@ -988,6 +1107,7 @@ def _run_planned(
             base.update(
                 {
                     "stage2_offered_count": len(rows),
+                    "stage2_local_nominee_count": local_nominees,
                     "detail_withheld_count": withheld,
                     "detail_trimmed_count": trimmed,
                     "detail_sent_count": sum(

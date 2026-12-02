@@ -169,11 +169,4 @@ remain unqualified. This decision does not enable the pilot by default, release
 it, or install it in an active profile. PR #187 is stacked into #183's feature
 branch; merging it does not by itself put the feature on main.
 
-The [machine-readable report](benchmarks/awesome-jev-native-v2.json) contains all
-80 case-level measurements, grades, answer hashes, source hashes, controls and
-both percentile calculations. `evaluation/awesome_jev/summarize_native.py`
-reproduces the aggregate from the frozen run plus explicit answer grades. Raw
-observations, fixtures, frozen scripts, candidate sources and recovery manifests
-are retained in a separate audit archive; operational transcripts are not added
-to the source repository.
-
+The aggregate covers 80 case-level measurements. The benchmark uses explicit answer grades and two percentile calculations. The aggregation script is `evaluation/awesome_jev/summarize_native.py`.

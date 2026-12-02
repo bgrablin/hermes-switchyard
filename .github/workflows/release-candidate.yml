@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  HERMES_UPSTREAM_SHA: dad0057271f14da3278a91afd438c901b2fcc5f3
+  HERMES_UPSTREAM_SHA: d3fc37d081d254498a46226bdd2670f04fd082ad
 
 jobs:
   build-verify-upload:
@@ -36,10 +36,10 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=all)"
           printf 'SWITCHYARD_SOURCE_SHA=%s\n' "$source_sha" >> "$GITHUB_ENV"
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.14
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: '3.14'
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -65,8 +65,8 @@ jobs:
           set -euo pipefail
           hermes_root="$RUNNER_TEMP/hermes-agent"
           hermes_venv="$RUNNER_TEMP/switchyard-hermes-venv"
-          uv venv "$hermes_venv" --python 3.11
-          UV_NO_CONFIG=1 uv pip install --python "$hermes_venv/bin/python" -e "${hermes_root}[all,dev,anthropic]"
+          uv venv "$hermes_venv" --python 3.14
+          UV_NO_CONFIG=1 UV_PROJECT_ENVIRONMENT="$hermes_venv" uv sync --project "$hermes_root" --frozen --python 3.14 --extra all --extra anthropic
           test "$(git -C "$hermes_root" rev-parse --verify HEAD)" = "$HERMES_UPSTREAM_SHA"
           printf 'HERMES_PYTHON=%s\n' "$hermes_venv/bin/python" >> "$GITHUB_ENV"
           printf 'HERMES_HOME=%s\n' "$RUNNER_TEMP/switchyard-hermes-home" >> "$GITHUB_ENV"
@@ -90,7 +90,7 @@ jobs:
           rm -rf dist
           "$HERMES_PYTHON" scripts/build_release.py \
             --source-sha "$SWITCHYARD_SOURCE_SHA" \
-            --version 0.6.1 \
+            --version 0.6.2 \
             --output-dir dist
 
       - name: Verify extracted links and the actual native Hermes loader
@@ -99,7 +99,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/switchyard-release-receipts"
           "$HERMES_PYTHON" scripts/ci/verify_release_candidate.py \
-            --archive dist/hermes-switchyard-0.6.1.zip \
+            --archive dist/hermes-switchyard-0.6.2.zip \
             --source-root "$GITHUB_WORKSPACE" \
             --source-sha "$SWITCHYARD_SOURCE_SHA" \
             --upstream-root "$RUNNER_TEMP/hermes-agent" \
@@ -111,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           "$HERMES_PYTHON" scripts/ci/record_archive_sha256.py \
-            --archive dist/hermes-switchyard-0.6.1.zip \
+            --archive dist/hermes-switchyard-0.6.2.zip \
             --out "$RUNNER_TEMP/switchyard-release-receipts/archive-sha256.json"
 
       - name: Write release candidate summary
@@ -145,7 +145,7 @@ jobs:
           compression-level: 9
 
   windows-installed-archive:
-    name: Windows / Python 3.11 / installed candidate ZIP
+    name: Windows / Python 3.14 / installed candidate ZIP
     needs: build-verify-upload
     runs-on: windows-latest
     timeout-minutes: 30
@@ -163,7 +163,7 @@ jobs:
             archive_sha256 = $null
             installed_sha256 = $null
             plugin = 'hermes-switchyard'
-            version = '0.6.1'
+            version = '0.6.2'
             hermes_source_sha = $env:HERMES_UPSTREAM_SHA
             hermes_version = $null
             windows_version = @{ major = $identity.Major; minor = $identity.Minor; build = $identity.Build }
@@ -186,10 +186,10 @@ jobs:
           test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
           test -z "$(git status --porcelain --untracked-files=all)"
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.14
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: '3.14'
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -220,10 +220,10 @@ jobs:
           set -euo pipefail
           hermes_root="$RUNNER_TEMP/hermes-agent"
           hermes_venv="$RUNNER_TEMP/switchyard-hermes-venv"
-          uv venv "$hermes_venv" --python 3.11
+          uv venv "$hermes_venv" --python 3.14
           hermes_python="$hermes_venv/Scripts/python.exe"
           test -x "$hermes_python"
-          UV_NO_CONFIG=1 uv pip install --python "$hermes_python" -e "${hermes_root}[all,dev,anthropic]"
+          UV_NO_CONFIG=1 UV_PROJECT_ENVIRONMENT="$hermes_venv" uv sync --project "$hermes_root" --frozen --python 3.14 --extra all --extra anthropic
           test "$(git -C "$hermes_root" rev-parse --verify HEAD)" = "$HERMES_UPSTREAM_SHA"
           printf 'HERMES_PYTHON=%s\n' "$hermes_python" >> "$GITHUB_ENV"
 

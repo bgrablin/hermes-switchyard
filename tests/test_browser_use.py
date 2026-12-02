@@ -2548,6 +2548,48 @@ class BrowserReliabilityTests(unittest.TestCase):
                 self.assertFalse(result["capabilities"]["upload"])
                 self.assertFalse(result["capabilities"]["existing_session"])
 
+    def test_negated_authentication_constraints_do_not_trigger_dom_preflight_refusal(self):
+        # Issue #240: read-only goals that explicitly say not to sign in must not be rejected.
+        for goal in (
+            "Read the public pricing page; do not sign in.",
+            "Read the public pricing page; do not sign in to my account.",
+            "Read the docs without authentication.",
+            "Read the public docs; do not sign in but browse without authentication.",
+            "Inspect the docs without logging in.",
+            "Skip authentication and read the public docs.",
+            "Do not sign in; read the docs without approval.",
+            "Do not sign in to my account and browse without authentication.",
+            "Check the homepage and never authenticate.",
+        ):
+            with self.subTest(goal=goal):
+                codes = browser_use.unsupported_dom_capabilities(goal, None, None)
+                self.assertEqual(codes, [])
+        for goal in (
+            "Do not skip authentication.",
+            "Never avoid authentication.",
+            "Do not sign in without approval.",
+            "Do not sign in to the dashboard without approval.",
+        ):
+            with self.subTest(goal=goal):
+                self.assertIn("dom_authentication_unsupported",
+                              browser_use.unsupported_dom_capabilities(goal, None, None))
+        self.assertIn(
+            "dom_authentication_unsupported",
+            browser_use.unsupported_dom_capabilities("Sign in to the dashboard", None, None),
+        )
+        self.assertIn(
+            "dom_authentication_unsupported",
+            browser_use.unsupported_dom_capabilities("Open the dashboard; do not proceed without authentication.", None, None),
+        )
+        self.assertIn(
+            "dom_authentication_unsupported",
+            browser_use.unsupported_dom_capabilities("Open the dashboard but do not proceed without authentication.", None, None),
+        )
+        self.assertIn(
+            "dom_existing_session_unsupported",
+            browser_use.unsupported_dom_capabilities("Do not sign in, but use my account.", None, None),
+        )
+
     def test_dom_type_text_uses_caller_value_without_provider_value(self):
         session = FakeSession(
             {
