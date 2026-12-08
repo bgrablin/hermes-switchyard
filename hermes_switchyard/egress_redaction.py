@@ -232,9 +232,11 @@ def _is_non_secret_pin_label(prefix: str) -> bool:
                     core = stem
                     break
 
+    if suffix in _AUTH_ONLY_SUFFIXES:
+        return False
     if core in _NON_SECRET_PIN_WORDS:
         return True
-    if core.endswith("pin") and suffix not in _AUTH_ONLY_SUFFIXES:
+    if core.endswith("pin"):
         if core == "pin" and preceding and preceding[-1] in _HARDWARE_PIN_PREFIXES:
             return True
         if len(core) > 3 and core[:-3] in _HARDWARE_PIN_PREFIXES:

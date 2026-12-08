@@ -65,11 +65,15 @@ class NumericSecretRedactionTests(unittest.TestCase):
             "MFAOTP" + _EQ + "654321": "MFAOTP" + _EQ + "***",
             "auth_token" + _EQ + "987654321": "auth_token" + _EQ + "***",
             "client_secret" + _EQ + "55443322": "client_secret" + _EQ + "***",
+            "spin_secret" + _EQ + "88776655": "spin_secret" + _EQ + "***",
+            "spin_secret" + _EQ + "synthetic99": "spin_secret" + _EQ + "***",
             "device_passcode" + _EQ + "135790": "device_passcode" + _EQ + "***",
             "verify --pin 4321 --otp=123456 --otp-code 654321 --pin-code=1234 --hotp=654321 --passcode 0042": (
                 "verify --pin *** --otp=*** --otp-code *** --pin-code=*** --hotp=*** --passcode ***"
             ),
-            "auth --token 999999 --secret 88776655": "auth --token *** --secret ***",
+            "auth --token 999999 --secret 88776655 --hairpin-token 999999": (
+                "auth --token *** --secret *** --hairpin-token ***"
+            ),
         }
         for raw, expected in cases.items():
             with self.subTest(raw=raw):
