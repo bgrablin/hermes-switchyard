@@ -1785,11 +1785,52 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
                     expected_table[route["model"]][level],
                 )
 
-        # Verify host clamp_effort integration when Hermes is importable (skipped offline).
+    def test_native_clamp_delegates_to_hermes_clamp_effort(self):
+        from hermes_switchyard.effort_capabilities import EffortLookupPort
+
         try:
             from agent.reasoning_effort import clamp_effort as real_host_clamp
         except ImportError:
-            return
+            self.skipTest("Hermes host agent.reasoning_effort.clamp_effort not importable")
+
+        catalog = {
+            "anthropic/claude-opus-4.6": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "high", "medium", "low", "none"],
+                "mandatory": False,
+            },
+            "anthropic/claude-opus-5.5": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "xhigh", "high", "medium", "low"],
+                "mandatory": True,
+            },
+        }
+        expected_table = {
+            "anthropic/claude-opus-4.6": {
+                "none": "low",
+                "minimal": "low",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "high",
+                "max": "max",
+                "ultra": "max",
+            },
+            "anthropic/claude-opus-5.5": {
+                "none": "low",
+                "minimal": "low",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": "max",
+                "ultra": "max",
+            },
+        }
+        routes = tuple(
+            {"provider": "openrouter", "model": model, "api_mode": "chat_completions"}
+            for model in expected_table
+        )
         host_calls: list[tuple[str, tuple[str, ...]]] = []
 
         def recording_host_clamp(lvl, sup):

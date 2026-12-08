@@ -640,6 +640,70 @@ class EffortCapabilitiesResolverTests(unittest.TestCase):
             ("low", "medium", "high", "xhigh"),
         )
 
+    def test_native_claude_46_adaptive_max_default_lookup_omits_xhigh(self) -> None:
+        # Exercise the default lookup path (no injected capability_lookup) with a
+        # disposable HERMES_HOME and blocked network I/O.
+        with tempfile.TemporaryDirectory(prefix="sy-c46-default-") as tmp:
+            with (
+                mock.patch.dict(os.environ, {"HERMES_HOME": tmp}, clear=False),
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("network blocked")),
+            ):
+                jev = _CaptureJevClient()
+                controller = ReasoningEffortController(client_factory=lambda: jev)
+                controller.build_pre_llm_call_hook()(
+                    session_id="s-c46-default",
+                    task_id="s-c46-default",
+                    turn_id="t1",
+                    user_message="summarize the module structure",
+                )
+                req = {
+                    "model": "claude-opus-4-6",
+                    "thinking": {"type": "adaptive"},
+                    "output_config": {"effort": "max"},
+                    "messages": [],
+                }
+                controller.on_llm_request(
+                    req,
+                    session_id="s-c46-default",
+                    task_id="s-c46-default",
+                    turn_id="t1",
+                    provider="anthropic",
+                    model="claude-opus-4-6",
+                    api_mode="anthropic_messages",
+                )
+                self.assertEqual(len(jev.calls), 1)
+                offered = tuple(jev.calls[0][1]["reasoning_effort"]["criteria"])
+                self.assertEqual(offered, ("low", "medium", "high", "max"))
+                self.assertNotIn("xhigh", offered)
+
+                # Confirm newer Claude models still retain xhigh on the same default path.
+                jev_newer = _CaptureJevClient()
+                controller_newer = ReasoningEffortController(client_factory=lambda: jev_newer)
+                controller_newer.build_pre_llm_call_hook()(
+                    session_id="s-c55-default",
+                    task_id="s-c55-default",
+                    turn_id="t1",
+                    user_message="summarize the module structure",
+                )
+                req_newer = {
+                    "model": "claude-opus-5-5",
+                    "thinking": {"type": "adaptive"},
+                    "output_config": {"effort": "max"},
+                    "messages": [],
+                }
+                controller_newer.on_llm_request(
+                    req_newer,
+                    session_id="s-c55-default",
+                    task_id="s-c55-default",
+                    turn_id="t1",
+                    provider="anthropic",
+                    model="claude-opus-5-5",
+                    api_mode="anthropic_messages",
+                )
+                self.assertEqual(len(jev_newer.calls), 1)
+                offered_newer = tuple(jev_newer.calls[0][1]["reasoning_effort"]["criteria"])
+                self.assertIn("xhigh", offered_newer)
+
     def test_stale_step_choice_invalidated_when_catalog_removes_level(self) -> None:
         active_efforts = {"list": ["low", "medium", "high"]}
         port = EffortLookupPort(
