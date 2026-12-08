@@ -86,8 +86,11 @@ class FrameTextTests(unittest.TestCase):
 
 
 class HookContextLimitTests(unittest.TestCase):
-    def _with_spill_config(self, config=None, error=None):
-        module = types.ModuleType("tools.hook_output_spill")
+    # Hermes moved hook_output_spill from tools/ to agent/ (hermes-agent 54bcf3c).
+    # Fake both paths, so a real Hermes module on sys.path cannot hide a wrong import.
+    @staticmethod
+    def _spill_module(name, config=None, error=None):
+        module = types.ModuleType(name)
 
         def get_spill_config():
             if error is not None:
@@ -95,8 +98,15 @@ class HookContextLimitTests(unittest.TestCase):
             return config
 
         module.get_spill_config = get_spill_config
-        package = sys.modules.get("tools") or types.ModuleType("tools")
-        return mock.patch.dict(sys.modules, {"tools": package, "tools.hook_output_spill": module})
+        return module
+
+    def _with_spill_config(self, config=None, error=None):
+        modules = {}
+        for package_name in ("agent", "tools"):
+            name = f"{package_name}.hook_output_spill"
+            modules[package_name] = sys.modules.get(package_name) or types.ModuleType(package_name)
+            modules[name] = self._spill_module(name, config, error)
+        return mock.patch.dict(sys.modules, modules)
 
     def test_reads_hermes_spill_limit(self):
         with self._with_spill_config({"enabled": True, "max_chars": 4321}):
@@ -106,13 +116,52 @@ class HookContextLimitTests(unittest.TestCase):
         with self._with_spill_config({"enabled": False, "max_chars": 4321}):
             self.assertIsNone(hook_context_max_chars())
 
+    def test_prefers_the_agent_module_path(self):
+        agent = sys.modules.get("agent") or types.ModuleType("agent")
+        tools = sys.modules.get("tools") or types.ModuleType("tools")
+        modules = {
+            "agent": agent,
+            "tools": tools,
+            "agent.hook_output_spill": self._spill_module(
+                "agent.hook_output_spill", {"enabled": True, "max_chars": 50000}
+            ),
+            "tools.hook_output_spill": self._spill_module(
+                "tools.hook_output_spill", {"enabled": True, "max_chars": 1234}
+            ),
+        }
+        with mock.patch.dict(sys.modules, modules):
+            self.assertEqual(hook_context_max_chars(), 50000)
+
+    def test_falls_back_to_the_old_tools_module_path(self):
+        tools = sys.modules.get("tools") or types.ModuleType("tools")
+        modules = {
+            "tools": tools,
+            "agent.hook_output_spill": None,
+            "tools.hook_output_spill": self._spill_module(
+                "tools.hook_output_spill", {"enabled": True, "max_chars": 4321}
+            ),
+        }
+        with mock.patch.dict(sys.modules, modules):
+            self.assertEqual(hook_context_max_chars(), 4321)
+
     def test_failure_or_junk_assumes_the_shipped_default(self):
         with self._with_spill_config(error=RuntimeError("config unreadable")):
             self.assertEqual(hook_context_max_chars(), DEFAULT_HOOK_CONTEXT_MAX_CHARS)
         with self._with_spill_config({"enabled": True, "max_chars": "big"}):
             self.assertEqual(hook_context_max_chars(), DEFAULT_HOOK_CONTEXT_MAX_CHARS)
-        with mock.patch.dict(sys.modules, {"tools.hook_output_spill": None}):
+        with mock.patch.dict(
+            sys.modules, {"agent.hook_output_spill": None, "tools.hook_output_spill": None}
+        ):
             self.assertEqual(hook_context_max_chars(), DEFAULT_HOOK_CONTEXT_MAX_CHARS)
+
+    def test_real_host_hook_output_spill_import_when_available(self):
+        try:
+            import agent.hook_output_spill as real_spill
+        except ImportError:
+            self.skipTest("Hermes agent.hook_output_spill not importable")
+        self.assertTrue(callable(getattr(real_spill, "get_spill_config", None)))
+        limit = hook_context_max_chars()
+        self.assertTrue(limit is None or (isinstance(limit, int) and limit > 0))
 
 
 class ConsumerGateTests(HermesHomeTestCase):

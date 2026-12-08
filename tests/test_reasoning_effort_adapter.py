@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 import json
-import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from hermes_switchyard.reasoning_effort_adapter import (
     DEFAULT_EXCLUDE_MODELS,
@@ -172,7 +170,7 @@ class ReasoningEffortAdapterTests(unittest.TestCase):
         self.assertEqual(client.calls, [])
 
     def test_controller_applies_via_llm_request_and_rereads_after_tools(self):
-        client = FakeClient(choice="minimal")
+        client = FakeClient(choice="low")
         controller = ReasoningEffortController(
             client_factory=lambda: client,
             default_effort="medium",
@@ -183,7 +181,7 @@ class ReasoningEffortAdapterTests(unittest.TestCase):
             session_id="s1",
             turn_id="t1",
         )
-        self.assertEqual(first["request"]["reasoning_effort"], "minimal")
+        self.assertEqual(first["request"]["reasoning_effort"], "low")
         receipt = last_receipt()
         self.assertTrue(receipt["applied"])
         self.assertEqual(receipt["reason_code"], "jev_selected")
@@ -205,8 +203,8 @@ class ReasoningEffortAdapterTests(unittest.TestCase):
         self.assertEqual(len(client.calls), 2)
         self.assertTrue(client.calls[-1][0]["latest_tool_failed"])
         self.assertEqual(client.calls[-1][0]["current_request"], "status ping")
-        # The user's level is the cap: max is never offered, so it can never be sent.
-        self.assertEqual(list(client.calls[-1][1]["reasoning_effort"]["criteria"]), ["minimal", "low", "medium"])
+        # The user's level is the cap and unknown routes never invent minimal.
+        self.assertEqual(list(client.calls[-1][1]["reasoning_effort"]["criteria"]), ["low", "medium"])
         # After a failed tool the choice cannot go below the user's level, so medium is sent unchanged.
         self.assertIsNone(second)
         self.assertEqual(last_receipt()["effort"], "medium")
@@ -286,13 +284,33 @@ class ReasoningEffortAdapterTests(unittest.TestCase):
         self.assertEqual(len(client.calls), 2)
 
     def test_provider_aware_clamp_drops_ultra_from_wire(self):
+        from hermes_switchyard.effort_capabilities import EffortLookupPort
+
         self.assertEqual(
             clamp_effort_for_provider("ultra", model="gpt-5.6", api_mode="codex_responses"),
             "max",
         )
+        # xAI clamping comes from host route capability lookup, not a hardcoded branch.
+        xai_lookup = EffortLookupPort(
+            route_supported_efforts=lambda provider, model, api_mode, base_url: (
+                ("low", "medium", "high", "xhigh")
+                if "4.6" in str(model or "")
+                else ("low", "medium", "high")
+            ),
+        )
         self.assertEqual(
-            clamp_effort_for_provider("ultra", provider="xai", api_mode="codex_responses", model="grok"),
+            clamp_effort_for_provider(
+                "ultra", provider="xai", api_mode="responses", model="grok-3-mini",
+                capability_lookup=xai_lookup,
+            ),
             "high",
+        )
+        self.assertEqual(
+            clamp_effort_for_provider(
+                "xhigh", provider="xai", api_mode="responses", model="grok-4.6",
+                capability_lookup=xai_lookup,
+            ),
+            "xhigh",
         )
         self.assertEqual(
             clamp_effort_for_provider("ultra", provider="openrouter", model="openai/gpt-4o"),
@@ -329,12 +347,14 @@ class ReasoningEffortAdapterTests(unittest.TestCase):
 
     def test_commandcode_maps_minimal_to_low(self):
         # Enum-strict Chat Completions relays reject reasoning_effort=minimal (#181).
-        cases = [
+        # Unknown/uncatalogued routes never invent minimal; only a source that
+        # explicitly advertises minimal enables it.
+        from hermes_switchyard.effort_capabilities import EffortLookupPort
+
+        for kwargs in (
             {"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash", "api_mode": "chat_completions"},
             {"provider": "command-code", "model": "deepseek/deepseek-v4.1-flash", "api_mode": "chat_completions"},
-            {"provider": "openrouter", "model": "deepseek/deepseek-chat", "api_mode": "chat_completions"},  # control: keeps minimal
-        ]
-        for kwargs in cases:
+        ):
             with self.subTest(**kwargs):
                 wire = wire_efforts_for_provider(**kwargs)
                 applied = apply_effort_to_request(
@@ -342,18 +362,96 @@ class ReasoningEffortAdapterTests(unittest.TestCase):
                     "minimal",
                     **kwargs,
                 )
-                if "command" in str(kwargs["provider"]).lower():
-                    self.assertEqual(clamp_effort_for_provider("minimal", **kwargs), "low")
-                    self.assertEqual(clamp_effort_for_provider("none", **kwargs), "low")
-                    self.assertNotIn("minimal", wire)
-                    self.assertNotIn("none", wire)
-                    self.assertIn("low", wire)
-                    self.assertEqual(applied["reasoning_effort"], "low")
-                else:
-                    # Ordinary OpenAI-compat Chat Completions may still accept minimal.
-                    self.assertEqual(clamp_effort_for_provider("minimal", **kwargs), "minimal")
-                    self.assertIn("minimal", wire)
-                    self.assertEqual(applied["reasoning_effort"], "minimal")
+                self.assertEqual(clamp_effort_for_provider("minimal", **kwargs), "low")
+                self.assertEqual(clamp_effort_for_provider("none", **kwargs), "low")
+                self.assertNotIn("minimal", wire)
+                self.assertNotIn("none", wire)
+                self.assertIn("low", wire)
+                self.assertEqual(applied["reasoning_effort"], "low")
+
+        # Control: a route whose capability source explicitly includes minimal keeps it.
+        minimal_lookup = EffortLookupPort(
+            openrouter_model_caps=lambda model: {
+                "supports_reasoning": True,
+                "supported_efforts": ["high", "medium", "low", "minimal", "none"],
+                "mandatory": False,
+            },
+        )
+        minimal_route = {"provider": "openrouter", "model": "vendor/minimal-model", "api_mode": "chat_completions"}
+        self.assertEqual(clamp_effort_for_provider("minimal", capability_lookup=minimal_lookup, **minimal_route), "minimal")
+        self.assertIn("minimal", wire_efforts_for_provider(capability_lookup=minimal_lookup, **minimal_route))
+        applied = apply_effort_to_request(
+            {"model": minimal_route["model"], "reasoning_effort": "high"},
+            "minimal",
+            capability_lookup=minimal_lookup,
+            **minimal_route,
+        )
+        self.assertEqual(applied["reasoning_effort"], "minimal")
+
+    def test_openai_no_disable_models_never_get_minimal_on_chat_relays(self):
+        # Nous Portal and OpenRouter catalogs list per-model supported_efforts;
+        # neither openai/gpt-6.2-sol nor z-ai/glm-5.3 accepts minimal (HTTP 400).
+        from hermes_switchyard.effort_capabilities import EffortLookupPort
+
+        catalog = {
+            "openai/gpt-6.2-sol": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "xhigh", "high", "medium", "low"],
+                "mandatory": True,
+            },
+            "z-ai/glm-5.3": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "high", "low"],
+                "mandatory": True,
+            },
+            "vendor/minimal-chat": {
+                "supports_reasoning": True,
+                "supported_efforts": ["high", "medium", "low", "minimal", "none"],
+                "mandatory": False,
+            },
+        }
+        lookup = EffortLookupPort(
+            nous_model_caps=lambda model: catalog.get(str(model or "")),
+            openrouter_model_caps=lambda model: catalog.get(str(model or "")),
+        )
+        strict = [
+            {"provider": "nous", "model": "openai/gpt-6.2-sol", "api_mode": "chat_completions"},
+            {"provider": "openrouter", "model": "openai/gpt-6.2-sol", "api_mode": "chat_completions"},
+            {"provider": "nous", "model": "z-ai/glm-5.3", "api_mode": "chat_completions"},
+            {"provider": "openrouter", "model": "z-ai/glm-5.3", "api_mode": "chat_completions"},
+        ]
+        for kwargs in strict:
+            with self.subTest(**kwargs):
+                self.assertEqual(clamp_effort_for_provider("minimal", capability_lookup=lookup, **kwargs), "low")
+                self.assertEqual(clamp_effort_for_provider("none", capability_lookup=lookup, **kwargs), "low")
+                self.assertEqual(clamp_effort_for_provider("max", capability_lookup=lookup, **kwargs), "max")
+                self.assertEqual(clamp_effort_for_provider("ultra", capability_lookup=lookup, **kwargs), "max")
+                wire = wire_efforts_for_provider(capability_lookup=lookup, **kwargs)
+                self.assertNotIn("minimal", wire)
+                self.assertNotIn("none", wire)
+                applied = apply_effort_to_request(
+                    {"model": kwargs["model"], "reasoning_effort": "max"},
+                    "minimal",
+                    capability_lookup=lookup,
+                    **kwargs,
+                )
+                self.assertEqual(applied["reasoning_effort"], "low")
+        # z-ai/glm-5.3 also omits medium (clamps downward to low, never upward to high).
+        self.assertEqual(
+            clamp_effort_for_provider(
+                "medium", provider="nous", model="z-ai/glm-5.3", api_mode="chat_completions",
+                capability_lookup=lookup,
+            ),
+            "low",
+        )
+        # Control: a catalogued model that explicitly advertises minimal keeps it.
+        self.assertEqual(
+            clamp_effort_for_provider(
+                "minimal", provider="nous", model="vendor/minimal-chat", api_mode="chat_completions",
+                capability_lookup=lookup,
+            ),
+            "minimal",
+        )
 
     def test_commandcode_host_minimal_is_rewritten_without_jev(self):
         # Host already emitted reasoning_effort=minimal on an enum-strict relay.
@@ -454,14 +552,15 @@ class ReasoningEffortAdapterTests(unittest.TestCase):
         self.assertIs(receipt["jev_called"], False)
 
     def test_codex_astra_maps_none_and_minimal_to_low(self):
-        # openai-codex / Responses / Astra reject reasoning_effort=none (HTTP 400).
-        cases = [
+        # No-disable Codex/Astra models reject both none and minimal (HTTP 400).
+        from hermes_switchyard.effort_capabilities import EffortLookupPort
+
+        astra_cases = [
             {"provider": "openai-codex", "model": "gpt-6-astra", "api_mode": "codex_responses"},
             {"provider": "openai", "model": "gpt-6-astra", "api_mode": "responses"},
             {"provider": "openai", "model": "gpt-6-astra", "api_mode": None},
-            {"provider": "openai-codex", "model": "gpt-5.4", "api_mode": "codex_responses"},
         ]
-        for kwargs in cases:
+        for kwargs in astra_cases:
             with self.subTest(**{k: v for k, v in kwargs.items() if v is not None}):
                 self.assertEqual(clamp_effort_for_provider("none", **kwargs), "low")
                 self.assertEqual(clamp_effort_for_provider("minimal", **kwargs), "low")
@@ -493,14 +592,33 @@ class ReasoningEffortAdapterTests(unittest.TestCase):
                 self.assertNotIn("reasoning_effort", nested)
                 self.assertNotIn("reasoning", nested)
 
-        # Non-Codex / non-Astra may still keep internal none (disabled).
+        # Codex legacy models still reject minimal (clamp to low), while honoring
+        # host codex_supported_efforts for none when the host includes none.
+        legacy_kwargs = {"provider": "openai-codex", "model": "gpt-5.4", "api_mode": "codex_responses"}
+        self.assertEqual(clamp_effort_for_provider("minimal", **legacy_kwargs), "low")
+        self.assertNotIn("minimal", wire_efforts_for_provider(**legacy_kwargs))
+
+        # Routes whose capability source explicitly supports none keep it.
+        optional_lookup = EffortLookupPort(
+            openrouter_model_caps=lambda model: {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "high", "low", "none"],
+                "mandatory": False,
+            },
+        )
         self.assertEqual(
-            clamp_effort_for_provider("none", provider="openrouter", model="openai/gpt-4o"),
+            clamp_effort_for_provider(
+                "none", provider="openrouter", model="moonshotai/kimi-k3",
+                capability_lookup=optional_lookup,
+            ),
             "none",
         )
         self.assertIn(
             "none",
-            wire_efforts_for_provider(provider="openrouter", model="openai/gpt-4o", api_mode="chat_completions"),
+            wire_efforts_for_provider(
+                provider="openrouter", model="moonshotai/kimi-k3", api_mode="chat_completions",
+                capability_lookup=optional_lookup,
+            ),
         )
 
     def test_codex_wire_rewrite_does_not_forward_internal_enabled(self):
@@ -1113,9 +1231,9 @@ class SemanticCurrentTurnTests(unittest.TestCase):
                         "stakes": {"noul": 0.9}}
             return answers
 
-        for allow_raise, expected in ((False, "high"), (True, "max")):
+        for allow_raise, expected in ((False, "high"), (True, "xhigh")):
             with self.subTest(allow_raise=allow_raise):
-                client = OracleClient(answers=pick("max"))
+                client = OracleClient(answers=pick("xhigh"))
                 controller, _, _ = self.make(client, allow_raise=allow_raise)
                 capture_turn(controller, "fix the scheduler race", session_id="s", turn_id="t1")
                 self.assertEqual(self.send(controller, opus("high")), "high")
@@ -1131,6 +1249,30 @@ class SemanticCurrentTurnTests(unittest.TestCase):
         capture_turn(controller, "rotate the signing key", session_id="s", turn_id="t1")
         self.assertEqual(self.send(controller, opus("medium")), "medium")
         self.assertEqual(last_receipt()["reason_code"], "kept_requested_high_stakes")
+
+    def test_low_confidence_downgrade_keeps_requested_level_for_the_turn(self):
+        def answers_for(confidence):
+            def answers(questions):
+                levels = tuple(questions["reasoning_effort"]["criteria"])
+                return {"reasoning_effort": {"choice": "low", "confidence": confidence,
+                                             "probabilities": _probs("low", levels)},
+                        "stakes": {"noul": 0.1}}
+            return answers
+
+        for confidence, expected, reason in (
+            (0.3, "high", "kept_requested_low_confidence"),
+            (0.49, "high", "kept_requested_low_confidence"),
+            (0.5, "low", "jev_selected"),
+        ):
+            with self.subTest(confidence=confidence):
+                client = OracleClient(answers=answers_for(confidence))
+                controller, records, _ = self.make(client)
+                capture_turn(controller, "summarize the log", session_id="s", turn_id="t1")
+                self.assertEqual(self.send(controller, opus("high")), expected)
+                self.assertEqual(last_receipt()["reason_code"], reason)
+                # The decision is reused for later requests in the same turn.
+                self.assertEqual(self.send(controller, opus("high")), expected)
+                self.assertEqual(len(client.calls), 1)
 
     def test_same_context_reuses_one_jev_call_and_receipts_store_no_text(self):
         client = OracleClient({"status ping": 0.0})
@@ -1486,11 +1628,50 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
         self.assertEqual(last_receipt()["reason_code"], "provider_clamp")
         self.assertIn("clamped to route-safe level", controller.handle_command("effort status"))
 
-        # 4.6 models omit xhigh from Jev candidates and clamp xhigh -> high; 4.6 max allows up to max without xhigh.
+        # 4.6 models omit xhigh via the OpenRouter catalog and clamp xhigh -> high;
+        # 4.6 max allows up to max without xhigh.
+        from hermes_switchyard.effort_capabilities import EffortLookupPort
+
+        or_catalog = {
+            "anthropic/claude-opus-4.6": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "high", "medium", "low", "none"],
+                "mandatory": False,
+            },
+            "anthropic/claude-opus-4-6": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "high", "medium", "low", "none"],
+                "mandatory": False,
+            },
+            "anthropic/claude-sonnet-4.6": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "high", "medium", "low", "none"],
+                "mandatory": False,
+            },
+            "anthropic/claude-opus-5.5": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "xhigh", "high", "medium", "low"],
+                "mandatory": True,
+            },
+            "anthropic/claude-opus-4.7": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "xhigh", "high", "medium", "low", "none"],
+                "mandatory": False,
+            },
+            "anthropic/claude-opus-5": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "xhigh", "high", "medium", "low"],
+                "mandatory": True,
+            },
+        }
+        or_lookup = EffortLookupPort(openrouter_model_caps=lambda model: or_catalog.get(str(model or "")))
+
         for model_46 in ("anthropic/claude-opus-4.6", "anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4.6"):
             with self.subTest(model=model_46):
                 client = FakeClient(choice="high")
-                ctrl_46 = ReasoningEffortController(client_factory=lambda: client)
+                ctrl_46 = ReasoningEffortController(
+                    client_factory=lambda: client, capability_lookup=or_lookup
+                )
                 capture_turn(ctrl_46, "debug this carefully", session_id="s-46", turn_id="t1")
                 res_xhigh = ctrl_46.on_llm_request(
                     {"model": model_46, "messages": [{"role": "user", "content": "debug"}], "verbosity": "xhigh"},
@@ -1522,7 +1703,9 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
         for model_xhigh in ("anthropic/claude-opus-5.5", "anthropic/claude-opus-4.7", "anthropic/claude-opus-5"):
             with self.subTest(model=model_xhigh):
                 client = FakeClient(choice="xhigh")
-                ctrl_xh = ReasoningEffortController(client_factory=lambda: client)
+                ctrl_xh = ReasoningEffortController(
+                    client_factory=lambda: client, capability_lookup=or_lookup
+                )
                 capture_turn(ctrl_xh, "deep analysis task", session_id="s-xh", turn_id="t1")
                 res_xh = ctrl_xh.on_llm_request(
                     {"model": model_xhigh, "messages": [{"role": "user", "content": "deep"}], "verbosity": "xhigh"},
@@ -1545,11 +1728,26 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
             "xhigh",
             provider="openrouter",
             api_mode="chat_completions",
+            capability_lookup=or_lookup,
         )
         self.assertEqual(direct["verbosity"], "high")
         self._assert_no_reasoning_keys(direct)
 
     def test_offline_clamp_fallback_matches_hermes_helper(self):
+        from hermes_switchyard.effort_capabilities import EffortLookupPort
+
+        catalog = {
+            "anthropic/claude-opus-4.6": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "high", "medium", "low", "none"],
+                "mandatory": False,
+            },
+            "anthropic/claude-opus-5.5": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "xhigh", "high", "medium", "low"],
+                "mandatory": True,
+            },
+        }
         expected_table = {
             "anthropic/claude-opus-4.6": {
                 "none": "low",
@@ -1576,19 +1774,83 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
             {"provider": "openrouter", "model": model, "api_mode": "chat_completions"}
             for model in expected_table
         )
+        lookup_offline = EffortLookupPort(
+            openrouter_model_caps=lambda model: catalog.get(str(model or "")),
+            clamp_effort=None,
+        )
         for route in routes:
             for level in HERMES_REASONING_EFFORTS:
                 self.assertEqual(
-                    clamp_effort_for_provider(level, **route),
+                    clamp_effort_for_provider(level, capability_lookup=lookup_offline, **route),
                     expected_table[route["model"]][level],
                 )
-        with patch.dict(sys.modules, {"agent.reasoning_effort": None}):
-            for route in routes:
-                for level in HERMES_REASONING_EFFORTS:
-                    self.assertEqual(
-                        clamp_effort_for_provider(level, **route),
-                        expected_table[route["model"]][level],
-                    )
+
+    def test_native_clamp_delegates_to_hermes_clamp_effort(self):
+        from hermes_switchyard.effort_capabilities import EffortLookupPort
+
+        try:
+            from agent.reasoning_effort import clamp_effort as real_host_clamp
+        except ImportError:
+            self.skipTest("Hermes host agent.reasoning_effort.clamp_effort not importable")
+
+        catalog = {
+            "anthropic/claude-opus-4.6": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "high", "medium", "low", "none"],
+                "mandatory": False,
+            },
+            "anthropic/claude-opus-5.5": {
+                "supports_reasoning": True,
+                "supported_efforts": ["max", "xhigh", "high", "medium", "low"],
+                "mandatory": True,
+            },
+        }
+        expected_table = {
+            "anthropic/claude-opus-4.6": {
+                "none": "low",
+                "minimal": "low",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "high",
+                "max": "max",
+                "ultra": "max",
+            },
+            "anthropic/claude-opus-5.5": {
+                "none": "low",
+                "minimal": "low",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": "max",
+                "ultra": "max",
+            },
+        }
+        routes = tuple(
+            {"provider": "openrouter", "model": model, "api_mode": "chat_completions"}
+            for model in expected_table
+        )
+        host_calls: list[tuple[str, tuple[str, ...]]] = []
+
+        def recording_host_clamp(lvl, sup):
+            host_calls.append((lvl, tuple(sup)))
+            return real_host_clamp(lvl, sup)
+
+        lookup_with_real_host = EffortLookupPort(
+            openrouter_model_caps=lambda model: catalog.get(str(model or "")),
+            clamp_effort=recording_host_clamp,
+        )
+        for route in routes:
+            for level in HERMES_REASONING_EFFORTS:
+                self.assertEqual(
+                    clamp_effort_for_provider(level, capability_lookup=lookup_with_real_host, **route),
+                    expected_table[route["model"]][level],
+                )
+        self.assertTrue(
+            any(lvl == "xhigh" for lvl, _ in host_calls),
+            "expected host clamp_effort callback to be invoked on unsupported xhigh",
+        )
 
     def test_openrouter_mandatory_claude_stray_absent_invalid_and_fail_closed(self):
         # 1. Both verbosity and stray extra_body.reasoning: verbosity takes precedence over both
@@ -1821,7 +2083,7 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
         )
         self.assertIsNotNone(oai_res)
         assert oai_res is not None
-        self.assertEqual(oai_res["request"]["reasoning_effort"], "minimal")
+        self.assertEqual(oai_res["request"]["reasoning_effort"], "low")
         self.assertEqual(oai_res["request"]["verbosity"], "high")
 
     def test_typesafe_jev_router_excluded_by_default_and_overridable(self):
@@ -1903,7 +2165,7 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
         )
         self.assertIsNotNone(opt_in_res)
         assert opt_in_res is not None
-        self.assertEqual(opt_in_res["request"]["extra_body"]["reasoning"]["effort"], "minimal")
+        self.assertEqual(opt_in_res["request"]["extra_body"]["reasoning"]["effort"], "low")
 
         # 3. Explicit custom list replaces the default.
         custom_ctrl = ReasoningEffortController(
@@ -1921,7 +2183,7 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
         )
         self.assertIsNotNone(custom_res)
         assert custom_res is not None
-        self.assertEqual(custom_res["request"]["extra_body"]["reasoning"]["effort"], "minimal")
+        self.assertEqual(custom_res["request"]["extra_body"]["reasoning"]["effort"], "low")
 
 
 if __name__ == "__main__":

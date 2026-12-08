@@ -1941,7 +1941,10 @@ def hook_context_max_chars() -> int | None:
     applies on the next turn. Any failure assumes the shipped default.
     """
     try:
-        from tools.hook_output_spill import get_spill_config
+        try:
+            from agent.hook_output_spill import get_spill_config
+        except ImportError:  # Hermes before the 2026-12-01 move from tools/ to agent/
+            from tools.hook_output_spill import get_spill_config
 
         config = get_spill_config()
         if not config.get("enabled", True):
@@ -1949,8 +1952,12 @@ def hook_context_max_chars() -> int | None:
         limit = config.get("max_chars")
         if type(limit) is int and limit > 0:
             return limit
-    except Exception:  # noqa: BLE001 -- assume Hermes' default limit
-        pass
+    except Exception as exc:  # noqa: BLE001 -- assume Hermes' default limit
+        logger.debug(
+            "Hermes hook context limit unavailable (%s); assuming %d characters.",
+            type(exc).__name__,
+            DEFAULT_HOOK_CONTEXT_MAX_CHARS,
+        )
     return DEFAULT_HOOK_CONTEXT_MAX_CHARS
 
 
