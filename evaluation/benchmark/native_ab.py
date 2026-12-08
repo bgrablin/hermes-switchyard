@@ -20,8 +20,15 @@ prompt-cache, token, wall-time and transition-latency figures.
 
 ``--dry-run`` replaces the agent with a deterministic in-process runner that
 drives the real observer plugin, so the whole pipeline and its validity checks
-run offline. Dry-run output is synthetic and never claimable. ``--live`` runs
-the real agent and is operator-initiated only.
+run offline. Dry-run output is synthetic and never claimable.
+
+``--live`` runs the real agent and is operator-initiated only, like
+``benchmark.py --mode live``. It makes billed model requests and, for automatic
+Switchyard arms, hosted Jev routing calls on public synthetic tasks. Nothing
+else reaches it: ``evaluate.py --validate``, ``--dry-run`` and the unit tests
+stay offline and never call the live Decisions service.
+``--max-turns`` authorises the planned prompt turns; with ``--max-iterations``
+it also sets a hard cap on model API requests, retries included.
 """
 from __future__ import annotations
 
@@ -36,6 +43,7 @@ import shutil
 import statistics
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -336,6 +344,8 @@ SKILL_ARM_KINDS = {
     "switchyard-descriptions": {"switchyard": True, "automatic_skill": True, "hosted_detail": "descriptions"},
     "switchyard-excerpt": {"switchyard": True, "automatic_skill": True, "hosted_detail": "excerpt"},
 }
+# switchyard-excerpt is opt-in: pass it to --arms. The default matrix compares
+# stock with the names and descriptions arms only.
 DEFAULT_SKILL_ARM_KINDS = ("stock", "switchyard-names", "switchyard-descriptions")
 ABBA_SLOTS = {
     "A": ("effort-off", False),
@@ -767,9 +777,16 @@ def _leaf(name: str) -> str:
     return re.split(r"[/:]", name.strip())[-1]
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _sum(values: Iterable[Any]) -> int | None:
-    numbers = [value for value in values if isinstance(value, (int, float))]
-    return int(sum(numbers)) if numbers else None
+    """Total of ``values``, or ``None`` when there are none or any one is missing."""
+    values = list(values)
+    if not values or not all(_is_number(value) for value in values):
+        return None
+    return int(sum(values))
 
 
 def cache_read_ratio(cache_read: int | None, total_input: int | None) -> float | None:
@@ -801,10 +818,9 @@ def task_metrics(events: Sequence[Mapping[str, Any]], task_id: str) -> dict[str,
         else:
             fresh.append(name)
     usage = {name: _sum(event.get(name) for event in post) for name in USAGE_FIELDS}
-    total_input = None
-    if usage["input_tokens"] is not None:
-        total_input = sum(usage[name] or 0 for name in
-                          ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    total_input = _sum(usage[name] for name in
+                       ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    total_tokens = _sum((total_input, usage["output_tokens"]))
     efforts = [event.get("wire_effort") for event in pre]
     transitions = sum(1 for prev, cur in zip(efforts, efforts[1:]) if prev != cur)
     # Pair each completed call with the effort its last attempt sent.
@@ -823,13 +839,15 @@ def task_metrics(events: Sequence[Mapping[str, Any]], task_id: str) -> dict[str,
         "effort_transitions": transitions,
         "preloaded_skills": preloaded,
         "preloaded_context_seen": bool(preloaded),
-        "skill_view_calls": len(views),
+        # Skill loads only; a linked-file read is counted in skill_view_linked_file.
+        "skill_view_calls": len(fresh) + len(refetch),
         "skill_view_fresh": fresh,
         "skill_view_refetch": refetch,
         "skill_view_linked_file": linked,
         "usage": usage,
+        "usage_complete": all(value is not None for value in usage.values()),
         "total_input_tokens": total_input,
-        "total_tokens": (total_input + (usage["output_tokens"] or 0)) if total_input is not None else None,
+        "total_tokens": total_tokens,
         "cache_read_ratio": cache_read_ratio(usage["cache_read_input_tokens"], total_input),
         "api_latency_ms": [event.get("latency_ms") for event in post],
         "calls": calls,
@@ -837,9 +855,26 @@ def task_metrics(events: Sequence[Mapping[str, Any]], task_id: str) -> dict[str,
     }
 
 
-def assert_task_valid(metrics: Mapping[str, Any], *, arm: Arm, switchyard: Mapping[str, Any] | None) -> None:
-    """Raise ``ValidityError`` instead of letting a broken run look like a result."""
+def safe_error_type(name: Any) -> str:
+    """The leading exception class name only; anything after it, such as provider text, is dropped."""
+    match = re.match(r"[A-Za-z_][A-Za-z0-9_.]*", str(name).strip())
+    return match.group(0)[:80] if match else "Exception"
+
+
+def assert_task_valid(metrics: Mapping[str, Any], *, arm: Arm, switchyard: Mapping[str, Any] | None,
+                      error_type: str | None = None) -> None:
+    """Raise instead of letting a broken run look like a result.
+
+    A turn that raised, or an automatic Switchyard turn with no receipt, is a
+    harness failure (``HarnessInvalid``); telemetry that contradicts the arm is
+    a ``ValidityError``.
+    """
     task = metrics["task_id"]
+    if error_type:
+        raise HarnessInvalid(
+            f"{arm.id} {task}: turn failed with {safe_error_type(error_type)} after "
+            f"{metrics['main_api_calls']} completed main API request(s); the turn is not scored"
+        )
     if metrics["main_api_calls"] < 1:
         raise ValidityError(
             f"{arm.id} {task}: main_api_calls == 0; the observer saw no completed main API request"
@@ -847,7 +882,12 @@ def assert_task_valid(metrics: Mapping[str, Any], *, arm: Arm, switchyard: Mappi
     if not arm.switchyard and metrics["preloaded_context_seen"]:
         raise ValidityError(f"{arm.id} {task}: stock arm request carried Switchyard preload context")
     if arm.switchyard and arm.automatic_skill:
-        info = switchyard or {}
+        if switchyard is None:
+            raise HarnessInvalid(
+                f"{arm.id} {task}: no Switchyard receipt for this turn; missing routing telemetry "
+                "is not an abstention"
+            )
+        info = switchyard
         selected = info.get("selected")
         if selected and info.get("consumer_status") in (None, "loaded"):
             if not metrics["preloaded_context_seen"]:
@@ -917,7 +957,10 @@ class SyntheticRunner:
     It loads the observer from the temporary home and calls its hook
     functions with payloads shaped like Hermes' own. Nothing calls a network
     or a model. ``faults`` injects failure modes for tests: ``zero_calls``,
-    ``drop_preload``, ``reload_midturn`` and ``stock_preload``.
+    ``drop_preload``, ``reload_midturn``, ``stock_preload``, ``turn_error``
+    (every turn raises after its requests complete), ``no_receipt`` (no
+    Switchyard receipt is found) and ``no_usage`` (the last request of each
+    turn reports no usage).
     """
 
     synthetic = True
@@ -1014,13 +1057,16 @@ class SyntheticRunner:
                 reasoning = {"none": 0, "low": 40, "medium": 120}.get(effort, 300)
                 duration = round(0.35 + prompt_tokens / 40000 + reasoning / 2000, 4)
                 wall_ms += duration * 1000 + (3 if view else 0)
+                usage = {"input_tokens": fresh, "output_tokens": output + reasoning,
+                         "cache_read_tokens": cache_read, "cache_write_tokens": creation,
+                         "reasoning_tokens": reasoning}
+                if "no_usage" in self.faults and step == len(steps) - 1:
+                    usage = None
                 self.observer.on_post_api_request(
                     task_id=task_id, session_id=session_id, api_call_count=step + 1,
                     api_duration=duration,
                     finish_reason="tool_calls" if view else "stop",
-                    usage={"input_tokens": fresh, "output_tokens": output + reasoning,
-                           "cache_read_tokens": cache_read, "cache_write_tokens": creation,
-                           "reasoning_tokens": reasoning},
+                    usage=usage,
                 )
                 cached_prefix = prompt_tokens
                 if view:
@@ -1029,23 +1075,63 @@ class SyntheticRunner:
                     user_tokens += 200
             history_tokens += user_tokens + 180
             sy = None
-            if arm.switchyard and arm.automatic_skill:
+            if arm.switchyard and arm.automatic_skill and "no_receipt" not in self.faults:
                 sy = {"selected": selected, "consumer_status": "loaded" if selected else None}
+            error = "TimeoutError" if "turn_error" in self.faults else None
             # Simulated time, so dry-run reports are byte-for-byte deterministic.
-            outcomes.append(TurnOutcome(task_id, round(wall_ms, 3), None, sy))
+            outcomes.append(TurnOutcome(task_id, round(wall_ms, 3), error, sy))
         return outcomes
+
+
+# os.environ, the Hermes home override and the plugin manager are process-wide.
+# A live arm holds this lock from open_arm to close_arm, so overlapping runs in
+# one process wait instead of mixing homes, credentials or loaded plugins.
+LIVE_RUN_LOCK = threading.RLock()
 
 
 @contextlib.contextmanager
 def _swapped_environ(env: Mapping[str, str]):
-    saved = dict(os.environ)
-    os.environ.clear()
-    os.environ.update(env)
-    try:
-        yield
-    finally:
+    with LIVE_RUN_LOCK:
+        saved = dict(os.environ)
         os.environ.clear()
-        os.environ.update(saved)
+        os.environ.update(env)
+        try:
+            yield
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
+class ApiRequestBudget:
+    """Hard cap on model API requests across one live run, retries included."""
+
+    def __init__(self, total: int, per_turn: int) -> None:
+        if total < 1 or per_turn < 1:
+            raise HarnessInvalid("the live API request budget and per-turn cap must be positive")
+        self.total = int(total)
+        self.per_turn = int(per_turn)
+        self.used = 0
+
+    def turn_cap(self) -> int:
+        """Iterations the next turn may use; refuse the turn once the budget is spent."""
+        remaining = self.total - self.used
+        if remaining < 1:
+            raise HarnessInvalid(f"live API request budget exhausted ({self.used}/{self.total})")
+        return min(self.per_turn, remaining)
+
+    def charge(self, requests: int) -> None:
+        self.used += int(requests)
+        if self.used > self.total:
+            raise HarnessInvalid(f"live run made {self.used} API requests, over its budget of {self.total}")
+
+    def as_dict(self) -> dict[str, int]:
+        return {"max_api_requests": self.total, "max_iterations_per_turn": self.per_turn,
+                "api_requests_used": self.used}
+
+
+def count_api_requests(events: Sequence[Mapping[str, Any]], task_id: str) -> int:
+    """Every request attempt the observer saw for ``task_id``, retries included."""
+    return sum(1 for event in events if event.get("task_id") == task_id and event["event"] == "pre_api_request")
 
 
 def _latest_switchyard_receipt(home: Path, session_id: str, seen: int) -> tuple[dict[str, Any] | None, int]:
@@ -1068,19 +1154,21 @@ class NativeRunner:
 
     Import only under the Hermes interpreter. Switchyard selection is read
     from its receipt history file and observer events from the JSONL log, so
-    neither depends on plugin module state surviving a reload.
+    neither depends on plugin module state surviving a reload. Each turn may
+    use at most ``max_iterations`` model iterations, and every request
+    attempt is charged to ``max_api_calls`` for the whole run.
     """
 
     synthetic = False
 
-    def __init__(self, *, model: str, provider: str, runtime: Mapping[str, Any],
+    def __init__(self, *, model: str, provider: str, runtime: Mapping[str, Any], max_api_calls: int,
                  reasoning_effort: str = "high", max_iterations: int = 8,
                  run_budget_seconds: int = 180, toolsets: Sequence[str] = ("skills",)) -> None:
         self.model = model
         self.provider = provider
         self.runtime = dict(runtime)
         self.reasoning_effort = reasoning_effort
-        self.max_iterations = max_iterations
+        self.budget = ApiRequestBudget(max_api_calls, max_iterations)
         self.run_budget_seconds = run_budget_seconds
         self.toolsets = list(toolsets)
         self._stack: contextlib.ExitStack | None = None
@@ -1094,6 +1182,7 @@ class NativeRunner:
 
         stack = contextlib.ExitStack()
         try:
+            stack.enter_context(LIVE_RUN_LOCK)
             stack.enter_context(_swapped_environ(home.env))
             home_token = set_hermes_home_override(str(home.home_dir))
             stack.callback(reset_hermes_home_override, home_token)
@@ -1127,7 +1216,7 @@ class NativeRunner:
         assert self._home is not None
         key = self.runtime.get("api_key")
         agent = AIAgent(
-            model=self.model, max_iterations=self.max_iterations,
+            model=self.model, max_iterations=self.budget.turn_cap(),
             provider=self.runtime.get("provider"), base_url=self.runtime.get("base_url"),
             api_key=key, api_mode=self.runtime.get("api_mode"),
             credential_pool=None, quiet_mode=True, verbose_logging=False,
@@ -1140,14 +1229,17 @@ class NativeRunner:
         outcomes, history, seen = [], [], 0
         try:
             for task_id, prompt in turns:
+                # Hermes resets its per-turn iteration budget from max_iterations.
+                agent.max_iterations = self.budget.turn_cap()
                 started = time.perf_counter()
                 error = None
                 try:
                     result = agent.run_conversation(prompt, task_id=task_id, conversation_history=history)
                     history = list(result.get("messages") or []) if isinstance(result, dict) else history
                 except Exception as exc:  # record the type only; never provider text
-                    error = type(exc).__name__
+                    error = safe_error_type(type(exc).__name__)
                 wall = round((time.perf_counter() - started) * 1000, 1)
+                self.budget.charge(count_api_requests(read_observer_log(self._home.observer_log), task_id))
                 receipt, seen = _latest_switchyard_receipt(self._home.home_dir, session_id, seen)
                 outcomes.append(TurnOutcome(task_id, wall, error, receipt))
         finally:
@@ -1211,6 +1303,10 @@ def _run_arm(runner, *, root: Path, arm: Arm, catalog_name: str, skills: Sequenc
 def run_skills_suite(runner, *, work_dir: Path, catalogs: Sequence[str], arms: Sequence[Arm],
                      provider: str, credential_source: Mapping[str, str], base_env: Mapping[str, str],
                      repo: Path = REPO, task_limit: int | None = None) -> dict[str, Any]:
+    if not catalogs or not arms:
+        raise HarnessInvalid("the skills suite needs at least one catalog and one arm")
+    if task_limit is not None and task_limit < 1:
+        raise HarnessInvalid("--task-limit must be positive")
     results = []
     for catalog_name in catalogs:
         skills = load_catalog(catalog_name)
@@ -1223,11 +1319,13 @@ def run_skills_suite(runner, *, work_dir: Path, catalogs: Sequence[str], arms: S
                                       catalog_name=catalog_name, skills=skills, provider=provider,
                                       credential_source=credential_source, base_env=base_env,
                                       repo=repo, sessions=sessions)
+            if len(outcomes) != len(tasks):
+                raise HarnessInvalid(f"{arm.id}: runner returned {len(outcomes)} outcomes for {len(tasks)} tasks")
             events = read_observer_log(home.observer_log)
             rows = []
             for task, outcome in zip(tasks, outcomes):
                 metrics = task_metrics(events, outcome.task_id)
-                assert_task_valid(metrics, arm=arm, switchyard=outcome.switchyard)
+                assert_task_valid(metrics, arm=arm, switchyard=outcome.switchyard, error_type=outcome.error_type)
                 rows.append({
                     "id": task["id"], "category": task["category"], "label_type": task["label_type"],
                     "expected": task["expected"], "wall_ms": outcome.wall_ms,
@@ -1242,6 +1340,8 @@ def run_skills_suite(runner, *, work_dir: Path, catalogs: Sequence[str], arms: S
                 "observer_instances": len({str(event.get("instance")) for event in events}),
                 "summary": {"cwd_mode": arm.cwd_mode, **summarize_skill_arm(rows)}, "rows": rows,
             })
+    if not any(item["rows"] for item in results):
+        raise HarnessInvalid("no tasks executed; refusing to write an empty report")
     return {"suite": "skills", "results": results}
 
 
@@ -1257,6 +1357,7 @@ def block_metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             previous = call["wire_effort"]
     return {
         "turns": len(rows),
+        "usage_complete": bool(rows) and all(row.get("usage_complete") for row in rows),
         "main_api_calls": sum(row["main_api_calls"] for row in rows),
         "cache_read_input_tokens": cache_read,
         "total_input_tokens": total_input,
@@ -1276,11 +1377,17 @@ def summarize_abba(blocks: Sequence[Mapping[str, Any]], *, max_cache_ratio_drop:
 
     ``on`` must keep its median cache-read ratio within ``max_cache_ratio_drop``
     of ``off``, and its median total tokens and wall time within the given
-    relative increases. Missing data or an unbalanced order is inconclusive.
+    relative increases. Missing or incomplete usage, an unbalanced order, or
+    no observed wire-effort change in ``on`` is inconclusive.
     """
     arms: dict[str, dict[str, Any]] = {}
+    incomplete: dict[str, int] = {}
+    efforts: dict[str, list[Any]] = {}
     for label, key in (("A", "off"), ("B", "on")):
         mine = [block["metrics"] for block in blocks if block["slot"] == label]
+        incomplete[key] = sum(1 for block in mine if not block.get("usage_complete") or any(
+            block.get(name) is None for name in ("cache_read_ratio", "total_tokens", "wall_ms")))
+        efforts[key] = [effort for block in mine for effort in block.get("wire_efforts") or []]
         arms[key] = {
             "blocks": len(mine),
             "cache_read_ratio_median": median(block["cache_read_ratio"] for block in mine),
@@ -1302,6 +1409,17 @@ def summarize_abba(blocks: Sequence[Mapping[str, Any]], *, max_cache_ratio_drop:
     for name in ("cache_read_ratio_median", "total_tokens_median", "wall_ms_median"):
         if off[name] is None or on[name] is None:
             reasons.append(f"{name} unavailable")
+    for key, count in incomplete.items():
+        if count:
+            reasons.append(f"{key}: {count} block(s) have incomplete token or cache usage")
+    baseline = {effort for effort in efforts["off"] if effort is not None}
+    adapted = [effort for effort in efforts["on"] if effort is not None and effort not in baseline]
+    on["adapted_requests"] = len(adapted)
+    if not baseline:
+        reasons.append("off arm has no observed wire effort to compare against")
+    elif not adapted:
+        reasons.append(f"on arm never sent a wire effort other than the off baseline {sorted(baseline)}; "
+                       "adaptive effort was not observed")
     if not reasons:
         checks = [
             {"check": "cache_read_ratio", "off": off["cache_read_ratio_median"], "on": on["cache_read_ratio_median"],
@@ -1326,6 +1444,8 @@ def run_effort_abba_suite(runner, *, work_dir: Path, rounds: int, provider: str,
     """Run complete ABBA rounds once per cwd mode; each mode has its own gate."""
     if rounds < 1:
         raise HarnessInvalid("effort-abba needs at least one ABBA round")
+    if not cwd_modes or not turns:
+        raise HarnessInvalid("effort-abba needs at least one cwd mode and one turn")
     skills = load_catalog(catalog_name)
     runs = []
     for cwd_mode in cwd_modes:
@@ -1339,9 +1459,12 @@ def run_effort_abba_suite(runner, *, work_dir: Path, rounds: int, provider: str,
                                       base_env=base_env, repo=repo, sessions=[(session_id, session_turns)])
             events = read_observer_log(home.observer_log)
             rows = []
+            if len(outcomes) != len(session_turns):
+                raise HarnessInvalid(f"{session_id}: runner returned {len(outcomes)} outcomes "
+                                     f"for {len(session_turns)} turns")
             for outcome in outcomes:
                 metrics = task_metrics(events, outcome.task_id)
-                assert_task_valid(metrics, arm=arm, switchyard=outcome.switchyard)
+                assert_task_valid(metrics, arm=arm, switchyard=outcome.switchyard, error_type=outcome.error_type)
                 rows.append({"wall_ms": outcome.wall_ms, "error_type": outcome.error_type, **metrics})
             blocks.append({"index": index, "slot": slot, "arm": arm.id, "metrics": block_metrics(rows),
                            "turns": rows})
@@ -1385,6 +1508,21 @@ def build_report(result: Mapping[str, Any], *, synthetic: bool, catalogs: Sequen
                      for name in catalogs},
         **result,
     }
+
+
+def write_report_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to a sibling temp file, then replace ``path`` in one step."""
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp)
+        raise
 
 
 def cwd_modes(choice: str) -> tuple[str, ...]:
@@ -1431,7 +1569,8 @@ def _live_runner(args: argparse.Namespace) -> tuple[NativeRunner, dict[str, str]
     wanted = set(PROVIDER_CREDENTIALS.get(args.provider, ())) | set(JEV_CREDENTIALS)
     source = {name: value for name in wanted if (value := scope.get(name) or os.environ.get(name))}
     runner = NativeRunner(model=args.model, provider=args.provider, runtime=runtime,
-                          reasoning_effort=args.reasoning_effort)
+                          reasoning_effort=args.reasoning_effort, max_iterations=args.max_iterations,
+                          max_api_calls=args.max_turns * args.max_iterations)
     return runner, source
 
 
@@ -1441,11 +1580,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", "--synthetic", dest="dry_run", action="store_true",
                       help="deterministic offline runner; no network or model calls")
-    mode.add_argument("--live", action="store_true", help="run real AIAgent turns (billed)")
+    mode.add_argument("--live", action="store_true",
+                      help="operator-invoked live collection, like benchmark.py --mode live: billed model "
+                           "requests and, for automatic Switchyard arms, hosted Jev routing calls; "
+                           "evaluate.py --validate, --dry-run and the unit tests never do this")
     parser.add_argument("--public-synthetic-ack", action="store_true")
-    parser.add_argument("--max-turns", type=int, help="live budget; must cover every planned turn")
+    parser.add_argument("--max-turns", type=int,
+                        help="live only: planned prompt turns to authorise; must cover every planned turn. "
+                             "The hard API request cap is --max-turns x --max-iterations, retries included")
+    parser.add_argument("--max-iterations", type=int, default=8,
+                        help="live only: model API iterations allowed per prompt turn")
     parser.add_argument("--catalogs", type=_csv(str), default=["small-12", "large-72", "scaled-247"])
-    parser.add_argument("--arms", type=_csv(str), default=list(DEFAULT_SKILL_ARM_KINDS))
+    parser.add_argument("--arms", type=_csv(str), default=list(DEFAULT_SKILL_ARM_KINDS),
+                        help=f"skill arm kinds (default: {','.join(DEFAULT_SKILL_ARM_KINDS)}); "
+                             "switchyard-excerpt is opt-in and runs only when listed here")
     parser.add_argument("--desc-limits", type=_csv(int), default=list(DESC_LIMITS))
     parser.add_argument("--task-limit", type=int)
     parser.add_argument("--abba-rounds", type=int, default=1)
@@ -1459,6 +1607,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--repo", type=Path, default=REPO, help="Switchyard source tree to install")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    for flag, values in (("--catalogs", args.catalogs), ("--arms", args.arms), ("--desc-limits", args.desc_limits)):
+        if not values:
+            parser.error(f"{flag} must list at least one value")
+    if args.task_limit is not None and args.task_limit < 1:
+        parser.error("--task-limit must be positive")
+    if args.abba_rounds < 1:
+        parser.error("--abba-rounds must be positive")
+    if args.max_iterations < 1:
+        parser.error("--max-iterations must be positive")
     unknown = [name for name in args.catalogs if name not in CATALOGS]
     if unknown:
         parser.error(f"unknown catalogs: {', '.join(unknown)}")
@@ -1503,9 +1660,12 @@ def main(argv: Sequence[str] | None = None, *, runner=None) -> int:
         return 1
     report = build_report(result, synthetic=runner.synthetic, catalogs=catalogs,
                           model=args.model, provider=args.provider, repo=args.repo.resolve())
+    budget = getattr(runner, "budget", None)
+    if budget is not None:
+        report["live_budget"] = {"planned_turns": planned_turns(args), **budget.as_dict()}
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.output:
-        args.output.write_text(text, encoding="utf-8")
+        write_report_atomic(args.output, text)
     else:
         sys.stdout.write(text)
     return 0

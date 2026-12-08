@@ -3,12 +3,17 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import stat
+import sys
 import tempfile
+import threading
+import types
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
 from evaluation.benchmark import native_ab
 from scripts import check_portability
@@ -252,10 +257,20 @@ class ObserverTests(unittest.TestCase):
 
     def test_linked_file_view_is_not_a_refetch(self):
         observer = native_ab.load_observer_module(self._home.home_dir)
+        content = [{"type": "text", "text": 'Task\n\n[Switchyard pre-loaded skill: "docker-management"]\nbody'}]
+        observer.on_pre_api_request(task_id="t1", api_call_count=1,
+                                    request_messages=[{"role": "user", "content": content}])
+        observer.on_post_api_request(task_id="t1", api_call_count=1, usage=_usage())
         observer.on_post_tool_call(tool_name="skill_view", args={"name": "docker-management",
                                                                   "file_path": "references/a.md"}, task_id="t1")
-        event = native_ab.read_observer_log(self._home.observer_log)[0]
-        self.assertTrue(event["linked_file"])
+        events = native_ab.read_observer_log(self._home.observer_log)
+        self.assertTrue(events[-1]["linked_file"])
+        metrics = native_ab.task_metrics(events, "t1")
+        self.assertEqual(metrics["preloaded_skills"], ["docker-management"])
+        self.assertEqual(metrics["skill_view_linked_file"], ["docker-management"])
+        self.assertEqual(metrics["skill_view_calls"], 0)
+        self.assertEqual(metrics["skill_view_refetch"], [])
+        self.assertEqual(metrics["skill_view_fresh"], [])
 
     def test_malformed_log_fails_loudly(self):
         self._home.observer_log.write_text('{"event": "pre_api_request"}\nnot json\n', encoding="utf-8")
@@ -275,7 +290,7 @@ class ValidityTests(unittest.TestCase):
             _event("post_api_request", task="other", **_usage()),
         ]
         metrics = native_ab.task_metrics(events, "t1")
-        self.assertEqual(metrics["skill_view_calls"], 3)
+        self.assertEqual(metrics["skill_view_calls"], 2)
         self.assertEqual(metrics["skill_view_refetch"], ["benchmark/docker-management"])
         self.assertEqual(metrics["skill_view_fresh"], ["postgres-patterns"])
         self.assertEqual(metrics["skill_view_linked_file"], ["docker-management"])
@@ -304,6 +319,71 @@ class ValidityTests(unittest.TestCase):
         native_ab.assert_task_valid(metrics, arm=NAMES_256,
                                     switchyard={"selected": "docker-management", "consumer_status": "load_deferred"})
         native_ab.assert_task_valid(metrics, arm=NAMES_256, switchyard={"selected": None})
+
+    def test_errored_turn_fails_even_after_a_completed_request(self):
+        metrics = native_ab.task_metrics([_event("pre_api_request"), _event("post_api_request", **_usage())], "t1")
+        self.assertEqual(metrics["main_api_calls"], 1)
+        with self.assertRaisesRegex(native_ab.HarnessInvalid,
+                                    r"turn failed with TimeoutError after 1 completed main API request"):
+            native_ab.assert_task_valid(metrics, arm=STOCK_60, switchyard=None, error_type="TimeoutError")
+
+    def test_errored_turn_without_requests_names_the_error_type(self):
+        metrics = native_ab.task_metrics([_event("pre_llm_call")], "t1")
+        with self.assertRaises(native_ab.HarnessInvalid) as caught:
+            native_ab.assert_task_valid(metrics, arm=STOCK_60, switchyard=None,
+                                        error_type="AuthenticationError: key sk-fixture is bad")
+        message = str(caught.exception)
+        self.assertIn("AuthenticationError", message)
+        self.assertIn("after 0 completed", message)
+        self.assertNotIn("sk-fixture", message)
+        self.assertNotIn("bad", message)
+        self.assertEqual(native_ab.safe_error_type("httpx.ReadTimeout: details"), "httpx.ReadTimeout")
+        self.assertEqual(native_ab.safe_error_type(": no name"), "Exception")
+
+    def test_missing_receipt_is_not_an_abstention(self):
+        metrics = native_ab.task_metrics([_event("pre_api_request"), _event("post_api_request", **_usage())], "t1")
+        for arm in (NAMES_256, DESCRIPTIONS_256):
+            with self.subTest(arm=arm.id), self.assertRaisesRegex(native_ab.HarnessInvalid, "no Switchyard receipt"):
+                native_ab.assert_task_valid(metrics, arm=arm, switchyard=None)
+        native_ab.assert_task_valid(metrics, arm=STOCK_60, switchyard=None)
+        native_ab.assert_task_valid(metrics, arm=native_ab.abba_arm("B"), switchyard=None)
+
+    def test_suite_fails_on_errored_turns_and_missing_receipts(self):
+        for fault, arm, message in (("turn_error", STOCK_60, "turn failed with TimeoutError"),
+                                    ("no_receipt", DESCRIPTIONS_256, "no Switchyard receipt")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                with self.assertRaisesRegex(native_ab.HarnessInvalid, message):
+                    native_ab.run_skills_suite(native_ab.SyntheticRunner(faults=[fault]), work_dir=Path(temp),
+                                               catalogs=["small-12"], arms=[arm], provider="openrouter",
+                                               credential_source=OPERATOR_ENV, base_env=OPERATOR_ENV)
+        with tempfile.TemporaryDirectory() as temp, self.assertRaisesRegex(native_ab.HarnessInvalid, "TimeoutError"):
+            native_ab.run_effort_abba_suite(native_ab.SyntheticRunner(faults=["turn_error"]), work_dir=Path(temp),
+                                            rounds=1, provider="openrouter", credential_source=OPERATOR_ENV,
+                                            base_env=OPERATOR_ENV)
+
+    def test_incomplete_usage_is_none_not_zero(self):
+        self.assertIsNone(native_ab._sum([]))
+        self.assertIsNone(native_ab._sum([10, None]))
+        self.assertIsNone(native_ab._sum([10, True]))
+        self.assertEqual(native_ab._sum([10, 5]), 15)
+        partial = _usage()
+        partial["output_tokens"] = None
+        partial["cache_read_input_tokens"] = None
+        metrics = native_ab.task_metrics([
+            _event("pre_api_request", api_call_count=1), _event("post_api_request", api_call_count=1, **_usage()),
+            _event("pre_api_request", api_call_count=2), _event("post_api_request", api_call_count=2, **partial),
+        ], "t1")
+        self.assertEqual(metrics["usage"]["input_tokens"], 200)
+        self.assertIsNone(metrics["usage"]["output_tokens"])
+        self.assertIsNone(metrics["usage"]["cache_read_input_tokens"])
+        self.assertFalse(metrics["usage_complete"])
+        self.assertIsNone(metrics["total_input_tokens"])
+        self.assertIsNone(metrics["total_tokens"])
+        self.assertIsNone(metrics["cache_read_ratio"])
+        block = native_ab.block_metrics([{**metrics, "wall_ms": 10.0}])
+        self.assertFalse(block["usage_complete"])
+        self.assertIsNone(block["total_tokens"])
+        self.assertIsNone(block["cache_read_input_tokens"])
 
     def test_stock_arm_with_preload_context_fails(self):
         metrics = native_ab.task_metrics([_event("pre_api_request", preloaded_skills=["docker-management"]),
@@ -396,10 +476,13 @@ def _row(**overrides):
     return row
 
 
-def _block(slot, ratio, tokens, wall, transition=None):
+def _block(slot, ratio, tokens, wall, transition=None, *, efforts=None, usage_complete=True):
+    if efforts is None:
+        efforts = ["high", "low"] if slot == "B" else ["high"]
     return {"slot": slot, "metrics": {"cache_read_ratio": ratio, "total_tokens": tokens, "reasoning_tokens": 10,
                                       "wall_ms": wall, "transition_latency_ms_median": transition,
-                                      "effort_transitions": 1 if transition else 0}}
+                                      "effort_transitions": 1 if transition else 0,
+                                      "usage_complete": usage_complete, "wire_efforts": efforts}}
 
 
 class SummaryTests(unittest.TestCase):
@@ -483,6 +566,48 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("cache_read_ratio_median unavailable", gate["reasons"])
         self.assertEqual(gate["checks"], [])
 
+    def test_abba_gate_is_inconclusive_with_incomplete_usage(self):
+        blocks = [_block("A", 0.8, 1000, 100.0), _block("B", 0.8, 900, 100.0, usage_complete=False),
+                  _block("B", 0.8, 900, 100.0), _block("A", 0.8, 1000, 100.0)]
+        gate = native_ab.summarize_abba(blocks)["gate"]
+        self.assertEqual(gate["status"], "inconclusive")
+        self.assertIn("on: 1 block(s) have incomplete token or cache usage", gate["reasons"])
+        # One block without totals must not be dropped silently from the medians.
+        blocks = [_block("A", 0.8, 1000, 100.0), _block("B", 0.8, None, 100.0),
+                  _block("B", 0.8, 900, 100.0), _block("A", 0.8, 1000, 100.0)]
+        self.assertEqual(native_ab.summarize_abba(blocks)["gate"]["status"], "inconclusive")
+
+    def test_abba_gate_needs_observed_adaptation(self):
+        def gate(b_efforts, a_efforts=("high",)):
+            blocks = [_block("A", 0.8, 1000, 100.0, efforts=list(a_efforts)),
+                      _block("B", 0.8, 900, 100.0, efforts=list(b_efforts)),
+                      _block("B", 0.8, 900, 100.0, efforts=list(b_efforts)),
+                      _block("A", 0.8, 1000, 100.0, efforts=list(a_efforts))]
+            return native_ab.summarize_abba(blocks)
+
+        unchanged = gate(["high", "high"])
+        self.assertEqual(unchanged["gate"]["status"], "inconclusive")
+        self.assertEqual(unchanged["arms"]["on"]["adapted_requests"], 0)
+        self.assertTrue(any("adaptive effort was not observed" in r for r in unchanged["gate"]["reasons"]))
+        self.assertEqual(gate([None, None])["gate"]["status"], "inconclusive")
+        no_baseline = gate(["low"], a_efforts=(None,))["gate"]
+        self.assertEqual(no_baseline["status"], "inconclusive")
+        self.assertIn("off arm has no observed wire effort to compare against", no_baseline["reasons"])
+        adapted = gate(["high", "medium"])
+        self.assertEqual(adapted["gate"]["status"], "pass")
+        self.assertEqual(adapted["arms"]["on"]["adapted_requests"], 2)
+
+    def test_effort_abba_suite_with_missing_usage_is_inconclusive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = native_ab.run_effort_abba_suite(
+                native_ab.SyntheticRunner(faults=["no_usage"]), work_dir=Path(temp), rounds=1,
+                provider="openrouter", credential_source=OPERATOR_ENV, base_env=OPERATOR_ENV)
+        for run in result["runs"]:
+            self.assertEqual(run["summary"]["gate"]["status"], "inconclusive")
+            for block in run["blocks"]:
+                self.assertFalse(block["metrics"]["usage_complete"])
+                self.assertIsNone(block["metrics"]["total_tokens"])
+
 
 class CliTests(unittest.TestCase):
     def _run(self, *argv):
@@ -562,6 +687,57 @@ class CliTests(unittest.TestCase):
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 native_ab.parse_args(argv)
 
+    def test_empty_plans_are_refused(self):
+        for argv in (["--catalogs", ""], ["--catalogs", ","], ["--arms", ""], ["--desc-limits", " , "],
+                     ["--task-limit", "0"], ["--task-limit", "-1"], ["--abba-rounds", "0"],
+                     ["--max-iterations", "0"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                native_ab.parse_args(["--dry-run", *argv])
+
+    def test_suites_refuse_to_run_nothing(self):
+        common = dict(provider="openrouter", credential_source=OPERATOR_ENV, base_env=OPERATOR_ENV)
+        for kwargs in ({"catalogs": [], "arms": [STOCK_60]}, {"catalogs": ["small-12"], "arms": []},
+                       {"catalogs": ["small-12"], "arms": [STOCK_60], "task_limit": 0}):
+            with self.subTest(kwargs=kwargs), tempfile.TemporaryDirectory() as temp:
+                with self.assertRaises(native_ab.HarnessInvalid):
+                    native_ab.run_skills_suite(native_ab.SyntheticRunner(), work_dir=Path(temp), **kwargs, **common)
+        with tempfile.TemporaryDirectory() as temp, self.assertRaises(native_ab.HarnessInvalid):
+            native_ab.run_effort_abba_suite(native_ab.SyntheticRunner(), work_dir=Path(temp), rounds=1,
+                                            turns=(), **common)
+
+    def test_live_budget_flags(self):
+        base = ["--live", "--public-synthetic-ack", "--model", "m", "--catalogs", "small-12",
+                "--arms", "stock", "--desc-limits", "60", "--max-turns", "48"]
+        self.assertEqual(native_ab.parse_args(base).max_iterations, 8)
+        self.assertEqual(native_ab.parse_args([*base, "--max-iterations", "3"]).max_iterations, 3)
+
+    def test_errored_turn_exits_nonzero_with_error_type(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "report.json"
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                code = native_ab.main(["--dry-run", "--catalogs", "small-12", "--arms", "stock",
+                                       "--desc-limits", "60", "--output", str(output)],
+                                      runner=native_ab.SyntheticRunner(faults=["turn_error"]))
+            self.assertEqual(code, 1)
+            self.assertFalse(output.exists())
+            self.assertIn("HarnessInvalid", stderr.getvalue())
+            self.assertIn("TimeoutError", stderr.getvalue())
+
+    def test_report_write_is_atomic(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "report.json"
+            native_ab.write_report_atomic(output, '{"old": true}\n')
+            self.assertEqual(output.read_text(encoding="utf-8"), '{"old": true}\n')
+            with mock.patch.object(native_ab.os, "replace", side_effect=OSError("disk full")), \
+                    self.assertRaises(OSError):
+                native_ab.write_report_atomic(output, '{"new": true}\n')
+            self.assertEqual(output.read_text(encoding="utf-8"), '{"old": true}\n')
+            self.assertEqual(sorted(p.name for p in Path(temp).iterdir()), ["report.json"])
+            native_ab.write_report_atomic(output, '{"new": true}\n')
+            self.assertEqual(output.read_text(encoding="utf-8"), '{"new": true}\n')
+            self.assertEqual(sorted(p.name for p in Path(temp).iterdir()), ["report.json"])
+
     def test_validity_failure_exits_nonzero_without_report(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "report.json"
@@ -573,6 +749,188 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertFalse(output.exists())
             self.assertIn("main_api_calls == 0", stderr.getvalue())
+
+
+class _FakeAgent:
+    """Stands in for Hermes' AIAgent; writes observer events like a real turn."""
+
+    calls_per_turn: int | None = None
+    error: Exception | None = None
+
+    def __init__(self, **kwargs):
+        self.max_iterations = kwargs["max_iterations"]
+        self.observer = native_ab.load_observer_module(Path(os.environ["HERMES_HOME"]))
+
+    def run_conversation(self, prompt, task_id=None, conversation_history=None):
+        for call in range(1, (self.calls_per_turn or self.max_iterations) + 1):
+            self.observer.on_pre_api_request(task_id=task_id, api_call_count=call,
+                                             request={"reasoning": {"effort": "high"}})
+            self.observer.on_post_api_request(task_id=task_id, api_call_count=call, usage=_usage())
+        if self.error is not None:
+            raise self.error
+        return {"messages": []}
+
+    def close(self):
+        pass
+
+
+def _fake_hermes(agent_cls):
+    """Patch in the Hermes modules NativeRunner imports, with no network or real agent."""
+    def hook(module):
+        def callback():
+            return None
+        callback.__module__ = module
+        return callback
+
+    class Manager:
+        def discover_and_load(self, force=False):
+            pass
+
+        def unload(self):
+            pass
+
+        def iter_hook_callbacks(self, name):
+            return [hook("e2e_observer"), hook("hermes_switchyard")]
+
+    class SessionDB:
+        def __init__(self, path):
+            pass
+
+        def close(self):
+            pass
+
+    manager = Manager()
+    modules = {}
+    for name, attrs in (
+        ("agent", {}),
+        ("agent.secret_scope", {"set_secret_scope": lambda scope: None, "reset_secret_scope": lambda token: None}),
+        ("hermes_cli", {}),
+        ("hermes_cli.plugins", {"get_plugin_manager": lambda: manager}),
+        ("hermes_constants", {"set_hermes_home_override": lambda path: None,
+                              "reset_hermes_home_override": lambda token: None}),
+        ("hermes_state", {"SessionDB": SessionDB}),
+        ("run_agent", {"AIAgent": agent_cls}),
+    ):
+        module = types.ModuleType(name)
+        module.__dict__.update(attrs)
+        modules[name] = module
+    return mock.patch.dict(sys.modules, modules)
+
+
+def _lock_free_in_other_thread() -> bool:
+    result = []
+
+    def probe():
+        got = native_ab.LIVE_RUN_LOCK.acquire(timeout=0.05)
+        if got:
+            native_ab.LIVE_RUN_LOCK.release()
+        result.append(got)
+
+    thread = threading.Thread(target=probe)
+    thread.start()
+    thread.join()
+    return result[0]
+
+
+class LiveRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def _runner(self, agent_cls, *, max_api_calls, max_iterations):
+        return native_ab.NativeRunner(model="m", provider="openrouter", runtime={"api_key": "fixture"},
+                                      max_api_calls=max_api_calls, max_iterations=max_iterations)
+
+    def test_swapped_environ_serializes_overlapping_runs(self):
+        key = "NATIVE_AB_LOCK_PROBE"
+        seen = []
+
+        def other():
+            with native_ab._swapped_environ({**os.environ, key: "b"}):
+                seen.append(os.environ.get(key))
+
+        with native_ab._swapped_environ({**os.environ, key: "a"}):
+            thread = threading.Thread(target=other)
+            thread.start()
+            thread.join(0.1)
+            self.assertTrue(thread.is_alive())
+            self.assertEqual(seen, [])
+            self.assertEqual(os.environ[key], "a")
+        thread.join(5)
+        self.assertEqual(seen, ["b"])
+        self.assertNotIn(key, os.environ)
+
+    def test_live_arm_holds_the_lock_from_open_to_close(self):
+        home = _home(self.root, STOCK_60)
+        before = os.environ.get("HERMES_HOME")
+        with _fake_hermes(_FakeAgent):
+            runner = self._runner(_FakeAgent, max_api_calls=8, max_iterations=2)
+            runner.open_arm(home, [])
+            try:
+                self.assertEqual(os.environ["HERMES_HOME"], str(home.home_dir))
+                self.assertFalse(_lock_free_in_other_thread())
+            finally:
+                runner.close_arm()
+        self.assertTrue(_lock_free_in_other_thread())
+        self.assertEqual(os.environ.get("HERMES_HOME"), before)
+
+    def test_budget_caps_iterations_and_refuses_extra_turns(self):
+        home = _home(self.root, STOCK_60)
+        with _fake_hermes(_FakeAgent):
+            runner = self._runner(_FakeAgent, max_api_calls=3, max_iterations=2)
+            runner.open_arm(home, [])
+            try:
+                with self.assertRaisesRegex(native_ab.HarnessInvalid, r"budget exhausted \(3/3\)"):
+                    runner.run_session("s", [("t1", "p"), ("t2", "p"), ("t3", "p")])
+            finally:
+                runner.close_arm()
+        self.assertEqual(runner.budget.used, 3)
+        events = native_ab.read_observer_log(home.observer_log)
+        self.assertEqual(native_ab.count_api_requests(events, "t1"), 2)
+        self.assertEqual(native_ab.count_api_requests(events, "t2"), 1)
+        self.assertEqual(native_ab.count_api_requests(events, "t3"), 0)
+
+    def test_requests_over_budget_fail_loudly(self):
+        class Overrun(_FakeAgent):
+            calls_per_turn = 3
+
+        home = _home(self.root, STOCK_60)
+        with _fake_hermes(Overrun):
+            runner = self._runner(Overrun, max_api_calls=2, max_iterations=2)
+            runner.open_arm(home, [])
+            try:
+                with self.assertRaisesRegex(native_ab.HarnessInvalid, "3 API requests, over its budget of 2"):
+                    runner.run_session("s", [("t1", "p")])
+            finally:
+                runner.close_arm()
+
+    def test_provider_error_keeps_only_the_type(self):
+        class Failing(_FakeAgent):
+            calls_per_turn = 1
+            error = RuntimeError("provider said fixture-key-value")
+
+        home = _home(self.root, STOCK_60)
+        with _fake_hermes(Failing):
+            runner = self._runner(Failing, max_api_calls=4, max_iterations=2)
+            runner.open_arm(home, [])
+            try:
+                outcome, = runner.run_session("s", [("t1", "p")])
+            finally:
+                runner.close_arm()
+        self.assertEqual(outcome.error_type, "RuntimeError")
+        metrics = native_ab.task_metrics(native_ab.read_observer_log(home.observer_log), "t1")
+        with self.assertRaises(native_ab.HarnessInvalid) as caught:
+            native_ab.assert_task_valid(metrics, arm=STOCK_60, switchyard=None, error_type=outcome.error_type)
+        self.assertIn("RuntimeError", str(caught.exception))
+        self.assertNotIn("fixture-key-value", str(caught.exception))
+
+    def test_budget_rejects_non_positive_limits(self):
+        for total, per_turn in ((0, 1), (1, 0)):
+            with self.subTest(total=total, per_turn=per_turn), self.assertRaises(native_ab.HarnessInvalid):
+                native_ab.ApiRequestBudget(total, per_turn)
 
 
 if __name__ == "__main__":
