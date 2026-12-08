@@ -645,7 +645,14 @@ class EffortCapabilitiesResolverTests(unittest.TestCase):
         # disposable HERMES_HOME and blocked network I/O.
         with tempfile.TemporaryDirectory(prefix="sy-c46-default-") as tmp:
             with (
-                mock.patch.dict(os.environ, {"HERMES_HOME": tmp}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "HERMES_HOME": tmp,
+                        "NOUS_INFERENCE_BASE_URL": "https://inference-api.nousresearch.com/v1",
+                    },
+                    clear=False,
+                ),
                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("network blocked")),
             ):
                 jev = _CaptureJevClient()
@@ -703,6 +710,61 @@ class EffortCapabilitiesResolverTests(unittest.TestCase):
                 self.assertEqual(len(jev_newer.calls), 1)
                 offered_newer = tuple(jev_newer.calls[0][1]["reasoning_effort"]["criteria"])
                 self.assertIn("xhigh", offered_newer)
+
+                # Cold-cache OpenRouter Chat Completions: anthropic/claude-opus-4.6 at
+                # verbosity="max" must also omit unsupported xhigh, while 5.5 keeps it.
+                jev_or_46 = _CaptureJevClient()
+                controller_or_46 = ReasoningEffortController(client_factory=lambda: jev_or_46)
+                controller_or_46.build_pre_llm_call_hook()(
+                    session_id="s-or46-cold",
+                    task_id="s-or46-cold",
+                    turn_id="t1",
+                    user_message="summarize the module structure",
+                )
+                req_or_46 = {
+                    "model": "anthropic/claude-opus-4.6",
+                    "verbosity": "max",
+                    "messages": [],
+                }
+                controller_or_46.on_llm_request(
+                    req_or_46,
+                    session_id="s-or46-cold",
+                    task_id="s-or46-cold",
+                    turn_id="t1",
+                    provider="openrouter",
+                    model="anthropic/claude-opus-4.6",
+                    api_mode="chat_completions",
+                )
+                self.assertEqual(len(jev_or_46.calls), 1)
+                offered_or_46 = tuple(jev_or_46.calls[0][1]["reasoning_effort"]["criteria"])
+                self.assertEqual(offered_or_46, ("low", "medium", "high", "max"))
+                self.assertNotIn("xhigh", offered_or_46)
+
+                jev_or_55 = _CaptureJevClient()
+                controller_or_55 = ReasoningEffortController(client_factory=lambda: jev_or_55)
+                controller_or_55.build_pre_llm_call_hook()(
+                    session_id="s-or55-cold",
+                    task_id="s-or55-cold",
+                    turn_id="t1",
+                    user_message="summarize the module structure",
+                )
+                req_or_55 = {
+                    "model": "anthropic/claude-opus-5.5",
+                    "verbosity": "max",
+                    "messages": [],
+                }
+                controller_or_55.on_llm_request(
+                    req_or_55,
+                    session_id="s-or55-cold",
+                    task_id="s-or55-cold",
+                    turn_id="t1",
+                    provider="openrouter",
+                    model="anthropic/claude-opus-5.5",
+                    api_mode="chat_completions",
+                )
+                self.assertEqual(len(jev_or_55.calls), 1)
+                offered_or_55 = tuple(jev_or_55.calls[0][1]["reasoning_effort"]["criteria"])
+                self.assertIn("xhigh", offered_or_55)
 
     def test_stale_step_choice_invalidated_when_catalog_removes_level(self) -> None:
         active_efforts = {"list": ["low", "medium", "high"]}
@@ -796,7 +858,14 @@ class EffortCapabilitiesResolverTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with (
-                mock.patch.dict(os.environ, {"HERMES_HOME": tmp}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "HERMES_HOME": tmp,
+                        "NOUS_INFERENCE_BASE_URL": "https://inference-api.nousresearch.com/v1",
+                    },
+                    clear=False,
+                ),
                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("network blocked")),
             ):
                 resolver = EffortCapabilitiesResolver(

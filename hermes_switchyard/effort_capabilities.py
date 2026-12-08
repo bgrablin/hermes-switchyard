@@ -360,8 +360,13 @@ def _host_transport_fallback_efforts(
     provider_s: str, model_s: str, api_mode_s: str
 ) -> tuple[tuple[str, ...], str] | None:
     """Resolve known transport ceilings when ``route_supported_efforts`` returns the wide catch-all."""
-    # Native Anthropic Messages: Claude 4.6 rejects xhigh (4.7+ / 5.5 accept it).
-    if api_mode_s == "anthropic_messages" or provider_s == "anthropic":
+    # Claude 4.6 rejects xhigh on both native Anthropic Messages and OpenRouter
+    # Chat Completions when authoritative catalog data is unavailable (4.7+ / 5.5 accept it).
+    if (
+        api_mode_s == "anthropic_messages"
+        or provider_s == "anthropic"
+        or (provider_s in _OPENROUTER_PROVIDERS and model_s)
+    ):
         if model_s:
             low = model_s.lower()
             if any(sub in low for sub in _ANTHROPIC_NO_XHIGH_SUBSTRINGS):

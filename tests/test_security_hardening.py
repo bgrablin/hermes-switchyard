@@ -53,14 +53,21 @@ class NumericSecretRedactionTests(unittest.TestCase):
             "mfa_otp" + _EQ + "654321": "mfa_otp" + _EQ + "***",
             "userPin" + _EQ + "4321": "userPin" + _EQ + "***",
             "USERPIN" + _EQ + "4321": "USERPIN" + _EQ + "***",
+            "mypin" + _EQ + "1234": "mypin" + _EQ + "***",
+            "myPin" + _EQ + "1234": "myPin" + _EQ + "***",
+            "MYPIN" + _EQ + "1234": "MYPIN" + _EQ + "***",
+            "pin_code" + _EQ + "1234": "pin_code" + _EQ + "***",
+            "PIN_CODE" + _EQ + "1234": "PIN_CODE" + _EQ + "***",
+            "otp_code" + _EQ + "123456": "otp_code" + _EQ + "***",
+            "totp_code" + _EQ + "654321": "totp_code" + _EQ + "***",
             "CARDPIN" + _EQ + "9876": "CARDPIN" + _EQ + "***",
             "loginOtp" + _EQ + "654321": "loginOtp" + _EQ + "***",
             "MFAOTP" + _EQ + "654321": "MFAOTP" + _EQ + "***",
             "auth_token" + _EQ + "987654321": "auth_token" + _EQ + "***",
             "client_secret" + _EQ + "55443322": "client_secret" + _EQ + "***",
             "device_passcode" + _EQ + "135790": "device_passcode" + _EQ + "***",
-            "verify --pin 4321 --otp=123456 --hotp=654321 --passcode 0042": (
-                "verify --pin *** --otp=*** --hotp=*** --passcode ***"
+            "verify --pin 4321 --otp=123456 --otp-code 654321 --pin-code=1234 --hotp=654321 --passcode 0042": (
+                "verify --pin *** --otp=*** --otp-code *** --pin-code=*** --hotp=*** --passcode ***"
             ),
             "auth --token 999999 --secret 88776655": "auth --token *** --secret ***",
         }
@@ -77,6 +84,11 @@ class NumericSecretRedactionTests(unittest.TestCase):
             "SPIN" + _EQ + "10",
             "hairpin" + _EQ + "3",
             "HAIRPIN" + _EQ + "3",
+            "led_pin" + _EQ + "17",
+            "LED_PIN" + _EQ + "17",
+            "gpio_pin" + _EQ + "4",
+            "tx_pin" + _EQ + "1",
+            "ledPin" + _EQ + "17",
             "set TOKEN_TTL" + _EQ + "3600 and retry",
             "max_tokens" + _EQ + "512",
             "port" + _EQ + "8080 count" + _EQ + "42",
