@@ -5,10 +5,12 @@ scrubber (``agent.redact.redact_for_egress``), which masks known secret shapes
 and fails closed. When that scrubber is not importable (older Hermes), callers
 get ``None`` and send only non-text metadata.
 
-The Hermes scrubber targets credentials. Switchyard adds two masks for shapes
-it does not cover: lowercase ``password=VALUE`` / ``--password VALUE`` forms and
-Luhn-valid payment card numbers. Masking never blocks, so a false match costs
-one hidden word and the decision still runs. All patterns are bounded.
+The Hermes scrubber targets credentials. Switchyard adds masks for shapes
+it does not cover: lowercase secret assignments/flags (including numeric
+values such as ``token=999999``, ``pin=4321``, ``otp=123456``, ``passcode``,
+and ``secret``) and Luhn-valid payment card numbers. Masking never blocks, so
+a false match costs one hidden word and the decision still runs. All patterns
+are bounded.
 """
 
 from __future__ import annotations
@@ -39,7 +41,11 @@ def _load_redactor() -> Callable[[str], str] | None:
 _CARD_RE = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
 
 
-_SECRET_WORD = r"(?:pass(?:word|wd|phrase)|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)"
+_SECRET_WORD = (
+    r"(?:pass(?:word|wd|phrase|code)|pwd|secret|token|"
+    r"api[_-]?key|access[_-]?key|private[_-]?key|credentials?|"
+    r"(?:(?<![A-Za-z])|(?-i:(?<=[a-z])(?=Pin|Otp|PIN|OTP)))(?:pin|otp))"
+)
 _ASSIGN_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.-]{0,40}" + _SECRET_WORD + r"[\"']?\]?\s{0,3}[:=]\s{0,3}[\"']?)"
     r"(?![<$%{*])([^\s\"'`,;()\[\]{}]{1,256})"
@@ -52,7 +58,7 @@ _FLAG_RE = re.compile(
 
 def _mask_value(match: re.Match[str]) -> str:
     value = match.group(2)
-    if value == "***" or value.isdigit() or value.lower() in {"true", "false", "none", "null"}:
+    if value == "***" or value.lower() in {"true", "false", "none", "null"}:
         return match.group(0)
     return match.group(1) + "***"
 

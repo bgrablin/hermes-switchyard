@@ -386,6 +386,35 @@ def _hermes_home() -> Path | None:
         return None
 
 
+def _ensure_private_dir(path: Path) -> Path:
+    """Create *path* (and missing parents) and restrict *path* to 0o700 on POSIX.
+
+    ``Path.mkdir(mode=0o700)`` is masked by the process umask and does not
+    tighten an existing directory created with broader permissions (for example
+    ``0o775``). Explicitly chmodding non-symlink directories on POSIX ensures
+    the plugin data directory and its subdirectories stay owner-only.
+    """
+    if os.name == "nt":
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists() and cur != cur.parent:
+        if cur.name == "plugin-data":
+            break
+        missing.append(cur)
+        cur = cur.parent
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    targets = list(reversed(missing)) if missing else [path]
+    if path not in targets:
+        targets.append(path)
+    for target in targets:
+        info = target.lstat()
+        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            os.chmod(target, 0o700)
+    return path
+
+
 def _plugin_data_dir() -> Path | None:
     """Return Hermes' profile-scoped mutable directory for this plugin.
 
@@ -399,11 +428,21 @@ def _plugin_data_dir() -> Path | None:
     except (ImportError, AttributeError):
         home = _hermes_home()
         return home / "plugin-data" / PLUGIN_NAME if home is not None else None
+    home = _hermes_home()
+    expected = home / "plugin-data" / PLUGIN_NAME if home is not None else None
+    existed_before = expected.exists() if expected is not None else True
     try:
-        return Path(plugin_data_dir(PLUGIN_NAME))
+        resolved = Path(plugin_data_dir(PLUGIN_NAME))
     except (ImportError, AttributeError, OSError, TypeError, ValueError):
-        home = _hermes_home()
-        return home / "plugin-data" / PLUGIN_NAME if home is not None else None
+        return expected
+    if os.name != "nt" and expected is not None and not existed_before and resolved == expected:
+        try:
+            info = resolved.lstat()
+            if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                os.chmod(resolved, 0o700)
+        except OSError:
+            pass
+    return resolved
 
 
 def _receipt_state_file() -> Path | None:
@@ -461,7 +500,7 @@ def _write_canonical_receipt(path: Path, canonical: dict[str, Any], *, no_clobbe
     descriptor: int | None = None
     handle: Any = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(path.parent)
         descriptor, raw_path = tempfile.mkstemp(
             prefix=RECEIPT_TEMPORARY_PREFIX, suffix=RECEIPT_TEMPORARY_SUFFIX, dir=path.parent
         )
