@@ -1734,7 +1734,7 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
         self._assert_no_reasoning_keys(direct)
 
     def test_offline_clamp_fallback_matches_hermes_helper(self):
-        from hermes_switchyard.effort_capabilities import EffortLookupPort, clamp_to_supported
+        from hermes_switchyard.effort_capabilities import EffortLookupPort
 
         catalog = {
             "anthropic/claude-opus-4.6": {
@@ -1774,21 +1774,42 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
             {"provider": "openrouter", "model": model, "api_mode": "chat_completions"}
             for model in expected_table
         )
-        lookup_with_host = EffortLookupPort(
-            openrouter_model_caps=lambda model: catalog.get(str(model or "")),
-            clamp_effort=lambda lvl, sup: clamp_to_supported(lvl, sup),
-        )
         lookup_offline = EffortLookupPort(
             openrouter_model_caps=lambda model: catalog.get(str(model or "")),
             clamp_effort=None,
         )
-        for lookup in (lookup_with_host, lookup_offline):
-            for route in routes:
-                for level in HERMES_REASONING_EFFORTS:
-                    self.assertEqual(
-                        clamp_effort_for_provider(level, capability_lookup=lookup, **route),
-                        expected_table[route["model"]][level],
-                    )
+        for route in routes:
+            for level in HERMES_REASONING_EFFORTS:
+                self.assertEqual(
+                    clamp_effort_for_provider(level, capability_lookup=lookup_offline, **route),
+                    expected_table[route["model"]][level],
+                )
+
+        # Verify host clamp_effort integration when Hermes is importable (skipped offline).
+        try:
+            from agent.reasoning_effort import clamp_effort as real_host_clamp
+        except ImportError:
+            return
+        host_calls: list[tuple[str, tuple[str, ...]]] = []
+
+        def recording_host_clamp(lvl, sup):
+            host_calls.append((lvl, tuple(sup)))
+            return real_host_clamp(lvl, sup)
+
+        lookup_with_real_host = EffortLookupPort(
+            openrouter_model_caps=lambda model: catalog.get(str(model or "")),
+            clamp_effort=recording_host_clamp,
+        )
+        for route in routes:
+            for level in HERMES_REASONING_EFFORTS:
+                self.assertEqual(
+                    clamp_effort_for_provider(level, capability_lookup=lookup_with_real_host, **route),
+                    expected_table[route["model"]][level],
+                )
+        self.assertTrue(
+            any(lvl == "xhigh" for lvl, _ in host_calls),
+            "expected host clamp_effort callback to be invoked on unsupported xhigh",
+        )
 
     def test_openrouter_mandatory_claude_stray_absent_invalid_and_fail_closed(self):
         # 1. Both verbosity and stray extra_body.reasoning: verbosity takes precedence over both

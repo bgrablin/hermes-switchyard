@@ -330,6 +330,6 @@ Model routing (`jev_model_route`) stays advisory (`applied: false`). This featur
 
 A metadata-only decision also has `scan_reason` `metadata_only`.
 
-`kept_requested_low_confidence` means Jev chose a lower level with confidence below 0.5 (`LOWER_MIN_CONFIDENCE`). The requested level is sent and reused for the turn instead of a near-chance downgrade.
+`kept_requested_low_confidence` means Jev chose a lower level with confidence below 0.5 (`LOWER_MIN_CONFIDENCE`). The route-clamped requested level (for example, `xhigh` clamped to `high` on routes without `xhigh`) is sent and reused while the turn's decision context remains unchanged (a tool failure or cap change can still trigger a new decision in the same turn).
 
 Since 0.5.5, `pinned_by_user_change` is no longer used: a `/reasoning` change sets a new cap and keeps `auto`.

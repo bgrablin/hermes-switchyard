@@ -438,7 +438,29 @@ def _ensure_private_dir(path: Path) -> Path:
         return path
 
     # Custom data_dir outside ``plugin-data`` (for example, isolated test dirs):
-    # create missing components step-by-step and enforce 0o700 via O_NOFOLLOW.
+    # reject symlinked ancestors below the nearest trusted root (HERMES_HOME,
+    # system temp root, or user home) before creating or tightening *path*.
+    stop_roots: set[Path] = {Path(path.anchor)}
+    home_dir = _hermes_home()
+    if home_dir is not None:
+        stop_roots.add(home_dir)
+    try:
+        tmp_root = Path(tempfile.gettempdir())
+        stop_roots.add(tmp_root)
+        stop_roots.add(tmp_root.resolve())
+    except OSError:
+        pass
+    try:
+        stop_roots.add(Path.home())
+    except (OSError, RuntimeError):
+        pass
+
+    check = path
+    while check != check.parent and check not in stop_roots:
+        if check.is_symlink():
+            raise OSError(f"refusing symlinked directory component: {check}")
+        check = check.parent
+
     missing: list[Path] = []
     cur = path
     while not cur.exists() and not cur.is_symlink() and cur != cur.parent:

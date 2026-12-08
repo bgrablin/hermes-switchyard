@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import unittest
 
+from hermes_switchyard.effort_capabilities import EffortLookupPort
 from hermes_switchyard.reasoning_effort_adapter import (
     ReasoningEffortController,
     build_effort_record,
@@ -33,12 +34,18 @@ def codex(model: str, effort: str) -> dict:
 
 
 class TaskIsolationTests(unittest.TestCase):
+    _TEST_LOOKUP = EffortLookupPort(
+        route_supported_efforts=lambda _p, _m, _a, _b: ("low", "medium", "high", "xhigh", "max"),
+    )
+
     def make(self, choice: str = "low", **kwargs):
         client = FakeClient(choice=choice)
         records: list[dict] = []
         env = kwargs.pop(
             "session_env", Env(HERMES_SESSION_ID=SESSION, HERMES_SESSION_KEY=SESSION_KEY)
         )
+        if "capability_lookup" not in kwargs and "capability_resolver" not in kwargs:
+            kwargs["capability_lookup"] = self._TEST_LOOKUP
         controller = ReasoningEffortController(
             client_factory=lambda: client, record_decision=records.append, session_env=env, **kwargs,
         )

@@ -2864,6 +2864,8 @@ class ReasoningEffortController:
                     "jev_latency_ms": choice.get("jev_latency_ms"),
                 }
             else:
+                if state.step_choice is not None and state.step_choice not in candidates:
+                    state.step_choice = None
                 restored = None
                 if closed is not None and not closed["routine"] and state.step_choice is not None:
                     # A write, command, or unknown tool ended the routine streak: go back to

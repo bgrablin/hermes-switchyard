@@ -150,8 +150,10 @@ class ProviderWireAuditTests(unittest.TestCase):
                     {"effort": "high", "format": {"type": "json_schema"}},
                 )
                 self.assertEqual(request["output_config"]["effort"], "medium")
-                # Without a narrower declaration, xhigh stays xhigh (never escalates to max).
-                self.assertEqual(clamp_effort_for_provider("xhigh", **route), "xhigh")
+                # Without a narrower declaration, Claude 4.6 still clamps xhigh -> high
+                # (never escalates to max), while future models keep xhigh.
+                expected_default = "high" if model == "claude-opus-4-6" else "xhigh"
+                self.assertEqual(clamp_effort_for_provider("xhigh", **route), expected_default)
 
     def test_openrouter_claude_names_do_not_trigger_native_anthropic_clamping(self):
         from hermes_switchyard.effort_capabilities import EffortLookupPort

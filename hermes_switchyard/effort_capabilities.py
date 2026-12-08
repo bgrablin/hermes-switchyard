@@ -23,6 +23,10 @@ snapshots directly without touching the network or patching ``sys.modules``.
 """
 from __future__ import annotations
 
+import json
+import os
+import re
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -71,12 +75,24 @@ CONSERVATIVE_DEFAULT_EFFORTS: tuple[str, ...] = (
 
 _NOUS_PROVIDERS: frozenset[str] = frozenset({"nous", "nous-portal", "nousresearch"})
 _OPENROUTER_PROVIDERS: frozenset[str] = frozenset({"openrouter", "or"})
+_XAI_PROVIDERS: frozenset[str] = frozenset({"xai", "x-ai"})
 _CODEX_API_MODES: frozenset[str] = frozenset(
     {"codex_responses", "responses", "codex_app_server"}
 )
 _CODEX_ALLOWED_PROVIDERS: frozenset[str] = frozenset(
     {"", "openai", "openai-codex", "codex"}
 )
+_OPENROUTER_CATALOG_URL = "https://openrouter.ai/api/v1/models"
+_DEFAULT_NOUS_CATALOG_URL = "https://inference-api.nousresearch.com/v1/models"
+_MAX_REASONING_CAPS_BYTES = 16 * 1024 * 1024
+_ANTHROPIC_NO_XHIGH_SUBSTRINGS: tuple[str, ...] = (
+    "claude-opus-4-6",
+    "claude-opus-4.6",
+    "claude-sonnet-4-6",
+    "claude-sonnet-4.6",
+)
+_XAI_GROK46_FALLBACK: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+_XAI_LEGACY_FALLBACK: tuple[str, ...] = ("low", "medium", "high")
 
 DEFAULT_CAPABILITY_CACHE_TTL_SECONDS = 60.0
 DEFAULT_CAPABILITY_CACHE_MAX_ENTRIES = 128
@@ -135,30 +151,75 @@ def _host_explicit_route_efforts(
     return tuple(result) if isinstance(result, (list, tuple)) else ()
 
 
-def _host_nous_model_caps(model: str | None) -> Mapping[str, Any] | None:
-    if not model:
-        return None
-    try:
-        from hermes_cli.models_reasoning_caps import nous_model_reasoning_capabilities
+def _read_reasoning_caps_disk_entry(catalog_url: str, model: str) -> Mapping[str, Any] | None:
+    """Pure read-only lookup into Hermes's ``cache/reasoning_caps.json`` mirror.
 
-        result = nous_model_reasoning_capabilities(model, allow_fetch=False)
-    except (ImportError, AttributeError, TypeError, ValueError, OSError):
+    Never resolves OAuth credentials, never performs network I/O, and never
+    spawns background catalog-refresh threads.
+    """
+    from . import receipt_state
+
+    home = receipt_state._hermes_home()
+    if home is None:
         return None
-    return result if isinstance(result, Mapping) else None
+    cache_path = home / "cache" / "reasoning_caps.json"
+    try:
+        if os.name != "nt":
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(cache_path, flags)
+            opened = False
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_REASONING_CAPS_BYTES:
+                    return None
+                opened = True
+                with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+            finally:
+                if not opened:
+                    os.close(fd)
+        else:
+            info = cache_path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_REASONING_CAPS_BYTES:
+                return None
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, Mapping):
+        return None
+    bucket = data.get(catalog_url)
+    if not isinstance(bucket, Mapping):
+        return None
+    caps_map = bucket.get("caps")
+    if not isinstance(caps_map, Mapping):
+        return None
+    entry = caps_map.get(model)
+    return entry if isinstance(entry, Mapping) and "supports_reasoning" in entry else None
+
+
+def _nous_disk_catalog_url() -> str:
+    env_base = str(os.environ.get("NOUS_INFERENCE_BASE_URL") or "").strip().rstrip("/")
+    if env_base:
+        if env_base.endswith("/models"):
+            return env_base
+        if env_base.endswith("/v1"):
+            return f"{env_base}/models"
+        return f"{env_base}/v1/models"
+    return _DEFAULT_NOUS_CATALOG_URL
+
+
+def _host_nous_model_caps(model: str | None) -> Mapping[str, Any] | None:
+    model_s = str(model or "").strip()
+    if not model_s:
+        return None
+    return _read_reasoning_caps_disk_entry(_nous_disk_catalog_url(), model_s)
 
 
 def _host_openrouter_model_caps(model: str | None) -> Mapping[str, Any] | None:
-    if not model:
+    model_s = str(model or "").strip()
+    if not model_s:
         return None
-    try:
-        from hermes_cli.models_reasoning_caps import (
-            openrouter_model_reasoning_capabilities,
-        )
-
-        result = openrouter_model_reasoning_capabilities(model, allow_fetch=False)
-    except (ImportError, AttributeError, TypeError, ValueError, OSError):
-        return None
-    return result if isinstance(result, Mapping) else None
+    return _read_reasoning_caps_disk_entry(_OPENROUTER_CATALOG_URL, model_s)
 
 
 def _host_codex_supported_efforts(model: str | None) -> tuple[str, ...]:
@@ -280,6 +341,48 @@ def clamp_to_supported(
             ):
                 return candidate
     return expected
+
+
+def _is_grok_46_or_newer(model_s: str) -> bool:
+    low = model_s.lower()
+    if "grok-" not in low:
+        return False
+    tail = low.split("grok-", 1)[1]
+    match = re.match(r"^(\d+)(?:[.-](\d+))?", tail)
+    if match is None:
+        return False
+    major = int(match.group(1))
+    minor = int(match.group(2) or "0")
+    return (major, minor) >= (4, 6)
+
+
+def _host_transport_fallback_efforts(
+    provider_s: str, model_s: str, api_mode_s: str
+) -> tuple[tuple[str, ...], str] | None:
+    """Resolve known transport ceilings when ``route_supported_efforts`` returns the wide catch-all."""
+    # Native Anthropic Messages: Claude 4.6 rejects xhigh (4.7+ / 5.5 accept it).
+    if api_mode_s == "anthropic_messages" or provider_s == "anthropic":
+        if model_s:
+            low = model_s.lower()
+            if any(sub in low for sub in _ANTHROPIC_NO_XHIGH_SUBSTRINGS):
+                return (("low", "medium", "high", "max"), "offline_default")
+        return None
+
+    # xAI transport: Grok 4.6+ supports up to xhigh; legacy Grok tops out at high.
+    if provider_s in _XAI_PROVIDERS:
+        is_modern = _is_grok_46_or_newer(model_s)
+        try:
+            from agent.reasoning_effort import XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS
+
+            raw = XAI_GROK46_EFFORTS if is_modern else XAI_LEGACY_EFFORTS
+            source = "host_route"
+        except (ImportError, AttributeError):
+            raw = _XAI_GROK46_FALLBACK if is_modern else _XAI_LEGACY_FALLBACK
+            source = "offline_default"
+        levels = normalize_supported_efforts(raw, allow_ultra=False)
+        if levels:
+            return (levels, source)
+    return None
 
 
 def _is_codex_route(provider_s: str, api_mode_s: str) -> bool:
@@ -483,6 +586,18 @@ class EffortCapabilitiesResolver:
                         mandatory=("none" not in levels),
                         source="host_route",
                     )
+
+        # 4b. Known host transport ceilings when route_supported_efforts returned wide/empty
+        # (e.g. native Anthropic Claude 4.6 omitting xhigh; xAI Grok legacy high ceiling).
+        transport_caps = _host_transport_fallback_efforts(provider_s, model_s, api_mode_s)
+        if transport_caps is not None:
+            t_levels, t_source = transport_caps
+            return RouteEffortCapabilities(
+                supported_efforts=t_levels,
+                supports_reasoning=True,
+                mandatory=("none" not in t_levels),
+                source=t_source,
+            )
 
         # 5. Conservative offline default: never invent minimal or none.
         return RouteEffortCapabilities(

@@ -42,6 +42,9 @@ class NumericSecretRedactionTests(unittest.TestCase):
             "token" + _EQ + "999999": "token" + _EQ + "***",
             "pin" + _EQ + "4321": "pin" + _EQ + "***",
             "otp" + _EQ + "123456": "otp" + _EQ + "***",
+            "totp" + _EQ + "123456": "totp" + _EQ + "***",
+            "hotp" + _EQ + "654321": "hotp" + _EQ + "***",
+            "USERTOTP" + _EQ + "123456": "USERTOTP" + _EQ + "***",
             "passcode" + _EQ + "0042": "passcode" + _EQ + "***",
             "secret" + _EQ + "88776655": "secret" + _EQ + "***",
             "password" + _EQ + "123456": "password" + _EQ + "***",
@@ -56,7 +59,9 @@ class NumericSecretRedactionTests(unittest.TestCase):
             "auth_token" + _EQ + "987654321": "auth_token" + _EQ + "***",
             "client_secret" + _EQ + "55443322": "client_secret" + _EQ + "***",
             "device_passcode" + _EQ + "135790": "device_passcode" + _EQ + "***",
-            "verify --pin 4321 --otp=123456 --passcode 0042": "verify --pin *** --otp=*** --passcode ***",
+            "verify --pin 4321 --otp=123456 --hotp=654321 --passcode 0042": (
+                "verify --pin *** --otp=*** --hotp=*** --passcode ***"
+            ),
             "auth --token 999999 --secret 88776655": "auth --token *** --secret ***",
         }
         for raw, expected in cases.items():
@@ -199,6 +204,21 @@ class PluginDataDirectoryPermissionTests(unittest.TestCase):
         )
         self.assertEqual(list(outside.iterdir()), [])
         self.assertEqual(stat.S_IMODE(outside.stat().st_mode), outside_mode)
+
+        # Custom data_dir outside plugin-data with a symlinked ancestor component is also refused.
+        outside_nested = outside / "history"
+        outside_nested.mkdir()
+        outside_nested_mode = stat.S_IMODE(outside_nested.stat().st_mode)
+        self.assertNotEqual(outside_nested_mode, 0o700)
+        custom_link = Path(self._tmp.name) / "custom-link"
+        custom_link.symlink_to(outside)
+        self.assertFalse(
+            receipt_history.append_receipt_history(
+                receipt, session_id="s2", turn_id="t2", data_dir=custom_link / "history"
+            )
+        )
+        self.assertEqual(list(outside_nested.iterdir()), [])
+        self.assertEqual(stat.S_IMODE(outside_nested.stat().st_mode), outside_nested_mode)
 
     @unittest.skipUnless(HAVE_HERMES_CONSTANTS, "Hermes constants helper not importable")
     def test_legacy_cleanup_creates_plugin_data_and_subdirectories_with_0700(self) -> None:

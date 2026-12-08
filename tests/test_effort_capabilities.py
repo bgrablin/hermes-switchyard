@@ -6,7 +6,12 @@ otherwise.
 """
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from hermes_switchyard import egress_redaction
 from hermes_switchyard.effort_capabilities import (
@@ -586,37 +591,176 @@ class EffortCapabilitiesResolverTests(unittest.TestCase):
         cleaned = strip_receipt_lines(replayed)
         self.assertEqual(cleaned["messages"][0]["content"], "Done.")
 
+    def test_native_claude_46_and_xai_transport_ceilings(self) -> None:
+        # Native Claude 4.6 at max must never offer unsupported xhigh to Jev.
+        jev = _CaptureJevClient()
+        controller = ReasoningEffortController(
+            client_factory=lambda: jev,
+            capability_lookup=_snapshot_port(),
+        )
+        controller.build_pre_llm_call_hook()(
+            session_id="s-c46",
+            task_id="s-c46",
+            turn_id="t1",
+            user_message="summarize the module structure",
+        )
+        req = {
+            "model": "claude-opus-4-6",
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "max"},
+            "messages": [],
+        }
+        controller.on_llm_request(
+            req,
+            session_id="s-c46",
+            task_id="s-c46",
+            turn_id="t1",
+            provider="anthropic",
+            model="claude-opus-4-6",
+            api_mode="anthropic_messages",
+        )
+        self.assertEqual(len(jev.calls), 1)
+        offered = tuple(jev.calls[0][1]["reasoning_effort"]["criteria"])
+        self.assertEqual(offered, ("low", "medium", "high", "max"))
+        self.assertNotIn("xhigh", offered)
+
+        # xAI Responses: legacy grok-3-mini caps at high even when allow_raise=True;
+        # grok-4.6 keeps xhigh.
+        xai_resolver = EffortCapabilitiesResolver(lookup=_snapshot_port(), cache_ttl_seconds=0.0)
+        self.assertEqual(
+            xai_resolver.resolve(
+                provider="xai", model="grok-3-mini", api_mode="responses"
+            ).supported_efforts,
+            ("low", "medium", "high"),
+        )
+        self.assertEqual(
+            xai_resolver.resolve(
+                provider="xai", model="grok-4.6", api_mode="responses"
+            ).supported_efforts,
+            ("low", "medium", "high", "xhigh"),
+        )
+
+    def test_stale_step_choice_invalidated_when_catalog_removes_level(self) -> None:
+        active_efforts = {"list": ["low", "medium", "high"]}
+        port = EffortLookupPort(
+            nous_model_caps=lambda _m: {
+                "supports_reasoning": True,
+                "supported_efforts": list(active_efforts["list"]),
+                "mandatory": True,
+            }
+        )
+        resolver = EffortCapabilitiesResolver(lookup=port, cache_ttl_seconds=0.0)
+        # First Jev call (turn start) keeps high; step call picks medium (lowest of candidates[-2:]).
+        class _StepJev:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def decide(self, state, questions, **kwargs):
+                self.calls += 1
+                levels = tuple(questions["reasoning_effort"]["criteria"])
+                chosen = "high" if self.calls == 1 else levels[0]
+                others = [lvl for lvl in levels if lvl != chosen]
+                probs = (
+                    {chosen: 0.9, **{lvl: 0.1 / len(others) for lvl in others}}
+                    if others
+                    else {chosen: 1.0}
+                )
+                return {
+                    "answers": {
+                        "reasoning_effort": {
+                            "choice": chosen,
+                            "confidence": 0.9,
+                            "probabilities": probs,
+                        },
+                        "stakes": {"noul": 0.05},
+                    }
+                }
+
+        controller = ReasoningEffortController(
+            client_factory=lambda: _StepJev(),
+            capability_resolver=resolver,
+            step_adaptation=True,
+        )
+        controller.build_pre_llm_call_hook()(
+            session_id="s-step",
+            task_id="s-step",
+            turn_id="t1",
+            user_message="inspect several files and summarize",
+        )
+        post = controller.build_post_tool_call_hook()
+        route = {"provider": "nous", "model": "vendor/m", "api_mode": "chat_completions"}
+        req = {"model": "vendor/m", "reasoning_effort": "high", "messages": []}
+        controller.on_llm_request(req, session_id="s-step", task_id="s-step", turn_id="t1", **route)
+        for _ in range(3):
+            post(tool_name="read_file", result="ok", session_id="s-step", task_id="s-step")
+            res = controller.on_llm_request(
+                req, session_id="s-step", task_id="s-step", turn_id="t1", **route
+            )
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res["request"]["reasoning_effort"], "medium")
+
+        # Catalog refresh removes "medium": cached step_choice must be cleared so
+        # sent effort and receipt stay identical (never logging "medium" while sending "low").
+        active_efforts["list"] = ["low", "high"]
+        post(tool_name="read_file", result="ok", session_id="s-step", task_id="s-step")
+        res2 = controller.on_llm_request(
+            req, session_id="s-step", task_id="s-step", turn_id="t1", **route
+        )
+        sent = res2["request"]["reasoning_effort"] if res2 is not None else req["reasoning_effort"]
+        self.assertEqual(sent, "high")
+        self.assertEqual(last_receipt()["effort"], sent)
+
     def test_real_host_smoke_when_hermes_importable(self) -> None:
         try:
             import agent.reasoning_effort  # noqa: F401
         except ImportError:
             self.skipTest("Hermes host not importable")
 
-        resolver = EffortCapabilitiesResolver(
-            lookup=default_host_lookup_port(), cache_ttl_seconds=0.0
-        )
-        gpt62 = resolver.resolve(
-            provider="nous", model="openai/gpt-6.2-sol", api_mode="chat_completions"
-        )
-        self.assertTrue(gpt62.supports_reasoning)
-        self.assertNotIn("minimal", gpt62.supported_efforts)
-        self.assertNotIn("none", gpt62.supported_efforts)
-        self.assertEqual(
-            clamp_effort_for_provider(
-                "minimal",
-                provider="nous",
-                model="openai/gpt-6.2-sol",
-                api_mode="chat_completions",
-                capability_resolver=resolver,
-            ),
-            "low",
-        )
-        codex_astra = resolver.resolve(
-            provider="openai-codex", model="gpt-6-astra", api_mode="codex_responses"
-        )
-        self.assertEqual(codex_astra.source, "codex")
-        self.assertNotIn("minimal", codex_astra.supported_efforts)
-        self.assertNotIn("none", codex_astra.supported_efforts)
+        with tempfile.TemporaryDirectory(prefix="sy-host-smoke-") as tmp:
+            cache_dir = Path(tmp) / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (cache_dir / "reasoning_caps.json").write_text(
+                json.dumps(
+                    {
+                        "https://inference-api.nousresearch.com/v1/models": {
+                            "ts": 1_900_000_000.0,
+                            "caps": NOUS_CATALOG_SNAPSHOT,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.dict(os.environ, {"HERMES_HOME": tmp}, clear=False),
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("network blocked")),
+            ):
+                resolver = EffortCapabilitiesResolver(
+                    lookup=default_host_lookup_port(), cache_ttl_seconds=0.0
+                )
+                gpt62 = resolver.resolve(
+                    provider="nous", model="openai/gpt-6.2-sol", api_mode="chat_completions"
+                )
+                self.assertEqual(gpt62.source, "host_catalog")
+                self.assertTrue(gpt62.supports_reasoning)
+                self.assertNotIn("minimal", gpt62.supported_efforts)
+                self.assertNotIn("none", gpt62.supported_efforts)
+                self.assertEqual(
+                    clamp_effort_for_provider(
+                        "minimal",
+                        provider="nous",
+                        model="openai/gpt-6.2-sol",
+                        api_mode="chat_completions",
+                        capability_resolver=resolver,
+                    ),
+                    "low",
+                )
+                codex_astra = resolver.resolve(
+                    provider="openai-codex", model="gpt-6-astra", api_mode="codex_responses"
+                )
+                self.assertEqual(codex_astra.source, "codex")
+                self.assertNotIn("minimal", codex_astra.supported_efforts)
+                self.assertNotIn("none", codex_astra.supported_efforts)
 
 
 if __name__ == "__main__":
