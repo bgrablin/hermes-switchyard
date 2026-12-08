@@ -102,8 +102,10 @@ class NumericSecretRedactionTests(unittest.TestCase):
 class PluginDataDirectoryPermissionTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="sy-perm-")
+        self._old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, self._old_umask)
         self.home = Path(self._tmp.name) / "hermes-home"
-        self.home.mkdir(mode=0o750)
+        self.home.mkdir()
         self._env = mock.patch.dict(os.environ, {"HERMES_HOME": str(self.home)})
         self._env.start()
         self.addCleanup(self._env.stop)
@@ -111,10 +113,9 @@ class PluginDataDirectoryPermissionTests(unittest.TestCase):
 
     def test_receipt_and_history_writes_enforce_0700_on_plugin_data_dir(self) -> None:
         data_dir = self.home / "plugin-data" / receipt_state.PLUGIN_NAME
-        # Simulate a pre-existing group-accessible directory (0o750).
+        # Default mkdir under umask 0o022 creates a broader (0o755) pre-existing directory.
         data_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(data_dir, 0o750)
-        self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o750)
+        self.assertNotEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o700)
 
         receipt = automatic.build_routing_receipt(
             {
@@ -156,19 +157,25 @@ class PluginDataDirectoryPermissionTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(effort_dir.stat().st_mode), 0o700)
 
         # Pre-existing permissive intermediate ancestors below plugin-data are also tightened.
-        os.chmod(data_dir, 0o750)
-        os.chmod(hist_parent, 0o750)
+        alt_home = Path(self._tmp.name) / "alt-home"
+        alt_plugin_data = alt_home / "plugin-data" / receipt_state.PLUGIN_NAME
+        alt_parent = alt_plugin_data / "existing-parent"
+        alt_leaf = alt_parent / "leaf-history"
+        alt_parent.mkdir(parents=True, exist_ok=True)
+        self.assertNotEqual(stat.S_IMODE(alt_plugin_data.stat().st_mode), 0o700)
+        self.assertNotEqual(stat.S_IMODE(alt_parent.stat().st_mode), 0o700)
         self.assertTrue(
-            receipt_history.append_receipt_history(receipt, session_id="s2", turn_id="t2", data_dir=hist_dir)
+            receipt_history.append_receipt_history(receipt, session_id="s2", turn_id="t2", data_dir=alt_leaf)
         )
-        self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(hist_parent.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(hist_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(alt_plugin_data.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(alt_parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(alt_leaf.stat().st_mode), 0o700)
 
     def test_symlinked_plugin_data_directory_is_refused(self) -> None:
         outside = Path(self._tmp.name) / "outside"
-        outside.mkdir(mode=0o750)
-        os.chmod(outside, 0o750)
+        outside.mkdir()
+        outside_mode = stat.S_IMODE(outside.stat().st_mode)
+        self.assertNotEqual(outside_mode, 0o700)
         plugin_data_root = self.home / "plugin-data"
         plugin_data_root.mkdir(parents=True, exist_ok=True)
         symlink_dir = plugin_data_root / receipt_state.PLUGIN_NAME
@@ -191,7 +198,7 @@ class PluginDataDirectoryPermissionTests(unittest.TestCase):
             )
         )
         self.assertEqual(list(outside.iterdir()), [])
-        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), outside_mode)
 
     @unittest.skipUnless(HAVE_HERMES_CONSTANTS, "Hermes constants helper not importable")
     def test_legacy_cleanup_creates_plugin_data_and_subdirectories_with_0700(self) -> None:
@@ -199,7 +206,7 @@ class PluginDataDirectoryPermissionTests(unittest.TestCase):
         legacy_dir = plugin_data / legacy_cleanup.ARCHIVE_DIRNAME
         stale = plugin_data / ".receipt-stale.tmp"
         plugin_data.mkdir(parents=True, exist_ok=True)
-        os.chmod(plugin_data, 0o750)
+        self.assertNotEqual(stat.S_IMODE(plugin_data.stat().st_mode), 0o700)
         stale.write_text("stale", encoding="utf-8")
         old_mtime = 1_700_000_000.0
         os.utime(stale, (old_mtime, old_mtime))
