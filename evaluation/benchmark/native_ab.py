@@ -622,7 +622,7 @@ def register(ctx):
 @dataclass
 class HermeticHome:
     root: Path
-    home: Path
+    home_dir: Path
     bundled_dir: Path
     observer_log: Path
     env: dict[str, str]
@@ -649,12 +649,13 @@ def workspace_kind(path: Path) -> str:
     here; Hermes would also require source files, so this is stricter.
     """
     current = path.resolve()
-    skip = {_resolved(Path.home), _resolved(tempfile.gettempdir)}
+    user_home = _resolved(lambda: Path.home())
+    skip = {user_home, _resolved(tempfile.gettempdir)}
     chain = (current, *current.parents)
     for parent in chain[:7]:
         if parent not in skip and any((parent / marker).exists() for marker in PROJECT_MARKERS):
             return "code"
-    if any((parent / ".git").exists() and parent != _resolved(Path.home) for parent in chain):
+    if any((parent / ".git").exists() and parent != user_home for parent in chain):
         return "code"
     return "general"
 
@@ -924,23 +925,23 @@ class SyntheticRunner:
     def __init__(self, *, faults: Iterable[str] = (), reasoning_effort: str = "high") -> None:
         self.faults = frozenset(faults)
         self.reasoning_effort = reasoning_effort
-        self.home: HermeticHome | None = None
+        self._home: HermeticHome | None = None
         self.observer = None
         self.skills: dict[str, str] = {}
         self.reloads = 0
 
     def open_arm(self, home: HermeticHome, skills: Sequence[Skill]) -> None:
-        self.home = home
+        self._home = home
         self.skills = {skill.name: skill.description for skill in skills}
-        self.observer = load_observer_module(home.home)
+        self.observer = load_observer_module(home.home_dir)
 
     def close_arm(self) -> None:
-        self.home = None
+        self._home = None
         self.observer = None
 
     def _reload(self) -> None:
-        assert self.home is not None
-        self.observer = load_observer_module(self.home.home)
+        assert self._home is not None
+        self.observer = load_observer_module(self._home.home_dir)
         self.reloads += 1
 
     def _index_rows(self, arm: Arm) -> dict[str, str]:
@@ -960,8 +961,8 @@ class SyntheticRunner:
         return levels[int(_stable_fraction(session_id, str(turn), str(step)) * 3) % 3]
 
     def run_session(self, session_id: str, turns: Sequence[tuple[str, str]]) -> list[TurnOutcome]:
-        assert self.home is not None and self.observer is not None
-        arm = self.home.arm
+        assert self._home is not None and self.observer is not None
+        arm = self._home.arm
         system_tokens = 1200 + self._index_tokens(arm)
         history_tokens = 0
         outcomes = []
@@ -1083,7 +1084,7 @@ class NativeRunner:
         self.run_budget_seconds = run_budget_seconds
         self.toolsets = list(toolsets)
         self._stack: contextlib.ExitStack | None = None
-        self.home: HermeticHome | None = None
+        self._home: HermeticHome | None = None
 
     def open_arm(self, home: HermeticHome, skills: Sequence[Skill]) -> None:
         from agent.secret_scope import reset_secret_scope, set_secret_scope
@@ -1094,7 +1095,7 @@ class NativeRunner:
         stack = contextlib.ExitStack()
         try:
             stack.enter_context(_swapped_environ(home.env))
-            home_token = set_hermes_home_override(str(home.home))
+            home_token = set_hermes_home_override(str(home.home_dir))
             stack.callback(reset_hermes_home_override, home_token)
             secret_token = set_secret_scope(dict(home.credentials))
             stack.callback(reset_secret_scope, secret_token)
@@ -1108,31 +1109,32 @@ class NativeRunner:
                 llm = [getattr(cb, "__module__", "") for cb in manager.iter_hook_callbacks("pre_llm_call")]
                 if not any("hermes_switchyard" in module for module in llm):
                     raise HarnessInvalid("Switchyard pre_llm_call hook did not load")
-            db = SessionDB(home.home / "state.db")
+            db = SessionDB(home.home_dir / "state.db")
             stack.callback(db.close)
         except BaseException:
             stack.close()
             raise
-        self._stack, self._db, self.home = stack, db, home
+        self._stack, self._db, self._home = stack, db, home
 
     def close_arm(self) -> None:
         if self._stack is not None:
             self._stack.close()
-        self._stack, self.home = None, None
+        self._stack, self._home = None, None
 
     def run_session(self, session_id: str, turns: Sequence[tuple[str, str]]) -> list[TurnOutcome]:
         from run_agent import AIAgent
 
-        assert self.home is not None
+        assert self._home is not None
+        key = self.runtime.get("api_key")
         agent = AIAgent(
             model=self.model, max_iterations=self.max_iterations,
             provider=self.runtime.get("provider"), base_url=self.runtime.get("base_url"),
-            api_key=self.runtime.get("api_key"), api_mode=self.runtime.get("api_mode"),
+            api_key=key, api_mode=self.runtime.get("api_mode"),
             credential_pool=None, quiet_mode=True, verbose_logging=False,
             enabled_toolsets=self.toolsets, reasoning_config={"effort": self.reasoning_effort},
             platform="cli", session_id=session_id, session_db=self._db,
             skip_context_files=True, load_soul_identity=False, skip_memory=True,
-            skip_background_review=True, cwd=str(self.home.cwd),
+            skip_background_review=True, cwd=str(self._home.cwd),
             run_budget_seconds=self.run_budget_seconds, requested_provider=self.provider,
         )
         outcomes, history, seen = [], [], 0
@@ -1146,7 +1148,7 @@ class NativeRunner:
                 except Exception as exc:  # record the type only; never provider text
                     error = type(exc).__name__
                 wall = round((time.perf_counter() - started) * 1000, 1)
-                receipt, seen = _latest_switchyard_receipt(self.home.home, session_id, seen)
+                receipt, seen = _latest_switchyard_receipt(self._home.home_dir, session_id, seen)
                 outcomes.append(TurnOutcome(task_id, wall, error, receipt))
         finally:
             agent.close()

@@ -61,29 +61,29 @@ class HermeticHomeTests(unittest.TestCase):
 
     def test_config_disables_lazy_installs_and_sets_index_width(self):
         home = _home(self.root, STOCK_60)
-        config = (home.home / "config.yaml").read_text(encoding="utf-8")
+        config = (home.home_dir / "config.yaml").read_text(encoding="utf-8")
         self.assertIn("security:\n  allow_lazy_installs: false\n", config)
         self.assertIn("skills:\n  index_desc_limit: 60\n", config)
         self.assertEqual(home.env["HERMES_DISABLE_LAZY_INSTALLS"], "1")
-        self.assertEqual(home.env["HERMES_HOME"], str(home.home))
+        self.assertEqual(home.env["HERMES_HOME"], str(home.home_dir))
         self.assertEqual(home.env["HERMES_BUNDLED_PLUGINS"], str(home.bundled_dir))
         self.assertEqual(list(home.bundled_dir.iterdir()), [])
 
     def test_stock_arm_enables_only_the_observer(self):
         home = _home(self.root, STOCK_60)
-        config = (home.home / "config.yaml").read_text(encoding="utf-8")
+        config = (home.home_dir / "config.yaml").read_text(encoding="utf-8")
         enabled = config.split("  enabled:\n", 1)[1]
         self.assertEqual(enabled, "    - e2e-observer\n")
-        self.assertFalse((home.home / "plugins" / "hermes-switchyard").exists())
+        self.assertFalse((home.home_dir / "plugins" / "hermes-switchyard").exists())
 
     def test_switchyard_arm_installs_plugin_with_arm_settings(self):
         home = _home(self.root, DESCRIPTIONS_256)
-        config = (home.home / "config.yaml").read_text(encoding="utf-8")
+        config = (home.home_dir / "config.yaml").read_text(encoding="utf-8")
         self.assertIn("    - hermes-switchyard\n", config)
         self.assertIn("automatic_skill_hosted_detail: \"descriptions\"", config)
         self.assertIn("adaptive_reasoning_effort: false", config)
         self.assertIn("index_desc_limit: 256", config)
-        plugin = home.home / "plugins" / "hermes-switchyard"
+        plugin = home.home_dir / "plugins" / "hermes-switchyard"
         self.assertTrue((plugin / "plugin.yaml").is_file())
         self.assertTrue((plugin / "hermes_switchyard" / "automatic.py").is_file())
         self.assertFalse((plugin / "tests").exists())
@@ -106,14 +106,14 @@ class HermeticHomeTests(unittest.TestCase):
 
     def test_env_file_is_private_and_scoped(self):
         home = _home(self.root, STOCK_60)
-        env_file = home.home / ".env"
+        env_file = home.home_dir / ".env"
         self.assertEqual(stat.S_IMODE(env_file.stat().st_mode) & 0o077, 0)
         self.assertEqual(env_file.read_text(encoding="utf-8"), "OPENROUTER_API_KEY=fixture-key-value\n")
 
     def test_oauth_provider_writes_no_credentials(self):
         home = _home(self.root, STOCK_60, provider="openai-codex")
         self.assertEqual(home.credentials, {})
-        self.assertEqual((home.home / ".env").read_text(encoding="utf-8"), "")
+        self.assertEqual((home.home_dir / ".env").read_text(encoding="utf-8"), "")
 
     def test_unknown_provider_is_refused(self):
         with self.assertRaises(native_ab.HarnessInvalid):
@@ -138,9 +138,9 @@ class WorkspaceModeTests(unittest.TestCase):
         self.assertTrue(any(code.cwd.rglob("*.py")))
         self.assertFalse(any((general.cwd / marker).exists() for marker in native_ab.PROJECT_MARKERS))
         for home in (code, general):
-            self.assertNotEqual(home.cwd, home.home)
-            self.assertNotIn(home.home, home.cwd.parents)
-            config = (home.home / "config.yaml").read_text(encoding="utf-8")
+            self.assertNotEqual(home.cwd, home.home_dir)
+            self.assertNotIn(home.home_dir, home.cwd.parents)
+            config = (home.home_dir / "config.yaml").read_text(encoding="utf-8")
             self.assertIn("  coding_context: focus\n", config)
 
     def test_general_workspace_inside_a_project_is_refused(self):
@@ -199,24 +199,24 @@ class WorkspaceModeTests(unittest.TestCase):
 class ObserverTests(unittest.TestCase):
     def setUp(self):
         self._temp = tempfile.TemporaryDirectory()
-        self.home = _home(Path(self._temp.name), NAMES_256)
+        self._home = _home(Path(self._temp.name), NAMES_256)
 
     def tearDown(self):
         self._temp.cleanup()
 
     def test_events_survive_a_plugin_reload(self):
-        first = native_ab.load_observer_module(self.home.home)
+        first = native_ab.load_observer_module(self._home.home_dir)
         first.on_pre_llm_call(session_id="s", user_message="hello", is_first_turn=True, task_id="t1")
         first.on_pre_api_request(task_id="t1", api_call_count=1, message_count=2, tool_count=3,
                                  request_messages=[{"role": "user", "content": "hello"}],
                                  request={"reasoning": {"effort": "high"}})
         # A forced reload replaces the module; the first instance's memory is gone.
         del first
-        second = native_ab.load_observer_module(self.home.home)
+        second = native_ab.load_observer_module(self._home.home_dir)
         second.on_post_api_request(task_id="t1", api_call_count=1, api_duration=0.5,
                                    usage={"input_tokens": 10, "output_tokens": 5})
         second.on_post_tool_call(tool_name="skill_view", args={"name": "docker-management"}, task_id="t1")
-        events = native_ab.read_observer_log(self.home.observer_log)
+        events = native_ab.read_observer_log(self._home.observer_log)
         self.assertEqual([e["event"] for e in events],
                          ["pre_llm_call", "pre_api_request", "post_api_request", "post_tool_call"])
         self.assertEqual(len({e["instance"] for e in events}), 2)
@@ -227,17 +227,17 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(metrics["observer_instances"], 2)
 
     def test_observer_reads_preload_marker_from_request_messages(self):
-        observer = native_ab.load_observer_module(self.home.home)
+        observer = native_ab.load_observer_module(self._home.home_dir)
         content = [{"type": "text", "text": 'Task\n\n[Switchyard pre-loaded skill: "docker-management"]\nbody'}]
         observer.on_pre_api_request(task_id="t1", request_messages=[
             {"role": "system", "content": '[Switchyard pre-loaded skill: "ignored"]'},
             {"role": "user", "content": content},
         ])
-        event = native_ab.read_observer_log(self.home.observer_log)[0]
+        event = native_ab.read_observer_log(self._home.observer_log)[0]
         self.assertEqual(event["preloaded_skills"], ["docker-management"])
 
     def test_observer_normalizes_usage_and_effort_shapes(self):
-        observer = native_ab.load_observer_module(self.home.home)
+        observer = native_ab.load_observer_module(self._home.home_dir)
         self.assertEqual(observer.normalize_usage({"input_tokens": 1, "output_tokens": 2, "cache_read_tokens": 3,
                                                    "cache_write_tokens": 4, "reasoning_tokens": 5}),
                          _usage(1, 2, 3, 4, 5))
@@ -251,16 +251,16 @@ class ObserverTests(unittest.TestCase):
         self.assertIsNone(observer.wire_effort(None))
 
     def test_linked_file_view_is_not_a_refetch(self):
-        observer = native_ab.load_observer_module(self.home.home)
+        observer = native_ab.load_observer_module(self._home.home_dir)
         observer.on_post_tool_call(tool_name="skill_view", args={"name": "docker-management",
                                                                   "file_path": "references/a.md"}, task_id="t1")
-        event = native_ab.read_observer_log(self.home.observer_log)[0]
+        event = native_ab.read_observer_log(self._home.observer_log)[0]
         self.assertTrue(event["linked_file"])
 
     def test_malformed_log_fails_loudly(self):
-        self.home.observer_log.write_text('{"event": "pre_api_request"}\nnot json\n', encoding="utf-8")
+        self._home.observer_log.write_text('{"event": "pre_api_request"}\nnot json\n', encoding="utf-8")
         with self.assertRaisesRegex(native_ab.ValidityError, "line 2"):
-            native_ab.read_observer_log(self.home.observer_log)
+            native_ab.read_observer_log(self._home.observer_log)
 
 
 class ValidityTests(unittest.TestCase):
