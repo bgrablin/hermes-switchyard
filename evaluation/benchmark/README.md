@@ -130,3 +130,47 @@ From the repository root, use the pinned Hermes Python environment so the host r
     PYTHONPATH=. python evaluation/benchmark/full_catalog.py
 
 The default uses a simulated decision client to check the instrumentation. For a separately authorized provider measurement, add `--live --public-synthetic-ack --max-requests 4 --output report.json`. Each case permits one OpenRouter Jev 1.13 request. Receipts go to a temporary Hermes home. The report records the actual Choice ballot size, whether it included the expected skill, the router's decision and its hosted gate reasons. A missing or incomplete ballot or provider error exits nonzero. A measured abstention on a positive case remains in the results as a miss.
+
+## Native whole-turn A/B harness
+
+`native_ab.py` runs whole Hermes `AIAgent` turns in a fresh temporary `HERMES_HOME` per arm. It has two suites:
+
+- `skills` runs stock Hermes and the Switchyard skill-routing arms (`--arms`, default `stock,switchyard-names,switchyard-descriptions`) at each `skills.index_desc_limit` (`--desc-limits`, default `60,256`), on the `small-12`, `large-72` and `scaled-247` synthetic catalogs. `switchyard-excerpt` is opt-in: add it to `--arms`.
+- `effort-abba` runs a four-turn session in ABBA order, with `adaptive_reasoning_effort` off (A) and on (B).
+
+Offline pipeline check (no network or model calls, deterministic output):
+
+    python3 evaluation/benchmark/native_ab.py --dry-run --suite skills
+    python3 evaluation/benchmark/native_ab.py --dry-run --suite effort-abba --abba-rounds 2
+
+Dry-run reports are marked `"mode": "synthetic"` and are not results.
+
+Hermetic home:
+
+- `HERMES_DISABLE_LAZY_INSTALLS=1` and `security.allow_lazy_installs: false`.
+- The environment drops credential-like and `HERMES_*` variables. Only the `--provider` key, plus the Jev keys on Switchyard arms, is copied. OAuth providers get their credential in memory only.
+- `HERMES_BUNDLED_PLUGINS` points at an empty directory. The stock arm enables only the `e2e-observer` plugin.
+- `e2e-observer` appends `pre_llm_call`, `pre_api_request`, `post_api_request`, `api_request_error` and `post_tool_call` events to `<home>/observer-events.jsonl`. No state is held in memory, so events survive a plugin reload.
+
+Workspace (`--cwd-mode both|code|general`, default `both`): `code` uses a synthetic Python project as the agent's cwd, and `general` uses a plain folder. The harness refuses to run when either folder is detected as the wrong kind. `--coding-context` sets Hermes `agent.coding_context` (default `auto`). In Hermes v1.0.0, only `focus` with a code cwd demotes non-coding skill categories to names only. Skills are placed in categories so that every catalog has both kinds. Each result records `cwd_mode`, `coding_context`, `workspace_kind` and `demoted_categories`.
+
+Validity gates exit with status 1 and write no report when:
+
+- the plan is empty (an empty `--catalogs`, `--arms` or `--desc-limits`, or `--task-limit` below 1) or no task ran;
+- a turn raised; the message names the exception class only, never provider text;
+- a task has `main_api_calls == 0`;
+- an automatic Switchyard task has no receipt (a missing receipt is not an abstention);
+- Switchyard loaded a skill but its preload marker is missing from the request;
+- a stock arm carries preload context;
+- the observer log is malformed.
+
+`skill_view` calls are reported as `refetch` (the skill was already preloaded), `fresh`, or `linked_file`. `skill_view_calls` counts skill loads (`fresh` plus `refetch`) only.
+
+Usage fields are `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` and `reasoning_tokens`. The cache-read ratio is `cache_read / (input + cache_read + cache_creation)`. The ABBA gate is `pass` when, compared with A, B's median cache-read ratio drops by no more than 0.05, its median total tokens do not increase, and its median wall time rises by no more than 10%. It is `inconclusive` without complete ABBA rounds, when any completed request lacks a usage field (totals are then `null`, never a partial sum), or when no B request sent a wire effort other than A's baseline.
+
+Live runs are billed and operator-initiated, like `benchmark.py --mode live`. Automatic Switchyard arms also make hosted Jev routing calls on the public synthetic tasks. `evaluate.py --validate`, `--dry-run` and the unit tests stay offline.
+
+    python3 evaluation/benchmark/native_ab.py --live --public-synthetic-ack --provider openrouter \
+      --model <model> --max-turns <planned turns> --output native-ab.json
+
+`--max-turns` must cover every planned prompt turn. The parser prints the number when it is too low. Each turn may use at most `--max-iterations` (default 8) model iterations, and the whole run may make at most `--max-turns` × `--max-iterations` API requests, retries included. The run exits with status 1 and writes no report if a turn would start with the cap spent, or if retries push past it. Live reports record `live_budget`. A live arm holds a process-wide lock from open to close, so overlapping runs in one process wait instead of sharing environment or plugin state. Reports are written atomically. Live reports are marked `"evidence": "live_measurement_unreviewed"` and must not be committed.
