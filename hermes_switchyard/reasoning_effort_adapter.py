@@ -31,22 +31,20 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .client import MAX_CONNECTION_IDLE_SECONDS, HostCancelled, request_budget_scope
+from .effort_capabilities import (
+    ALLOWED_EFFORTS,
+    HERMES_REASONING_EFFORTS,
+    EffortCapabilitiesResolver,
+    EffortLookupPort,
+    RouteEffortCapabilities,
+    clamp_to_supported,
+    default_host_lookup_port,
+    resolve_effort_capabilities,
+)
 from .egress_redaction import REDACTION_UNAVAILABLE_REASON, redact_for_jev
 from .routing import _choice_metrics, _criteria, _decision_metadata, _noul_score
 from .trivial_turn import is_greeting_class_prompt, is_trivial_turn
 
-# Hermes hermes_constants.VALID_REASONING_EFFORTS plus "none" (disabled).
-HERMES_REASONING_EFFORTS: tuple[str, ...] = (
-    "none",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-)
-ALLOWED_EFFORTS = frozenset(HERMES_REASONING_EFFORTS)
 DEFAULT_EFFORT = "medium"
 DEFAULT_ADAPTIVE_REASONING_EFFORT = True
 DEFAULT_ADAPTIVE_REASONING_DEADLINE_SECONDS = 0.4
@@ -82,6 +80,10 @@ _RESTRICTED_REASON = "kept_requested_restricted_text"
 _HIGH_STAKES_REASON = "kept_requested_high_stakes"
 _TOOL_FAILED_REASON = "kept_requested_after_tool_failure"
 _AFTER_WRITE_REASON = "kept_requested_after_write"
+# Lower effort only when Jev's choice is a majority. Below this, a lowered choice is
+# near chance (five to seven levels) and would be reused for the rest of the turn.
+LOWER_MIN_CONFIDENCE = 0.5
+_LOW_CONFIDENCE_REASON = "kept_requested_low_confidence"
 # Local-first bypass: a trivial foreground turn goes to the lowest allowed level, no Jev call.
 LOCAL_TRIVIAL_REASON = "local_trivial"
 _STEP_SELECTED_REASON = "jev_step_selected"
@@ -501,7 +503,8 @@ def derive_tool_failure(
 # Optional-reasoning Anthropic families on OpenRouter (mirrors
 # plugins/model-providers/openrouter/__init__.py:_ANTHROPIC_REASONING_OPTIONAL_SUBSTRINGS).
 # Every other anthropic/* or claude* model on OpenRouter uses top-level ``verbosity`` instead of
-# ``reasoning`` fields on Chat Completions.
+# ``reasoning`` fields on Chat Completions. Kept for wire-field selection only; supported effort
+# sets come from :mod:`hermes_switchyard.effort_capabilities`.
 _OPENROUTER_ANTHROPIC_OPTIONAL_SUBSTRINGS: tuple[str, ...] = (
     "claude-3",
     "claude-opus-4-0", "claude-opus-4.0",
@@ -512,15 +515,6 @@ _OPENROUTER_ANTHROPIC_OPTIONAL_SUBSTRINGS: tuple[str, ...] = (
     "claude-sonnet-4-5", "claude-sonnet-4.5",
     "claude-haiku-4-5", "claude-haiku-4.5",
 )
-# Narrow 4.6 exception: Hermes's OpenRouter verbosity path skips OpenRouter catalog clamping.
-# Claude 4.6 omits xhigh while 4.7+/5/5.5/fable/mythos accept it, so a version-independent
-# xhigh clamp would wrongly downgrade 4.7+ users. Unknown mandatory models default open.
-_OPENROUTER_CLAUDE_NO_XHIGH_SUBSTRINGS: tuple[str, ...] = (
-    "claude-opus-4-6", "claude-opus-4.6",
-    "claude-sonnet-4-6", "claude-sonnet-4.6",
-)
-_OPENROUTER_MANDATORY_CLAUDE_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
-_OPENROUTER_CLAUDE_46_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "max")
 
 
 def _is_openrouter_mandatory_claude(
@@ -544,31 +538,30 @@ def _is_openrouter_mandatory_claude(
     return not any(sub in model_s for sub in _OPENROUTER_ANTHROPIC_OPTIONAL_SUBSTRINGS)
 
 
-def _openrouter_mandatory_claude_efforts(model: Any) -> tuple[str, ...]:
-    model_s = str(model or "").strip().lower()
-    if any(sub in model_s for sub in _OPENROUTER_CLAUDE_NO_XHIGH_SUBSTRINGS):
-        return _OPENROUTER_CLAUDE_46_EFFORTS
-    return _OPENROUTER_MANDATORY_CLAUDE_EFFORTS
+def _is_anthropic_wire(provider: Any = None, api_mode: Any = None) -> bool:
+    api_mode_s = str(api_mode or "").strip().lower()
+    provider_s = str(provider or "").strip().lower()
+    return (
+        api_mode_s in {"anthropic_messages", "anthropic"}
+        or provider_s in {"anthropic", "claude"}
+        or "anthropic" in provider_s
+    )
+
+
+def _wire_disallows_none(
+    *, provider: Any = None, model: Any = None, api_mode: Any = None
+) -> bool:
+    """True for wire fields (``output_config.effort`` and ``verbosity``) that never accept ``none``."""
+    return _is_anthropic_wire(provider=provider, api_mode=api_mode) or _is_openrouter_mandatory_claude(
+        provider=provider, model=model, api_mode=api_mode
+    )
 
 
 def _clamp_to_supported(level: str, supported: Sequence[str]) -> str:
-    """Clamp *level* onto *supported* using Hermes's public clamp_effort with an identical offline fallback."""
-    try:
-        from agent.reasoning_effort import clamp_effort
-
-        clamped = clamp_effort(level, supported)
-        if isinstance(clamped, str) and clamped in ALLOWED_EFFORTS:
-            return clamped
-    except (ImportError, AttributeError, TypeError):
-        pass
-    if level in supported:
-        return level
-    candidates = [item for item in supported if item in ALLOWED_EFFORTS and item != "none"]
-    if not candidates:
-        return level
-    requested_idx = HERMES_REASONING_EFFORTS.index(level)
-    below = [item for item in candidates if HERMES_REASONING_EFFORTS.index(item) < requested_idx]
-    return max(below, key=HERMES_REASONING_EFFORTS.index) if below else min(candidates, key=HERMES_REASONING_EFFORTS.index)
+    """Clamp *level* onto *supported* using Hermes's monotonic nearest-weaker policy."""
+    return clamp_to_supported(
+        level, supported, clamp_fn=default_host_lookup_port().clamp_effort
+    )
 
 
 def _verbosity_effort(request: Mapping[str, Any]) -> str | None:
@@ -586,114 +579,41 @@ def clamp_effort_for_provider(
     provider: Any = None,
     model: Any = None,
     api_mode: Any = None,
+    base_url: Any = None,
+    capabilities: RouteEffortCapabilities | None = None,
+    capability_resolver: EffortCapabilitiesResolver | None = None,
+    capability_lookup: EffortLookupPort | None = None,
 ) -> str:
-    """Map an internal Hermes effort onto a provider-safe wire value.
+    """Map an internal Hermes effort onto a provider-safe wire value via the capability resolver.
 
-    Mirrors Hermes transport clamps so middleware never reinserts internal-only
-    levels (especially ``ultra``) after the host has already shaped kwargs.
-
-    Codex / Responses / Astra reject ``none`` (and often ``minimal``) on the
-    wire — map those to ``low`` so adaptive effort never writes HTTP 400.
-    Enum-strict Chat Completions relays such as ``commandcode`` validate the
-    same ``low|medium|high|xhigh|max`` set and must clamp the same way (#181).
+    Never steps upward above a requested level when a weaker supported level
+    exists, and never invents ``minimal`` or ``none`` when no capability source
+    declares them.
     """
     level = normalize_effort(effort)
-
-    provider_s = str(provider or "").strip().lower()
-    model_s = str(model or "").strip().lower()
-    api_mode_s = str(api_mode or "").strip().lower()
-
-    is_codex = api_mode_s in {"codex_responses", "responses"} or "codex" in provider_s
-    # Astra models: same wire set as Codex (low..max), even when
-    # api_mode/provider labels omit "codex".
-    is_astra = "astra" in model_s or "astra" in provider_s
-    is_codex_family = is_codex or is_astra
-    is_xai = (
-        provider_s in {"xai", "x-ai"}
-        or "xai" in provider_s
-        or model_s.startswith("grok")
-        or "/grok" in model_s
-        or model_s.startswith("x-ai/")
+    caps = (
+        capabilities
+        if capabilities is not None
+        else resolve_effort_capabilities(
+            provider=provider,
+            model=model,
+            api_mode=api_mode,
+            base_url=base_url,
+            resolver=capability_resolver,
+            lookup=capability_lookup,
+        )
     )
-    is_anthropic = (
-        api_mode_s in {"anthropic_messages", "anthropic"}
-        or provider_s in {"anthropic", "claude"}
-        or "anthropic" in provider_s
+    supported = caps.supported_efforts
+    if supported and _wire_disallows_none(provider=provider, model=model, api_mode=api_mode):
+        supported = tuple(item for item in supported if item != "none")
+    clamp_fn = (
+        capability_resolver.lookup.clamp_effort
+        if capability_resolver is not None
+        else capability_lookup.clamp_effort
+        if capability_lookup is not None
+        else default_host_lookup_port().clamp_effort
     )
-    is_openrouter_mandatory_claude = _is_openrouter_mandatory_claude(
-        provider=provider, model=model, api_mode=api_mode
-    )
-    is_lmstudio = provider_s in {"lmstudio", "lm-studio", "lm_studio"} or "lmstudio" in provider_s
-    # Chat Completions relays that validate reasoning_effort against the
-    # Astra/Codex wire set (low|medium|high|xhigh|max) and reject minimal/none.
-    # commandcode is the reported case (#181); match common id spellings.
-    is_enum_strict_chat = (
-        provider_s in {"commandcode", "command-code", "command_code"}
-        or "commandcode" in provider_s
-        or "command-code" in provider_s
-    )
-
-    if level == "none":
-        # Anthropic Messages uses output_config.effort for adaptive thinking;
-        # unlike a host-side disabled reasoning_config, that wire field cannot
-        # carry "none". OpenRouter reasoning-mandatory Claude routes also reject
-        # "none" on top-level verbosity; legacy optional-reasoning OpenRouter
-        # Claude still keeps "none".
-        is_anthropic_wire = api_mode_s in {"anthropic_messages", "anthropic"} or "anthropic" in provider_s or provider_s == "claude"
-        if is_codex_family or is_anthropic_wire or is_enum_strict_chat or is_openrouter_mandatory_claude:
-            level = "low"
-        else:
-            return "none"
-
-    if is_enum_strict_chat:
-        # Same wire vocabulary as Astra/Codex Responses without minimal.
-        if level == "minimal":
-            return "low"
-        if level == "ultra":
-            return "max"
-        return level
-
-    if is_codex_family:
-        if is_xai and level in {"xhigh", "max", "ultra"}:
-            return "high"
-        # Ask the installed host's model capability policy; unknown models use
-        # its conservative legacy set, never a plugin-maintained model list.
-        try:
-            from agent.reasoning_effort import codex_supported_efforts, clamp_effort
-
-            supported = codex_supported_efforts(model_s or None)
-            return clamp_effort(level, supported)
-        except (ImportError, AttributeError, TypeError):
-            if level in {"none", "minimal"}:
-                return "low"
-            if level == "ultra":
-                return "xhigh"
-            return level
-
-    if is_anthropic:
-        if level == "minimal":
-            level = "low"
-        if level == "ultra":
-            level = "max"
-        # Use the provider-wide adaptive subset instead of a model-version list.
-        # Some native Anthropic models reject xhigh; max is accepted by both
-        # those models and newer adaptive models without guessing their IDs.
-        if level == "xhigh":
-            level = "max"
-        return level
-
-    if is_openrouter_mandatory_claude:
-        return _clamp_to_supported(level, _openrouter_mandatory_claude_efforts(model_s))
-
-    if is_lmstudio:
-        if level in {"max", "ultra"}:
-            return "xhigh"
-        return level
-
-    # Chat Completions / OpenAI-compat / OpenRouter: ultra is internal-only.
-    if level == "ultra":
-        return "max"
-    return level
+    return clamp_to_supported(level, supported, clamp_fn=clamp_fn)
 
 
 def wire_efforts_for_provider(
@@ -701,24 +621,43 @@ def wire_efforts_for_provider(
     provider: Any = None,
     model: Any = None,
     api_mode: Any = None,
+    base_url: Any = None,
     allowed_efforts: Sequence[str] | None = None,
+    capabilities: RouteEffortCapabilities | None = None,
+    capability_resolver: EffortCapabilitiesResolver | None = None,
+    capability_lookup: EffortLookupPort | None = None,
 ) -> tuple[str, ...]:
     """Return de-duplicated wire-safe efforts for Jev / request writes."""
-    source = [
-        level
-        for level in (allowed_efforts or HERMES_REASONING_EFFORTS)
-        if level in ALLOWED_EFFORTS
-    ] or list(HERMES_REASONING_EFFORTS)
-    out: list[str] = []
-    seen: set[str] = set()
-    for level in source:
-        wire = clamp_effort_for_provider(
-            level, provider=provider, model=model, api_mode=api_mode
+    caps = (
+        capabilities
+        if capabilities is not None
+        else resolve_effort_capabilities(
+            provider=provider,
+            model=model,
+            api_mode=api_mode,
+            base_url=base_url,
+            resolver=capability_resolver,
+            lookup=capability_lookup,
         )
-        if wire not in seen:
-            seen.add(wire)
-            out.append(wire)
-    return tuple(out) or (DEFAULT_EFFORT,)
+    )
+    if not caps.supports_reasoning:
+        return ()
+    disallow_none = _wire_disallows_none(provider=provider, model=model, api_mode=api_mode)
+    allowed_set = (
+        frozenset(level for level in allowed_efforts if level in ALLOWED_EFFORTS)
+        if allowed_efforts is not None
+        else None
+    )
+    out: list[str] = []
+    for level in caps.supported_efforts:
+        if level == "ultra":
+            continue
+        if disallow_none and level == "none":
+            continue
+        if allowed_set is not None and level not in allowed_set:
+            continue
+        out.append(level)
+    return tuple(out)
 
 
 def _set_effort_mapping(mapping: dict[str, Any], level: str) -> dict[str, Any]:
@@ -741,8 +680,8 @@ _EFFORT_TOKEN = r"(?:none|minimal|low|medium|high|xhigh|max|ultra)"
 _EFFORT_PATH = rf"{_EFFORT_TOKEN}(?:→{_EFFORT_TOKEN})*"
 _KEPT_WHY = (
     r"(?:consequential request|after a tool failure|after a write|change request|"
-    r"cloud unavailable|invalid cloud answer|cloud over \d+ ms budget|cloud over budget|"
-    r"cloud decision)"
+    r"low cloud confidence|cloud unavailable|invalid cloud answer|cloud over \d+ ms budget|"
+    r"cloud over budget|cloud decision)"
 )
 _PASS_WHY = (
     r"(?:pinned|no lower level|this level cannot be adapted on this route|model excluded|adaptive off|unsupported route|"
@@ -841,12 +780,16 @@ def apply_effort_to_request(
     provider: Any = None,
     model: Any = None,
     api_mode: Any = None,
+    base_url: Any = None,
+    capabilities: RouteEffortCapabilities | None = None,
+    capability_resolver: EffortCapabilitiesResolver | None = None,
+    capability_lookup: EffortLookupPort | None = None,
 ) -> dict[str, Any]:
     """Rewrite provider kwargs effort fields only — never touch messages/input.
 
     Prompt-cache friendliness: messages / input / tools / system stay
-    byte-identical; only provider-facing effort twins change. Uses Hermes'
-    provider/model/api-mode clamps so internal-only levels never hit the wire.
+    byte-identical; only provider-facing effort twins change. Uses the shared
+    capability resolver so internal-only or unsupported levels never hit the wire.
     """
     out = dict(request)
     api_mode_s = str(api_mode or "").strip().lower()
@@ -856,15 +799,18 @@ def apply_effort_to_request(
         return out
 
     level = clamp_effort_for_provider(
-        effort, provider=provider, model=resolved_model, api_mode=api_mode
+        effort,
+        provider=provider,
+        model=resolved_model,
+        api_mode=api_mode,
+        base_url=base_url,
+        capabilities=capabilities,
+        capability_resolver=capability_resolver,
+        capability_lookup=capability_lookup,
     )
     is_codex_wire = api_mode_s in {"codex_responses", "responses"} or "codex" in provider_s
 
-    is_anthropic_wire = (
-        api_mode_s in {"anthropic_messages", "anthropic"}
-        or provider_s in {"anthropic", "claude"}
-        or "anthropic" in provider_s
-    )
+    is_anthropic_wire = _is_anthropic_wire(provider=provider, api_mode=api_mode)
     if is_anthropic_wire:
         out.pop("reasoning_effort", None)
         out.pop("reasoning_config", None)
@@ -887,7 +833,10 @@ def apply_effort_to_request(
             and isinstance(thinking, Mapping)
             and thinking.get("type") == "adaptive"
         ):
-            out["output_config"] = {**output_config, "effort": level}
+            out["output_config"] = {
+                **output_config,
+                "effort": "low" if level == "none" else level,
+            }
         return out
 
     if (
@@ -899,7 +848,7 @@ def apply_effort_to_request(
         # Hermes sends effort on top-level ``verbosity`` for these routes and omits
         # all ``reasoning`` fields (adding ``reasoning`` can trigger HTTP 400 on tool
         # continuations). Rewrite only ``verbosity`` and leave siblings untouched.
-        out["verbosity"] = level
+        out["verbosity"] = "low" if level == "none" else level
         return out
 
     touched = False
@@ -1355,6 +1304,10 @@ def choose_reasoning_effort(
             # After a failed tool, keep at least the user's level until the failure is understood.
             effort = floor
             reason = _TOOL_FAILED_REASON
+        elif lowered and (confidence is None or confidence < LOWER_MIN_CONFIDENCE):
+            # A low-confidence downgrade is not reused for the rest of the turn.
+            effort = floor
+            reason = _LOW_CONFIDENCE_REASON
         return {
             **base,
             **metadata,
@@ -1398,6 +1351,7 @@ def _kept_label(receipt: Mapping[str, Any]) -> str:
         _TOOL_FAILED_REASON: "after a tool failure",
         _AFTER_WRITE_REASON: "after a write",
         _METADATA_CHANGE_REASON: "change request",
+        _LOW_CONFIDENCE_REASON: "low cloud confidence",
         "kept_requested_on_jev_failure": "cloud unavailable",
         "invalid_choice": "invalid cloud answer",
     }
@@ -1431,6 +1385,7 @@ def _human_reason(reason_code: Any) -> str:
         _TOOL_FAILED_REASON: "after a tool failure",
         _AFTER_WRITE_REASON: "after a write",
         _METADATA_CHANGE_REASON: "change request",
+        _LOW_CONFIDENCE_REASON: "low cloud confidence",
         _NO_TASK_REASON: "no message text",
         _RESTRICTED_REASON: "restricted text (local)",
         "kept_requested_on_jev_failure": "cloud unavailable",
@@ -1724,6 +1679,8 @@ class ReasoningEffortController:
         receipt_mode: Any = None,
         receipt_line: Any = None,
         client_identity: Callable[[], Any] | None = None,
+        capability_resolver: EffortCapabilitiesResolver | None = None,
+        capability_lookup: EffortLookupPort | None = None,
     ) -> None:
         self.enabled = enabled is True
         # Deprecated: the fallback is always the request's own level.
@@ -1733,6 +1690,11 @@ class ReasoningEffortController:
         self.deadline_seconds = normalize_deadline_seconds(deadline_seconds)
         # Live route identity (no raw credential); a change replaces the pooled Jev clients.
         self.client_identity = client_identity
+        self._capabilities = (
+            capability_resolver
+            if capability_resolver is not None
+            else EffortCapabilitiesResolver(lookup=capability_lookup)
+        )
         self._client_pool = _JevClientPool()
         self._decision_slots = threading.BoundedSemaphore(_MAX_DECISION_THREADS)
         self.allowed_efforts = tuple(
@@ -2693,6 +2655,7 @@ class ReasoningEffortController:
         provider = context.get("provider")
         model = context.get("model") or raw_request.get("model")
         api_mode = context.get("api_mode")
+        base_url = context.get("base_url")
         key, state = self._resolve(session_id=session_id, task_id=task_id, bind=True)
         base = {"session_id": key, "model": str(model) if model else None, "mode": state.mode}
         if turn_id is not None:
@@ -2756,18 +2719,38 @@ class ReasoningEffortController:
             if state.mode == "pinned":
                 return self._unchanged(state, reason="pinned", requested=requested, base=base)
 
+            caps = self._capabilities.resolve(
+                provider=provider,
+                model=model,
+                api_mode=api_mode,
+                base_url=base_url,
+            )
+            if not caps.supports_reasoning:
+                return self._unchanged(
+                    state, reason="unsupported_route", requested=requested, base=base
+                )
+
             ladder = [
                 level
                 for level in wire_efforts_for_provider(
                     provider=provider,
                     model=model,
                     api_mode=api_mode,
+                    base_url=base_url,
                     allowed_efforts=self.allowed_efforts,
+                    capabilities=caps,
+                    capability_resolver=self._capabilities,
                 )
                 if level not in {"none", "ultra"}
             ]
             requested_wire = clamp_effort_for_provider(
-                requested, provider=provider, model=model, api_mode=api_mode
+                requested,
+                provider=provider,
+                model=model,
+                api_mode=api_mode,
+                base_url=base_url,
+                capabilities=caps,
+                capability_resolver=self._capabilities,
             )
             if requested_wire not in ladder:
                 # Host sent a level outside the route ladder after clamp — preserve.
@@ -2799,6 +2782,8 @@ class ReasoningEffortController:
                         provider=provider,
                         model=model,
                         api_mode=api_mode,
+                        base_url=base_url,
+                        capabilities=caps,
                     )
                 return self._unchanged(state, reason="no_room", requested=requested, base=base)
 
@@ -2833,6 +2818,7 @@ class ReasoningEffortController:
                         raw_request, receipt, state, capture,
                         effort=effort, requested=requested, jev_called=False,
                         provider=provider, model=model, api_mode=api_mode,
+                        base_url=base_url, capabilities=caps,
                     )
                 choice = self._ask_jev(state, capture, requested_wire, candidates)
                 jev_called = choice.get("jev_called") is True
@@ -2930,6 +2916,7 @@ class ReasoningEffortController:
                 raw_request, receipt, state, capture,
                 effort=effort, requested=requested, jev_called=jev_called,
                 provider=provider, model=model, api_mode=api_mode,
+                base_url=base_url, capabilities=caps,
             )
 
     def _finish_request(
@@ -2945,6 +2932,8 @@ class ReasoningEffortController:
         provider: Any,
         model: Any,
         api_mode: Any,
+        base_url: Any = None,
+        capabilities: RouteEffortCapabilities | None = None,
     ) -> dict[str, Any] | None:
         """Apply *effort* to the request and publish the receipt; the caller holds ``state.lock``."""
         receipt.update(
@@ -2958,7 +2947,14 @@ class ReasoningEffortController:
         if capture is not None and capture.get("metadata") is not None:
             receipt["scan_reason"] = METADATA_ONLY_REASON
         modified = apply_effort_to_request(
-            raw_request, effort, provider=provider, model=model, api_mode=api_mode
+            raw_request,
+            effort,
+            provider=provider,
+            model=model,
+            api_mode=api_mode,
+            base_url=base_url,
+            capabilities=capabilities,
+            capability_resolver=self._capabilities,
         )
         receipt["applied"] = self._effort_changed(raw_request, modified, provider, api_mode)
         if modified == dict(raw_request):

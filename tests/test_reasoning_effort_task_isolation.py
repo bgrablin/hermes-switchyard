@@ -103,18 +103,18 @@ class TaskIsolationTests(unittest.TestCase):
         self.assertEqual(status["user_level"], "high")
 
     def test_overlapping_child_turn_and_tools_keep_foreground_outcomes(self):
-        controller, _, _ = self.make(choice="max", allow_raise=True)
+        controller, _, _ = self.make(choice="xhigh", allow_raise=True)
         hook = controller.build_post_tool_call_hook()
-        # "max" is outside the uncapped candidates, so the fake picks the lowest one.
+        # "xhigh" is outside the uncapped candidates, so the fake picks the lowest one.
         self.assertEqual(self.parent(controller, opus_request("high")), "low")
         hook(tool_name="shell", status="error", error_message="exit 1", session_id=SESSION, task_id=SESSION)
         self.child(controller, opus_request("medium"))
         hook(tool_name="shell", result='{"ok": true}', session_id=SESSION, task_id=CHILD)
         # The parent's latest tool failed, so allow_raise may offer one level above its cap.
-        self.assertEqual(self.parent(controller, opus_request("high")), "max")
+        self.assertEqual(self.parent(controller, opus_request("high")), "xhigh")
         receipt = last_receipt()
         self.assertIs(receipt["stuck_signal"], True)
-        self.assertEqual(receipt["cap"], "max")
+        self.assertEqual(receipt["cap"], "xhigh")
         self.assertEqual(receipt["turn_id"], "t1")
 
     # -- command binding -----------------------------------------------------
@@ -156,7 +156,7 @@ class TaskIsolationTests(unittest.TestCase):
 
     def test_tui_foreground_task_keeps_tool_outcomes_without_session_context(self):
         env = Env(HERMES_SESSION_ID=SESSION, HERMES_SESSION_KEY=SESSION_KEY)
-        controller, _, _ = self.make(choice="max", allow_raise=True, session_env=env)
+        controller, _, _ = self.make(choice="xhigh", allow_raise=True, session_env=env)
         route = {"route": OPUS, "task": SESSION_KEY, "turn": "t1"}
         self.assertEqual(self.request(controller, opus_request("high"), **route), "low")
         env.values = {}  # A tool worker thread may not carry the session context.
@@ -164,7 +164,7 @@ class TaskIsolationTests(unittest.TestCase):
             tool_name="shell", status="error", error_message="exit 1", session_id=SESSION, task_id=SESSION_KEY,
         )
         env.values = {"HERMES_SESSION_ID": SESSION, "HERMES_SESSION_KEY": SESSION_KEY}
-        self.assertEqual(self.request(controller, opus_request("high"), **route), "max")
+        self.assertEqual(self.request(controller, opus_request("high"), **route), "xhigh")
         self.assertIs(last_receipt()["stuck_signal"], True)
         self.assertEqual(controller.session_status()["requests"], 2)
 

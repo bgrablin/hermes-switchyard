@@ -75,6 +75,7 @@ RELEASE_FILES = (
 
     "hermes_switchyard/browser_use.py",
     "hermes_switchyard/browser_plan.py",
+    "hermes_switchyard/effort_capabilities.py",
     "hermes_switchyard/egress.py",
     "hermes_switchyard/egress_redaction.py",
     "hermes_switchyard/_win_acl.py",

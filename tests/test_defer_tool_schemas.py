@@ -458,7 +458,9 @@ class ProviderBoundaryTests(unittest.TestCase):
             request = _skill_route_request(user="thanks")
             request["reasoning_effort"] = "high"
             updated = callbacks[0](request=request, session_id="schema-test", turn_id="turn-1")["request"]
-            self.assertEqual(updated["reasoning_effort"], "minimal")
+            # Unknown/cold routes use the conservative offline default (floor at
+            # "low", never inventing "minimal").
+            self.assertEqual(updated["reasoning_effort"], "low")
             self.assertNotIn("jev_assess", [tool_definition_name(t) for t in updated["tools"]])
             self.assertEqual(request["reasoning_effort"], "high")
 

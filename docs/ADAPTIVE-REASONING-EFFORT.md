@@ -326,8 +326,10 @@ Model routing (`jev_model_route`) stays advisory (`applied: false`). This featur
 | --- | --- |
 | Decided | `jev_selected`, `jev_step_selected`, `local_trivial` (with `jev_called: false`), `cached`, `cached_unchanged` |
 | Passed through | `no_room`, `pinned`, `excluded_model`, `no_host_effort`, `reasoning_disabled`, `unsupported_route`, `disabled` |
-| Kept your level | `invalid_choice`, `kept_requested_on_jev_timeout`, `kept_requested_on_jev_failure`, `kept_requested_ack_required`, `kept_requested_no_task_text`, `kept_requested_restricted_text`, `kept_requested_high_stakes`, `kept_requested_after_tool_failure`, `kept_requested_after_write`, `kept_requested_metadata_change_request`, `kept_requested_metadata_high_stakes` |
+| Kept your level | `invalid_choice`, `kept_requested_on_jev_timeout`, `kept_requested_on_jev_failure`, `kept_requested_ack_required`, `kept_requested_no_task_text`, `kept_requested_restricted_text`, `kept_requested_high_stakes`, `kept_requested_after_tool_failure`, `kept_requested_after_write`, `kept_requested_low_confidence`, `kept_requested_metadata_change_request`, `kept_requested_metadata_high_stakes` |
 
 A metadata-only decision also has `scan_reason` `metadata_only`.
+
+`kept_requested_low_confidence` means Jev chose a lower level with confidence below 0.5 (`LOWER_MIN_CONFIDENCE`). The requested level is sent and reused for the turn instead of a near-chance downgrade.
 
 Since 0.5.5, `pinned_by_user_change` is no longer used: a `/reasoning` change sets a new cap and keeps `auto`.

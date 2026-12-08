@@ -111,7 +111,7 @@ class EffortReplayTests(unittest.TestCase):
         client.choice = "max"
         self.assertEqual(self.call(controller, opus_request("max"), route=OPUS), "max")
         offered = list(client.calls[-1][1]["reasoning_effort"]["criteria"])
-        self.assertEqual(offered, ["low", "medium", "high", "max"])
+        self.assertEqual(offered, ["low", "medium", "high", "xhigh", "max"])
 
     def test_the_old_ratchet_sequence_stays_at_or_below_the_user_level(self):
         # Replays the Astra session from #108: low, tool error, switch to medium, successes, new turns.
