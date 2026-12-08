@@ -154,6 +154,15 @@ class HookContextLimitTests(unittest.TestCase):
         ):
             self.assertEqual(hook_context_max_chars(), DEFAULT_HOOK_CONTEXT_MAX_CHARS)
 
+    def test_real_host_hook_output_spill_import_when_available(self):
+        try:
+            import agent.hook_output_spill as real_spill
+        except ImportError:
+            self.skipTest("Hermes agent.hook_output_spill not importable")
+        self.assertTrue(callable(getattr(real_spill, "get_spill_config", None)))
+        limit = hook_context_max_chars()
+        self.assertTrue(limit is None or (isinstance(limit, int) and limit > 0))
+
 
 class ConsumerGateTests(HermesHomeTestCase):
     def test_framed_body_within_the_limit_is_loaded(self):

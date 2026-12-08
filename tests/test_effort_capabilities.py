@@ -512,6 +512,54 @@ class EffortCapabilitiesResolverTests(unittest.TestCase):
         resolver.resolve(provider="nous", model="openai/gpt-6.2-sol", api_mode="chat_completions")
         self.assertEqual(len(calls), 5)
 
+        # Case-sensitive model IDs and base_url paths do not collide in cache.
+        cs_port = _snapshot_port(
+            declared={
+                ("nous", "Org/Model", "https://relay.example.invalid/TeamA"): ("low", "high"),
+                ("nous", "org/model", "https://relay.example.invalid/TeamA"): ("low", "medium", "high"),
+                ("nous", "Org/Model", "https://relay.example.invalid/teama"): ("low", "max"),
+            }
+        )
+        cs_resolver = EffortCapabilitiesResolver(lookup=cs_port, cache_ttl_seconds=60.0)
+        self.assertEqual(
+            cs_resolver.resolve(
+                provider="nous", model="Org/Model", base_url="https://relay.example.invalid/TeamA"
+            ).supported_efforts,
+            ("low", "high"),
+        )
+        self.assertEqual(
+            cs_resolver.resolve(
+                provider="nous", model="org/model", base_url="https://relay.example.invalid/TeamA"
+            ).supported_efforts,
+            ("low", "medium", "high"),
+        )
+        self.assertEqual(
+            cs_resolver.resolve(
+                provider="nous", model="Org/Model", base_url="https://relay.example.invalid/teama"
+            ).supported_efforts,
+            ("low", "max"),
+        )
+
+        # A slower miss that started before clear_cache() must not resurrect stale data.
+        stale_now = [200.0]
+        stale_state = {"version": 1}
+
+        def shifting_caps(model: str | None):
+            if stale_state["version"] == 1:
+                stale_state["version"] = 2
+                stale_resolver.clear_cache()
+                return {"supports_reasoning": True, "supported_efforts": ["low", "high"], "mandatory": True}
+            return {"supports_reasoning": True, "supported_efforts": ["low", "medium", "high"], "mandatory": True}
+
+        stale_resolver = EffortCapabilitiesResolver(
+            lookup=EffortLookupPort(nous_model_caps=shifting_caps),
+            cache_ttl_seconds=60.0,
+            clock=lambda: stale_now[0],
+        )
+        stale_resolver.resolve(provider="nous", model="openai/gpt-6.2-sol")
+        fresh = stale_resolver.resolve(provider="nous", model="openai/gpt-6.2-sol")
+        self.assertEqual(fresh.supported_efforts, ("low", "medium", "high"))
+
     def test_apply_effort_to_request_preserves_wire_field_with_resolver(self) -> None:
         port = _snapshot_port(nous_catalog=NOUS_CATALOG_SNAPSHOT)
         req = {"model": "z-ai/glm-5.3", "reasoning_effort": "max", "messages": []}

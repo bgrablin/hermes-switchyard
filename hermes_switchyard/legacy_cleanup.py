@@ -227,7 +227,9 @@ def _apply_config(home: Path, item: _Item, archive: Path) -> None:
     backup = archive / "config" / "config.yaml"
     backup.parent.mkdir(mode=0o700)
     if os.name != "nt":
-        os.chmod(backup.parent, 0o700)
+        from . import receipt_state
+
+        receipt_state._fchmod_private_dir(backup.parent)
     shutil.copy2(path, backup)
     os.chmod(backup, 0o600)
     if os.name == "nt":
@@ -511,6 +513,8 @@ def _protect_moved_windows(path: Path) -> None:
 
 
 def _mkdir_private(archive: Path, directory: Path) -> None:
+    from . import receipt_state
+
     current = archive
     for part in directory.relative_to(archive).parts:
         current = current / part
@@ -520,10 +524,17 @@ def _mkdir_private(archive: Path, directory: Path) -> None:
             if stat.S_ISLNK(os.lstat(current).st_mode):
                 raise _Refusal("archive_symlink") from None
         if os.name != "nt":
-            os.chmod(current, 0o700)
+            try:
+                receipt_state._fchmod_private_dir(current)
+            except OSError:
+                if stat.S_ISLNK(os.lstat(current).st_mode):
+                    raise _Refusal("archive_symlink") from None
+                raise
 
 
 def _create_archive(home: Path, now: float) -> Path:
+    from . import receipt_state
+
     base = home / "plugin-data" / PLUGIN_NAME / ARCHIVE_DIRNAME
     if _symlink_below(home, base):
         raise _Refusal("archive_symlink")
@@ -533,13 +544,13 @@ def _create_archive(home: Path, now: float) -> Path:
     if _symlink_below(home, base):
         raise _Refusal("archive_symlink")
     if os.name != "nt":
-        os.chmod(base.parent, 0o700)
-        os.chmod(base, 0o700)
+        receipt_state._fchmod_private_dir(base.parent)
+        receipt_state._fchmod_private_dir(base)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
     archive = base / f"{stamp}-{os.getpid()}"
     archive.mkdir(mode=0o700)  # exist_ok=False: never reuse or merge an archive.
     if os.name != "nt":
-        os.chmod(archive, 0o700)
+        receipt_state._fchmod_private_dir(archive)
     if os.name == "nt":
         try:
             from . import _win_acl

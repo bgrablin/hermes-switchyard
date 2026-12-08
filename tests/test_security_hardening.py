@@ -49,7 +49,10 @@ class NumericSecretRedactionTests(unittest.TestCase):
             "card_pin" + _COLON + "9876": "card_pin" + _COLON + "***",
             "mfa_otp" + _EQ + "654321": "mfa_otp" + _EQ + "***",
             "userPin" + _EQ + "4321": "userPin" + _EQ + "***",
+            "USERPIN" + _EQ + "4321": "USERPIN" + _EQ + "***",
+            "CARDPIN" + _EQ + "9876": "CARDPIN" + _EQ + "***",
             "loginOtp" + _EQ + "654321": "loginOtp" + _EQ + "***",
+            "MFAOTP" + _EQ + "654321": "MFAOTP" + _EQ + "***",
             "auth_token" + _EQ + "987654321": "auth_token" + _EQ + "***",
             "client_secret" + _EQ + "55443322": "client_secret" + _EQ + "***",
             "device_passcode" + _EQ + "135790": "device_passcode" + _EQ + "***",
@@ -68,6 +71,7 @@ class NumericSecretRedactionTests(unittest.TestCase):
             "spin" + _EQ + "10",
             "SPIN" + _EQ + "10",
             "hairpin" + _EQ + "3",
+            "HAIRPIN" + _EQ + "3",
             "set TOKEN_TTL" + _EQ + "3600 and retry",
             "max_tokens" + _EQ + "512",
             "port" + _EQ + "8080 count" + _EQ + "42",
@@ -82,14 +86,16 @@ class NumericSecretRedactionTests(unittest.TestCase):
                 self.assertEqual(egress_redaction.mask_personal_data(text), text)
 
     def test_numeric_secret_patterns_stay_linear(self) -> None:
-        for text in (
-            ("pin" + _EQ + "1234 ") * 20_000,
-            ("otp" + _EQ + "654321 ") * 20_000,
-            ("passcode" + _EQ + "0042 ") * 20_000,
-        ):
+        cases = (
+            (("pin" + _EQ + "1234 ") * 20_000, ("pin" + _EQ + "*** ") * 20_000),
+            (("otp" + _EQ + "654321 ") * 20_000, ("otp" + _EQ + "*** ") * 20_000),
+            (("passcode" + _EQ + "0042 ") * 20_000, ("passcode" + _EQ + "*** ") * 20_000),
+        )
+        for text, expected in cases:
             started = time.perf_counter()
-            egress_redaction.mask_personal_data(text)
+            masked = egress_redaction.mask_personal_data(text)
             self.assertLess(time.perf_counter() - started, 1.0)
+            self.assertEqual(masked, expected)
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX directory mode bits")
@@ -97,7 +103,7 @@ class PluginDataDirectoryPermissionTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="sy-perm-")
         self.home = Path(self._tmp.name) / "hermes-home"
-        self.home.mkdir(mode=0o755)
+        self.home.mkdir(mode=0o750)
         self._env = mock.patch.dict(os.environ, {"HERMES_HOME": str(self.home)})
         self._env.start()
         self.addCleanup(self._env.stop)
@@ -105,10 +111,10 @@ class PluginDataDirectoryPermissionTests(unittest.TestCase):
 
     def test_receipt_and_history_writes_enforce_0700_on_plugin_data_dir(self) -> None:
         data_dir = self.home / "plugin-data" / receipt_state.PLUGIN_NAME
-        # Simulate a pre-existing group-writable directory (0o775).
+        # Simulate a pre-existing group-accessible directory (0o750).
         data_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(data_dir, 0o775)
-        self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o775)
+        os.chmod(data_dir, 0o750)
+        self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o750)
 
         receipt = automatic.build_routing_receipt(
             {
@@ -149,13 +155,51 @@ class PluginDataDirectoryPermissionTests(unittest.TestCase):
         self.assertTrue(reasoning_effort_adapter.append_effort_record(effort_receipt, data_dir=effort_dir))
         self.assertEqual(stat.S_IMODE(effort_dir.stat().st_mode), 0o700)
 
+        # Pre-existing permissive intermediate ancestors below plugin-data are also tightened.
+        os.chmod(data_dir, 0o750)
+        os.chmod(hist_parent, 0o750)
+        self.assertTrue(
+            receipt_history.append_receipt_history(receipt, session_id="s2", turn_id="t2", data_dir=hist_dir)
+        )
+        self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(hist_parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(hist_dir.stat().st_mode), 0o700)
+
+    def test_symlinked_plugin_data_directory_is_refused(self) -> None:
+        outside = Path(self._tmp.name) / "outside"
+        outside.mkdir(mode=0o750)
+        os.chmod(outside, 0o750)
+        plugin_data_root = self.home / "plugin-data"
+        plugin_data_root.mkdir(parents=True, exist_ok=True)
+        symlink_dir = plugin_data_root / receipt_state.PLUGIN_NAME
+        symlink_dir.symlink_to(outside)
+
+        receipt = automatic.build_routing_receipt(
+            {
+                "selected": "docker-management",
+                "source": "local",
+                "hosted_attempted": False,
+                "hosted_skipped": "disabled",
+                "cache_hit": False,
+                "candidate_count": 2,
+            }
+        )
+        self.assertFalse(receipt_state.store_latest_receipt(receipt))
+        self.assertFalse(
+            receipt_history.append_receipt_history(
+                receipt, session_id="s1", turn_id="t1", data_dir=symlink_dir / "nested"
+            )
+        )
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o750)
+
     @unittest.skipUnless(HAVE_HERMES_CONSTANTS, "Hermes constants helper not importable")
     def test_legacy_cleanup_creates_plugin_data_and_subdirectories_with_0700(self) -> None:
         plugin_data = self.home / "plugin-data" / receipt_state.PLUGIN_NAME
         legacy_dir = plugin_data / legacy_cleanup.ARCHIVE_DIRNAME
         stale = plugin_data / ".receipt-stale.tmp"
         plugin_data.mkdir(parents=True, exist_ok=True)
-        os.chmod(plugin_data, 0o775)
+        os.chmod(plugin_data, 0o750)
         stale.write_text("stale", encoding="utf-8")
         old_mtime = 1_700_000_000.0
         os.utime(stale, (old_mtime, old_mtime))

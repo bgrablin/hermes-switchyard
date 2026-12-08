@@ -386,32 +386,72 @@ def _hermes_home() -> Path | None:
         return None
 
 
-def _ensure_private_dir(path: Path) -> Path:
-    """Create *path* (and missing parents) and restrict *path* to 0o700 on POSIX.
+def _fchmod_private_dir(directory: Path) -> None:
+    """Open *directory* without following symlinks and set mode 0o700 via fchmod."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(directory, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError(str(directory))
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
-    ``Path.mkdir(mode=0o700)`` is masked by the process umask and does not
-    tighten an existing directory created with broader permissions (for example
-    ``0o775``). Explicitly chmodding non-symlink directories on POSIX ensures
-    the plugin data directory and its subdirectories stay owner-only.
+
+def _ensure_private_dir(path: Path) -> Path:
+    """Create *path* and restrict the managed directory hierarchy to 0o700 on POSIX.
+
+    Rejects symlink components inside the managed plugin-data hierarchy (or on
+    *path* itself) and uses ``O_NOFOLLOW`` + ``os.fchmod`` so directory checks
+    and permission tightening cannot follow a symlink replacement. Tightens
+    both newly created and pre-existing permissive directories below
+    ``plugin-data``.
     """
     if os.name == "nt":
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    # If *path* sits below a ``plugin-data`` directory, treat everything below
+    # that anchor as plugin-owned: reject symlinks and tighten every existing
+    # and newly created directory component to 0o700.
+    parts = path.parts
+    plugin_data_index: int | None = None
+    for idx, part in enumerate(parts):
+        if part == "plugin-data":
+            plugin_data_index = idx
+
+    if plugin_data_index is not None and plugin_data_index < len(parts) - 1:
+        anchor = Path(*parts[: plugin_data_index + 1])
+        anchor.mkdir(parents=True, exist_ok=True)
+        anchor_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        anchor_fd = os.open(anchor, anchor_flags)
+        os.close(anchor_fd)
+        current = anchor
+        for component in parts[plugin_data_index + 1 :]:
+            current = current / component
+            try:
+                current.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            _fchmod_private_dir(current)
+        return path
+
+    # Custom data_dir outside ``plugin-data`` (for example, isolated test dirs):
+    # create missing components step-by-step and enforce 0o700 via O_NOFOLLOW.
     missing: list[Path] = []
     cur = path
-    while not cur.exists() and cur != cur.parent:
-        if cur.name == "plugin-data":
-            break
+    while not cur.exists() and not cur.is_symlink() and cur != cur.parent:
         missing.append(cur)
         cur = cur.parent
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    targets = list(reversed(missing)) if missing else [path]
-    if path not in targets:
-        targets.append(path)
-    for target in targets:
-        info = target.lstat()
-        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-            os.chmod(target, 0o700)
+    for target in reversed(missing):
+        try:
+            target.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        _fchmod_private_dir(target)
+    if not missing:
+        _fchmod_private_dir(path)
     return path
 
 
@@ -437,9 +477,7 @@ def _plugin_data_dir() -> Path | None:
         return expected
     if os.name != "nt" and expected is not None and not existed_before and resolved == expected:
         try:
-            info = resolved.lstat()
-            if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-                os.chmod(resolved, 0o700)
+            _fchmod_private_dir(resolved)
         except OSError:
             pass
     return resolved

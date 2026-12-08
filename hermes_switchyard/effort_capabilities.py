@@ -13,7 +13,8 @@ accept from one ordered pipeline:
 4. ``route_supported_efforts`` when the host returns a route-specific set
    narrower than its generic OpenAI-compatible catch-all.
 5. A conservative offline default ``("low", "medium", "high", "xhigh", "max")``
-   that never invents ``minimal`` or ``none`` and never emits ``ultra``.
+   that never invents ``minimal`` or ``none`` and never offers ``ultra`` in
+   adaptive ladders.
 
 Clamping uses Hermes's monotonic nearest-weaker policy (never stepping upward
 above a requested level when a weaker supported level exists). All host
@@ -305,8 +306,10 @@ class EffortCapabilitiesResolver:
         self._max_cache_entries = max(1, int(max_cache_entries))
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
+        self._generation = 0
+        self._seq = 0
         self._cache: OrderedDict[
-            tuple[str, str, str, str], tuple[float, RouteEffortCapabilities]
+            tuple[str, str, str, str], tuple[float, int, RouteEffortCapabilities]
         ] = OrderedDict()
 
     @property
@@ -315,6 +318,7 @@ class EffortCapabilitiesResolver:
 
     def clear_cache(self) -> None:
         with self._lock:
+            self._generation += 1
             self._cache.clear()
 
     def resolve(
@@ -330,15 +334,23 @@ class EffortCapabilitiesResolver:
         model_s = str(model or "").strip()
         api_mode_s = str(api_mode or "").strip().lower()
         base_url_s = str(base_url or "").strip()
-        cache_key = (provider_s, base_url_s.lower(), model_s.lower(), api_mode_s)
+        # Preserve exact case for model IDs and base URLs (paths can be case-sensitive).
+        cache_key = (provider_s, base_url_s, model_s, api_mode_s)
 
+        lookup_started = 0.0
+        lookup_generation = 0
+        lookup_seq = 0
         if self._cache_ttl_seconds > 0.0:
-            now = self._clock()
             with self._lock:
+                now = self._clock()
                 cached = self._cache.get(cache_key)
                 if cached is not None and (now - cached[0]) < self._cache_ttl_seconds:
                     self._cache.move_to_end(cache_key)
-                    return cached[1]
+                    return cached[2]
+                self._seq += 1
+                lookup_started = now
+                lookup_generation = self._generation
+                lookup_seq = self._seq
 
         caps = self._resolve_uncached(
             provider_s=provider_s,
@@ -348,12 +360,14 @@ class EffortCapabilitiesResolver:
         )
 
         if self._cache_ttl_seconds > 0.0:
-            now = self._clock()
             with self._lock:
-                self._cache[cache_key] = (now, caps)
-                self._cache.move_to_end(cache_key)
-                while len(self._cache) > self._max_cache_entries:
-                    self._cache.popitem(last=False)
+                if self._generation == lookup_generation:
+                    existing = self._cache.get(cache_key)
+                    if existing is None or existing[1] < lookup_seq:
+                        self._cache[cache_key] = (lookup_started, lookup_seq, caps)
+                        self._cache.move_to_end(cache_key)
+                        while len(self._cache) > self._max_cache_entries:
+                            self._cache.popitem(last=False)
         return caps
 
     def _resolve_uncached(

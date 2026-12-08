@@ -44,7 +44,10 @@ _CARD_RE = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
 _SECRET_WORD = (
     r"(?:pass(?:word|wd|phrase|code)|pwd|secret|token|"
     r"api[_-]?key|access[_-]?key|private[_-]?key|credentials?|"
-    r"(?:(?<![A-Za-z])|(?-i:(?<=[a-z])(?=Pin|Otp|PIN|OTP)))(?:pin|otp))"
+    r"(?:(?<![A-Za-z])|(?-i:(?<=[a-z])(?=Pin|Otp|PIN|OTP))|"
+    r"(?:user|card|auth|mfa|login|device|account|admin|access|unlock|security|"
+    r"sms|email|totp|hotp|atm|bank|sim|wallet|backup|verify|reset|session|onetime)"
+    r"(?=pin|otp))(?:pin|otp))"
 )
 _ASSIGN_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.-]{0,40}" + _SECRET_WORD + r"[\"']?\]?\s{0,3}[:=]\s{0,3}[\"']?)"
