@@ -189,7 +189,7 @@ class _HistoryLock:
 
     def __enter__(self) -> bool:
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+            receipt_state._ensure_private_dir(self._path.parent)
             self._fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
         except OSError:
             self._fd = None
@@ -284,7 +284,7 @@ def _write_lines(path: Path, lines: list[str]) -> bool:
     temporary: Path | None = None
     descriptor: int | None = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_state._ensure_private_dir(path.parent)
         descriptor, raw_path = tempfile.mkstemp(prefix=".receipt-history-", suffix=".tmp", dir=path.parent)
         temporary = Path(raw_path)
         receipt_state._apply_private_permissions(temporary)

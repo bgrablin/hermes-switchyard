@@ -5,10 +5,12 @@ scrubber (``agent.redact.redact_for_egress``), which masks known secret shapes
 and fails closed. When that scrubber is not importable (older Hermes), callers
 get ``None`` and send only non-text metadata.
 
-The Hermes scrubber targets credentials. Switchyard adds two masks for shapes
-it does not cover: lowercase ``password=VALUE`` / ``--password VALUE`` forms and
-Luhn-valid payment card numbers. Masking never blocks, so a false match costs
-one hidden word and the decision still runs. All patterns are bounded.
+The Hermes scrubber targets credentials. Switchyard adds masks for shapes
+it does not cover: lowercase secret assignments/flags (including numeric
+values such as ``token=999999``, ``pin=4321``, ``otp=123456``, ``passcode``,
+and ``secret``) and Luhn-valid payment card numbers. Masking never blocks, so
+a false match costs one hidden word and the decision still runs. All patterns
+are bounded.
 """
 
 from __future__ import annotations
@@ -39,7 +41,162 @@ def _load_redactor() -> Callable[[str], str] | None:
 _CARD_RE = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
 
 
-_SECRET_WORD = r"(?:pass(?:word|wd|phrase)|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)"
+_PIN_OTP_SUFFIXES: frozenset[str] = frozenset(
+    {"code", "num", "number", "val", "value", "digit", "digits", "secret", "token", "key"}
+)
+_AUTH_ONLY_SUFFIXES: frozenset[str] = frozenset({"code", "secret", "token", "key"})
+_NON_SECRET_PIN_WORDS: frozenset[str] = frozenset(
+    {
+        "alpin",
+        "backspin",
+        "bobbypin",
+        "bootp",
+        "bowlingpin",
+        "chinquapin",
+        "clothespin",
+        "cotterpin",
+        "crankpin",
+        "dowelpin",
+        "flatspin",
+        "hairpin",
+        "hatpin",
+        "kingpin",
+        "linchpin",
+        "lupin",
+        "lynchpin",
+        "ninepin",
+        "outspin",
+        "overpin",
+        "overspin",
+        "pippin",
+        "pistonpin",
+        "prepin",
+        "pushpin",
+        "repin",
+        "rollingpin",
+        "safetypin",
+        "sidespin",
+        "spin",
+        "stickpin",
+        "tailspin",
+        "tenpin",
+        "terpin",
+        "terrapin",
+        "tiepin",
+        "topspin",
+        "underpin",
+        "underspin",
+        "unpin",
+        "wheelspin",
+        "wristpin",
+    }
+)
+_HARDWARE_PIN_PREFIXES: frozenset[str] = frozenset(
+    {
+        "adc",
+        "analog",
+        "audio",
+        "bl",
+        "blue",
+        "board",
+        "boot",
+        "btn",
+        "button",
+        "buzzer",
+        "can",
+        "ce",
+        "chip",
+        "clk",
+        "clock",
+        "cs",
+        "csn",
+        "dac",
+        "data",
+        "dc",
+        "debug",
+        "dht",
+        "digital",
+        "dio",
+        "dir",
+        "display",
+        "echo",
+        "en",
+        "enable",
+        "encoder",
+        "fan",
+        "gnd",
+        "gpio",
+        "green",
+        "hall",
+        "heater",
+        "i2c",
+        "in",
+        "input",
+        "int",
+        "interrupt",
+        "io",
+        "ir",
+        "irq",
+        "latch",
+        "lcd",
+        "led",
+        "lora",
+        "mic",
+        "miso",
+        "mosi",
+        "motor",
+        "neo",
+        "oled",
+        "onewire",
+        "out",
+        "output",
+        "pir",
+        "pixel",
+        "power",
+        "pump",
+        "pwm",
+        "pwr",
+        "red",
+        "relay",
+        "rf",
+        "rgb",
+        "rst",
+        "rx",
+        "sck",
+        "scl",
+        "sclk",
+        "sda",
+        "sensor",
+        "servo",
+        "speaker",
+        "spi",
+        "ss",
+        "status",
+        "step",
+        "strap",
+        "switch",
+        "temp",
+        "tft",
+        "touch",
+        "trig",
+        "trigger",
+        "tx",
+        "uart",
+        "vcc",
+        "wake",
+        "wakeup",
+    }
+)
+_LABEL_SPLIT_RE = re.compile(r"[_.-]+")
+_KEY_CLEAN_RE = re.compile(r"[^A-Za-z0-9_.-]+$")
+_PIN_OTP_SUFFIX_RE = (
+    r"(?:[_-]?(?:code|num(?:ber)?|val(?:ue)?|digit(?:s)?|secret|token|key))"
+)
+_SECRET_WORD = (
+    r"(?:pass(?:word|wd|phrase|code)|pwd|secret|token|"
+    r"api[_-]?key|access[_-]?key|private[_-]?key|credentials?|"
+    r"(?:pin|otp|totp|hotp)(?:" + _PIN_OTP_SUFFIX_RE + r")?)"
+)
 _ASSIGN_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.-]{0,40}" + _SECRET_WORD + r"[\"']?\]?\s{0,3}[:=]\s{0,3}[\"']?)"
     r"(?![<$%{*])([^\s\"'`,;()\[\]{}]{1,256})"
@@ -50,9 +207,48 @@ _FLAG_RE = re.compile(
 )
 
 
+def _is_non_secret_pin_label(prefix: str) -> bool:
+    """Exclude English words ending in ``pin`` (e.g. ``spin``) and GPIO pin settings (e.g. ``led_pin``)."""
+    label = _KEY_CLEAN_RE.sub("", prefix).lstrip("-").lower()
+    if not label:
+        return False
+    tokens = [tok for tok in _LABEL_SPLIT_RE.split(label) if tok]
+    if not tokens:
+        return False
+
+    suffix = ""
+    if len(tokens) >= 2 and tokens[-1] in _PIN_OTP_SUFFIXES:
+        suffix = tokens[-1]
+        core = tokens[-2]
+        preceding = tokens[:-2]
+    else:
+        core = tokens[-1]
+        preceding = tokens[:-1]
+        for candidate in _PIN_OTP_SUFFIXES:
+            if core.endswith(candidate) and len(core) > len(candidate):
+                stem = core[: -len(candidate)]
+                if stem.endswith(("pin", "otp", "totp", "hotp")):
+                    suffix = candidate
+                    core = stem
+                    break
+
+    if suffix in _AUTH_ONLY_SUFFIXES:
+        return False
+    if core in _NON_SECRET_PIN_WORDS:
+        return True
+    if core.endswith("pin"):
+        if core == "pin" and preceding and preceding[-1] in _HARDWARE_PIN_PREFIXES:
+            return True
+        if len(core) > 3 and core[:-3] in _HARDWARE_PIN_PREFIXES:
+            return True
+    return False
+
+
 def _mask_value(match: re.Match[str]) -> str:
     value = match.group(2)
-    if value == "***" or value.isdigit() or value.lower() in {"true", "false", "none", "null"}:
+    if value == "***" or value.lower() in {"true", "false", "none", "null"}:
+        return match.group(0)
+    if _is_non_secret_pin_label(match.group(1)):
         return match.group(0)
     return match.group(1) + "***"
 

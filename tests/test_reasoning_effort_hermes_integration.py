@@ -250,14 +250,15 @@ def _isolated_replay(plugin_dir: Path) -> None:
     assert len(strict_wire) == 9 and all(p["reasoning_effort"] == "low" for p in strict_wire)
     assert len(fake.calls) == calls_before, "strict_trivial_turn_called_jev"
 
-    # The ordinary OpenRouter chat route still gets its existing minimal floor.
+    # With a cold catalog cache, OpenRouter chat routes use the conservative floor (low)
+    # and never invent minimal unless a capability source explicitly advertises it.
     begin_turn("ordinary-openrouter", "t1", text="hi")
     ordinary = apply_llm_request_middleware(
         {"model": "deepseek/deepseek-v4.1-flash", "messages": [{"role": "user", "content": "hi"}],
          "reasoning_effort": "high"}, provider="openrouter", model="deepseek/deepseek-v4.1-flash",
         api_mode="chat_completions", session_id="ordinary-openrouter", task_id="ordinary-openrouter", turn_id="t1",
     )
-    assert ordinary.payload["reasoning_effort"] == "minimal"
+    assert ordinary.payload["reasoning_effort"] == "low"
     assert len(fake.calls) == calls_before
 
     # #220: OpenRouter reasoning-mandatory Claude routes send effort on top-level verbosity and omit reasoning.

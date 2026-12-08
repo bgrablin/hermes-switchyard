@@ -249,7 +249,10 @@ class LegacyCleanupTests(unittest.TestCase):
             for private_path in (archive, archive / "config" / "config.yaml", archive / "manifest.json"):
                 assert_private_acl(private_path)
         else:
+            self.assertEqual(stat.S_IMODE(archive.parent.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(archive.parent.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((archive / "config").stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE((archive / "config" / "config.yaml").stat().st_mode), 0o600)
         # Config: only exact legacy entries are removed; unrelated values survive.

@@ -386,6 +386,97 @@ def _hermes_home() -> Path | None:
         return None
 
 
+def _fchmod_private_dir(directory: Path) -> None:
+    """Open *directory* without following symlinks and set mode 0o700 via fchmod."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(directory, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError(str(directory))
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _ensure_private_dir(path: Path) -> Path:
+    """Create *path* and restrict the managed directory hierarchy to 0o700 on POSIX.
+
+    Rejects symlink components inside the managed plugin-data hierarchy (or on
+    *path* itself) and uses ``O_NOFOLLOW`` + ``os.fchmod`` so directory checks
+    and permission tightening cannot follow a symlink replacement. Tightens
+    both newly created and pre-existing permissive directories below
+    ``plugin-data``.
+    """
+    if os.name == "nt":
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    # If *path* sits below a ``plugin-data`` directory, treat everything below
+    # that anchor as plugin-owned: reject symlinks and tighten every existing
+    # and newly created directory component to 0o700.
+    parts = path.parts
+    plugin_data_index: int | None = None
+    for idx, part in enumerate(parts):
+        if part == "plugin-data":
+            plugin_data_index = idx
+
+    if plugin_data_index is not None and plugin_data_index < len(parts) - 1:
+        anchor = Path(*parts[: plugin_data_index + 1])
+        anchor.mkdir(parents=True, exist_ok=True)
+        anchor_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        anchor_fd = os.open(anchor, anchor_flags)
+        os.close(anchor_fd)
+        current = anchor
+        for component in parts[plugin_data_index + 1 :]:
+            current = current / component
+            try:
+                current.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            _fchmod_private_dir(current)
+        return path
+
+    # Custom data_dir outside ``plugin-data`` (for example, isolated test dirs):
+    # reject symlinked ancestors below the nearest trusted root (HERMES_HOME,
+    # system temp root, or user home) before creating or tightening *path*.
+    stop_roots: set[Path] = {Path(path.anchor)}
+    home_dir = _hermes_home()
+    if home_dir is not None:
+        stop_roots.add(home_dir)
+    try:
+        tmp_root = Path(tempfile.gettempdir())
+        stop_roots.add(tmp_root)
+        stop_roots.add(tmp_root.resolve())
+    except OSError:
+        pass
+    try:
+        stop_roots.add(Path.home())
+    except (OSError, RuntimeError):
+        pass
+
+    check = path
+    while check != check.parent and check not in stop_roots:
+        if check.is_symlink():
+            raise OSError(f"refusing symlinked directory component: {check}")
+        check = check.parent
+
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists() and not cur.is_symlink() and cur != cur.parent:
+        missing.append(cur)
+        cur = cur.parent
+    for target in reversed(missing):
+        try:
+            target.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        _fchmod_private_dir(target)
+    if not missing:
+        _fchmod_private_dir(path)
+    return path
+
+
 def _plugin_data_dir() -> Path | None:
     """Return Hermes' profile-scoped mutable directory for this plugin.
 
@@ -399,11 +490,19 @@ def _plugin_data_dir() -> Path | None:
     except (ImportError, AttributeError):
         home = _hermes_home()
         return home / "plugin-data" / PLUGIN_NAME if home is not None else None
+    home = _hermes_home()
+    expected = home / "plugin-data" / PLUGIN_NAME if home is not None else None
+    existed_before = expected.exists() if expected is not None else True
     try:
-        return Path(plugin_data_dir(PLUGIN_NAME))
+        resolved = Path(plugin_data_dir(PLUGIN_NAME))
     except (ImportError, AttributeError, OSError, TypeError, ValueError):
-        home = _hermes_home()
-        return home / "plugin-data" / PLUGIN_NAME if home is not None else None
+        return expected
+    if os.name != "nt" and expected is not None and not existed_before and resolved == expected:
+        try:
+            _fchmod_private_dir(resolved)
+        except OSError:
+            pass
+    return resolved
 
 
 def _receipt_state_file() -> Path | None:
@@ -461,7 +560,7 @@ def _write_canonical_receipt(path: Path, canonical: dict[str, Any], *, no_clobbe
     descriptor: int | None = None
     handle: Any = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(path.parent)
         descriptor, raw_path = tempfile.mkstemp(
             prefix=RECEIPT_TEMPORARY_PREFIX, suffix=RECEIPT_TEMPORARY_SUFFIX, dir=path.parent
         )

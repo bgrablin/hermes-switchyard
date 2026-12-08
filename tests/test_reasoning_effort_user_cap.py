@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from hermes_switchyard.effort_capabilities import EffortLookupPort
 from hermes_switchyard.reasoning_effort_adapter import (
     ReasoningEffortController,
     append_effort_record,
@@ -73,10 +74,17 @@ class Env:
 
 
 class EffortReplayTests(unittest.TestCase):
+    _TEST_LOOKUP = EffortLookupPort(
+        codex_supported_efforts=lambda _m: ("low", "medium", "high", "xhigh", "max"),
+        route_supported_efforts=lambda _p, _m, _a, _b: ("low", "medium", "high", "xhigh", "max"),
+    )
+
     def make(self, choice: str = "max", **kwargs):
         client = FakeClient(choice=choice)
         records: list[dict] = []
         env = kwargs.pop("session_env", Env())
+        if "capability_lookup" not in kwargs and "capability_resolver" not in kwargs:
+            kwargs["capability_lookup"] = self._TEST_LOOKUP
         controller = ReasoningEffortController(
             client_factory=lambda: client,
             record_decision=records.append,
@@ -111,7 +119,7 @@ class EffortReplayTests(unittest.TestCase):
         client.choice = "max"
         self.assertEqual(self.call(controller, opus_request("max"), route=OPUS), "max")
         offered = list(client.calls[-1][1]["reasoning_effort"]["criteria"])
-        self.assertEqual(offered, ["low", "medium", "high", "max"])
+        self.assertEqual(offered, ["low", "medium", "high", "xhigh", "max"])
 
     def test_the_old_ratchet_sequence_stays_at_or_below_the_user_level(self):
         # Replays the Astra session from #108: low, tool error, switch to medium, successes, new turns.
@@ -197,7 +205,7 @@ class EffortReplayTests(unittest.TestCase):
             clamp_effort=lambda level, supported: level if level in supported else supported[0],
         )
         with patch.dict(sys.modules, {"agent.reasoning_effort": host}):
-            controller, client, _ = self.make(choice="max", allow_raise=True)
+            controller, client, _ = self.make(choice="max", allow_raise=True, capability_lookup=None)
             self.assertEqual(self.call(controller, codex_request("max")), "max")
             self.assertNotIn("ultra", client.calls[-1][1]["reasoning_effort"]["criteria"])
             self.fail_tool(controller)
@@ -212,7 +220,7 @@ class EffortReplayTests(unittest.TestCase):
             self.assertEqual(last_receipt()["reason_code"], "no_room")
             self.assertEqual(len(client.calls), calls)
             self.assertEqual(request["reasoning"]["effort"], "ultra")
-            pinned, pinned_client, _ = self.make(mode="pinned")
+            pinned, pinned_client, _ = self.make(mode="pinned", capability_lookup=None)
             self.assertEqual(self.call(pinned, codex_request("ultra")), "ultra")
             self.assertEqual(pinned_client.calls, [])
 
