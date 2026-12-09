@@ -172,12 +172,13 @@ def authorize_speculative_terminal(command: str, args: Mapping[str, Any], contex
             if not isinstance(verdict, Mapping) or verdict.get("approved") is not True:
                 return False
         hardline_seam = host_attr("tools.approval", "detect_hardline_command")
-        if callable(hardline_seam) and detect_hardline_command(command) is not False:
+        hardline_verdict = detect_hardline_command(command)
+        if hardline_verdict is True or (callable(hardline_seam) and hardline_verdict is not False):
             return False
         dangerous = host_attr("tools.approval", "detect_dangerous_command")
         if callable(dangerous):
             found = dangerous(command)
-            if isinstance(found, tuple) and found and found[0]:
+            if not isinstance(found, tuple) or not found or found[0] is not False:
                 return False
         remote_writes = host_attr("tools.approval", "detect_remote_writes")
         if callable(remote_writes) and remote_writes(command):

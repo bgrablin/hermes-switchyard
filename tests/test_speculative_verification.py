@@ -511,6 +511,9 @@ class VerificationTests(unittest.TestCase):
         with mock.patch.object(spec.host_compat, "host_attr",
                                side_effect=lambda m, a: (lambda _cmd: (True, "danger", "desc")) if (m, a) == ("tools.approval", "detect_dangerous_command") else real_attr(m, a)):
             self.assertEqual(self.terminal(verifier), "native")
+        with mock.patch.object(spec.host_compat, "host_attr",
+                               side_effect=lambda m, a: (lambda _cmd: "drifted") if (m, a) == ("tools.approval", "detect_dangerous_command") else real_attr(m, a)):
+            self.assertEqual(self.terminal(verifier), "native")
         fake_plugins = type(
             "FakePlugins", (), {"_thread_tool_whitelist": type("WL", (), {"allowed": {"read_file"}})()}
         )()
