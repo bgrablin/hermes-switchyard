@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import hashlib
@@ -69,6 +70,7 @@ _UNREGISTERED_RUNTIME_STATUS = {
     "predictive_field_projection": None,
     "cohort_delegation_routing": None,
     "speculative_verification": None,
+    "predictive_skill_staging": None,
 }
 _RUNTIME_STATUS = dict(_UNREGISTERED_RUNTIME_STATUS)
 
@@ -148,6 +150,7 @@ def _publish_runtime_status(
             "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
             "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
             "speculative_verification": _runtime_status_value("speculative_verification"),
+            "predictive_skill_staging": _runtime_status_value("predictive_skill_staging"),
         }
     )
 
@@ -1077,6 +1080,7 @@ def _cli_handler(args):
             "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
             "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
             "speculative_verification": _runtime_status_value("speculative_verification"),
+            "predictive_skill_staging": _runtime_status_value("predictive_skill_staging"),
             "tool_exposure": exposure,
             "toolset_composition": _toolset_composition(),
         }
@@ -1805,6 +1809,44 @@ def register(ctx):
     dispatch_tool = getattr(ctx, "dispatch_tool", None)
     if not callable(dispatch_tool):
         dispatch_tool = None
+
+    def staging_allowed():
+        return (
+            setting_bool("predictive_skill_staging", False)
+            and setting_bool("automatic_skill_recommendation", False)
+            and setting_bool("public_or_sanitized_data_ack", True)
+            and setting_bool(
+                "automatic_skill_public_or_sanitized_data_ack",
+                DEFAULT_AUTOMATIC_PUBLIC_OR_SANITIZED_DATA_ACK,
+            )
+        )
+
+    two_stage_config = TwoStageConfig.from_mapping(
+        {
+            key: ctx_get_config(ctx, key, default=None)
+            for key in TWO_STAGE_CONFIG_KEYS
+        }
+    )
+    stager = None
+    staging_status = {"enabled": False}
+    _LIVE_STATUS_READERS.pop("predictive_skill_staging", None)
+    if setting_bool("predictive_skill_staging", False):
+        if not staging_allowed():
+            staging_status["reason"] = "automatic_routing_and_data_ack_required"
+        elif configured_routing_mode != "hosted_sanitized" or ctx_get_config(
+            ctx, "automatic_skill_consumer_mode", default=DEFAULT_CONSUMER_MODE
+        ) != "load":
+            staging_status["reason"] = "hosted_sanitized_load_mode_required"
+        elif not callable(getattr(ctx, "register_hook", None)):
+            staging_status["reason"] = "host_hooks_unavailable"
+        else:
+            from .predictive_skill_stager import PredictiveSkillStager
+
+            stager = PredictiveSkillStager(
+                client,
+                enabled=staging_allowed,
+                send_descriptions=(two_stage_config.hosted_detail != "names"),
+            )
     automatic_hook = build_pre_llm_call_hook(
         enabled=setting_bool("automatic_skill_recommendation", False),
         configured_candidates=ctx_get_config(ctx, "automatic_skill_candidates", default=[]),
@@ -1861,14 +1903,26 @@ def register(ctx):
         early_light_bypass_before_discover=setting_bool(
             "automatic_skill_early_light_bypass_before_discover", True
         ),
-        two_stage=TwoStageConfig.from_mapping(
-            {
-                key: ctx_get_config(ctx, key, default=None)
-                for key in TWO_STAGE_CONFIG_KEYS
-            }
-        ),
+        two_stage=two_stage_config,
         excerpt_loader=_load_skill_excerpt,
+        predictive_stager=stager,
     )
+    if stager is not None and automatic_hook is None:
+        stager.close()
+        stager = None
+        staging_status["reason"] = "automatic_routing_disabled"
+    if stager is not None:
+        ctx.register_hook("post_tool_call", stager.post_tool_call)
+        ctx.register_hook("post_llm_call", stager.post_llm_call)
+        with contextlib.suppress(Exception):  # older hosts reject unknown hook names
+            ctx.register_hook("on_skill_lifecycle", stager.on_skill_lifecycle)
+        on_unload = getattr(ctx, "on_unload", None)
+        if callable(on_unload):
+            with contextlib.suppress(Exception):  # unload callback is optional
+                on_unload(stager.close)
+        _LIVE_STATUS_READERS["predictive_skill_staging"] = stager.status
+        staging_status = stager.status()
+    _RUNTIME_STATUS["predictive_skill_staging"] = staging_status
     _publish_runtime_status(
         routing_mode=configured_routing_mode,
         consumer_mode=ctx_get_config(ctx, "automatic_skill_consumer_mode", default=DEFAULT_CONSUMER_MODE),
