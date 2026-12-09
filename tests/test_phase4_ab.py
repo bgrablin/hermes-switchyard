@@ -126,7 +126,7 @@ class FixtureTests(unittest.TestCase):
                               ("lint", f"{p4.PYTHON_CMD} check_style.py", sys.executable)])
             calc = ws / "calc.py"
             calc.write_text(calc.read_text(encoding="utf-8").replace("(len(values) + 1)", "len(values)"),
-                            encoding="utf-8")
+                            encoding="utf-8", newline="\n")
             self.assertTrue(p4.calc_tests_pass(ws))
 
     @unittest.skipIf(yaml is None, "PyYAML unavailable")

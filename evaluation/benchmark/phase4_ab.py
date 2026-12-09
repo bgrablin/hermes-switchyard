@@ -245,9 +245,10 @@ def write_speculative_workspace(ws: Path, task: str, sleep_seconds: float) -> No
 
 def calc_tests_pass(ws: Path) -> bool:
     env = {"PATH": os.environ.get("PATH", os.defpath), "PHASE4_SKIP_SLEEP": "1",
-           **{key: os.environ[key] for key in ("SYSTEMROOT",) if key in os.environ}}
+           **{key: os.environ[key] for key in ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP")
+              if key in os.environ}}
     try:
-        proc = subprocess.run([sys.executable, "-E", "-s", "test_calc.py"], cwd=ws, env=env,
+        proc = subprocess.run([sys.executable, "-B", "-E", "-s", "test_calc.py"], cwd=ws, env=env,
                               capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:
         return False
