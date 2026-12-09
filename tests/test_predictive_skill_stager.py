@@ -167,8 +167,8 @@ class SkillFacetCacheTests(StagerTestCase):
         self.assertEqual(len(self.service.jobs), 1, "one fingerprint batch per turn")
         self.assertEqual(self.service.run_all(), 1)
         state, questions = self.jev.calls[0]
-        self.assertEqual(len(state["skills"]), 2)
-        self.assertEqual(len(questions), 32)
+        self.assertEqual(len(state["skills"]), 4)
+        self.assertEqual(len(questions), 64)
         self.assertEqual(self.jev.closed, 1)
         path = self.data_dir / pss.FACET_CACHE_FILE
         self.assertTrue(path.is_file())
@@ -331,6 +331,45 @@ class StagingResolutionTests(StagerTestCase):
         self.assertEqual(self.stager.status()["zero_rtt_hits"], 1)
         again = self.stager.resolve_for_turn("s1", "restart the docker containers", CATALOG, turn_id="t3", egress_allowed=True)
         self.assertEqual(again[0], "fallback", "a stage is consumed by one turn")
+
+    def test_stager_rejects_stage_from_older_turn(self):
+        # Repro A16: T1's slow stage finishes after T2 starts; T3 must not consume T1's stage.
+        self.stager.resolve_for_turn("s1", "Rebuild the docker compose stack", CATALOG, turn_id="t1", egress_allowed=True)
+        self.stager.post_llm_call(session_id="s1", user_message="Rebuild the docker compose stack", turn_id="t1")
+        # T2 starts before T1's background staging job runs.
+        self.stager.resolve_for_turn("s1", "Write a PostgreSQL SQL query", CATALOG, turn_id="t2", egress_allowed=True)
+        self.service.run_all()
+        self.assertNotIn("s1", self.stager._stages, "late stage from T1 must be discarded once T2 starts")
+        # Even if a stale entry with an older source_seq were present, T3 must reject it.
+        self.stager._stages["s1"] = {
+            "top_skill": "docker-management",
+            "top_fit": 0.95,
+            "shortlist": ["docker-management"],
+            "domain_tokens": ["docker", "containers"],
+            "source_seq": 1,
+            "source_turn_id": "t1",
+            "ts": self.now[0],
+        }
+        mode, skill, _ = self.stager.resolve_for_turn(
+            "s1", "restart the docker containers", CATALOG, turn_id="t3", egress_allowed=True
+        )
+        self.assertEqual((mode, skill), ("fallback", None))
+
+    def test_zero_rtt_requires_two_tokens_and_top_local_rank(self):
+        self.stage()
+        # Only 1 overlapping token ("docker") must not zero-RTT preload; narrows to shortlist instead.
+        mode, skill, narrowed = self.stager.resolve_for_turn(
+            "s1", "check docker status", CATALOG, turn_id="t2", egress_allowed=True
+        )
+        self.assertEqual((mode, skill), ("shortlist", None))
+        self.assertIsNotNone(narrowed)
+        # If another skill in the shortlist outranks top_skill locally, zero-RTT must not fire.
+        self.stage(turn="t3")
+        self.stager._stages["s1"]["shortlist"] = ["docker-management", "postgres-queries"]
+        mode2, skill2, _ = self.stager.resolve_for_turn(
+            "s1", "postgres sql query for docker", CATALOG, turn_id="t4", egress_allowed=True
+        )
+        self.assertNotEqual((mode2, skill2), ("zero_rtt", "docker-management"))
 
     def test_uncertain_stage_narrows_routing_to_the_shortlist(self):
         self.jev.fit = 0.5

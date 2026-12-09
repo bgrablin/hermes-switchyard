@@ -73,7 +73,7 @@ FACET_IDS = tuple(facet[0] for facet in FACETS)
 
 FACET_CACHE_FILE = "skill-facets.json"
 MAX_FACET_ENTRIES = 1_024
-FINGERPRINT_BATCH = 2
+FINGERPRINT_BATCH = 4
 DEADLINE_SECONDS = 4.0
 STAGE_TTL_SECONDS = 600.0
 MAX_SUMMARY_CHARS = 500
@@ -87,6 +87,7 @@ MAX_SHORTLIST = 8
 MAX_DOMAIN_TOKENS = 32
 MAX_SKILL_DESCRIPTION_CHARS = 240
 ZERO_RTT_MIN_FIT = 0.80
+ZERO_RTT_MIN_SHARED_TOKENS = 2
 DOMAIN_MIN_SCORE = 0.5
 NONE_CHOICE = "abstain_none"
 _COUNTERS = ("fingerprint_jobs", "stage_jobs", "jev_errors", "zero_rtt_hits", "shortlist_hits", "pivot_fallbacks")
@@ -277,7 +278,8 @@ class PredictiveSkillStager:
         self._lock = threading.Lock()
         self._signals: OrderedDict[str, list[str]] = OrderedDict()
         self._stages: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._turns: OrderedDict[str, tuple[str | None, bool]] = OrderedDict()
+        self._turns: OrderedDict[str, tuple[str | None, bool, int]] = OrderedDict()
+        self._turn_seq: OrderedDict[str, int] = OrderedDict()
         self._catalogs: OrderedDict[str, tuple[tuple[str, str], ...]] = OrderedDict()
         self._fingerprinting: set[str] = set()
         self._invalidation_gen: int = 0
@@ -373,9 +375,11 @@ class PredictiveSkillStager:
             with self._lock:
                 # Strictly single-use permit so omitted turn_id=None cannot stay sticky across turns.
                 noted = self._turns.pop(session, None)
+            expected_tid = turn_id if isinstance(turn_id, str) else None
             # Stage only a turn whose own pre_llm_call routing egress was allowed.
-            if noted != (turn_id if isinstance(turn_id, str) else None, True):
+            if noted is None or noted[0] != expected_tid or noted[1] is not True:
                 return None
+            source_seq = noted[2]
             summary = self.safe_summary(user_message)
             if summary is None:
                 return None
@@ -385,7 +389,8 @@ class PredictiveSkillStager:
             if not catalog:
                 return None
             if self.service.submit(
-                ("stage", session), functools.partial(self._stage, session, summary, signals, catalog)
+                ("stage", session, source_seq),
+                functools.partial(self._stage, session, summary, signals, catalog, source_seq, expected_tid),
             ):
                 self._count("stage_jobs")
         except Exception:  # noqa: BLE001 -- staging is best-effort
@@ -413,11 +418,20 @@ class PredictiveSkillStager:
         return [item for _, _, item in sorted(scored)[:MAX_STAGE_CANDIDATES]]
 
     def _stage(
-        self, session: str, summary: str, signals: list[str], catalog: tuple[tuple[str, str], ...]
+        self,
+        session: str,
+        summary: str,
+        signals: list[str],
+        catalog: tuple[tuple[str, str], ...],
+        source_seq: int,
+        source_turn_id: str | None = None,
     ) -> None:
         ranked = self.local_shortlist(summary, signals, catalog)
         if not ranked or not self._is_enabled():
             return
+        with self._lock:
+            if self._turn_seq.get(session) != source_seq:
+                return
         options = ranked[:MAX_CHOICE_OPTIONS]
         criteria = {name: f"The next turn will need the {name} skill" for name, _ in options}
         criteria[NONE_CHOICE] = "No offered skill will be needed on the next turn"
@@ -477,11 +491,16 @@ class PredictiveSkillStager:
             "top_fit": top_fit or 0.0,
             "shortlist": shortlist,
             "domain_tokens": domain[:MAX_DOMAIN_TOKENS],
+            "source_seq": source_seq,
+            "source_turn_id": source_turn_id,
             "ts": self.clock(),
         }
         if not self._is_enabled():
             return
         with self._lock:
+            # Never publish a late stage after the next turn has already started.
+            if self._turn_seq.get(session) != source_seq:
+                return
             self._stages.pop(session, None)
             self._stages[session] = entry
             while len(self._stages) > MAX_SESSIONS:
@@ -599,10 +618,19 @@ class PredictiveSkillStager:
         if not self._is_enabled():
             return fallback
         session = self._session(session_id)
+        seq = 0
         if session is not None:
             with self._lock:
+                seq = self._turn_seq.pop(session, 0) + 1
+                self._turn_seq[session] = seq
+                while len(self._turn_seq) > MAX_SESSIONS:
+                    self._turn_seq.popitem(last=False)
                 self._turns.pop(session, None)
-                self._turns[session] = (turn_id if isinstance(turn_id, str) else None, egress_allowed is True)
+                self._turns[session] = (
+                    turn_id if isinstance(turn_id, str) else None,
+                    egress_allowed is True,
+                    seq,
+                )
                 while len(self._turns) > MAX_SESSIONS:
                     self._turns.popitem(last=False)
                 if egress_allowed is not True:
@@ -628,7 +656,7 @@ class PredictiveSkillStager:
             entry = self._stages.pop(session, None)
         if entry is None:
             return fallback
-        if self.clock() - entry["ts"] > STAGE_TTL_SECONDS:
+        if entry.get("source_seq") != seq - 1 or self.clock() - entry["ts"] > STAGE_TTL_SECONDS:
             return fallback
         text = _coerce_bounded_text(user_message, MAX_SCANNED_CHARS)
         tokens = _tokens(text)
@@ -647,7 +675,14 @@ class PredictiveSkillStager:
             return fallback
         if top in by_name and entry["top_fit"] >= ZERO_RTT_MIN_FIT and top in shortlist:
             top_tokens = _tokens(f"{top} {by_name[top].get('description', '')}")
-            if tokens & (top_tokens | domain):
+            top_score = ranked[0][0] if ranked else 0.0
+            sole_rank_one = (
+                bool(ranked)
+                and top_score > 0.0
+                and ranked[0][2]["name"] == top
+                and sum(1 for score, _, _ in ranked if score == top_score) == 1
+            )
+            if sole_rank_one and len(tokens & (top_tokens | domain)) >= ZERO_RTT_MIN_SHARED_TOKENS:
                 self._count("zero_rtt_hits")
                 return "zero_rtt", top, None
         shortlist_tokens = set(domain)
