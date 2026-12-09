@@ -56,7 +56,7 @@ _CARD_RE = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
 _BEARER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(bearer\s+)[A-Za-z0-9._~+/-]{20,}=*")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(authorization[ \t]*[:=][ \t]*(?:(?:bearer|basic|token)[ \t]+)?)"
-    r"(?![<$%{*\[])([^\s\"'`,;()\[\]{}]{1,256})"
+    r"(?![<$%{*\[])([^\s\"'`,;()\[\]{}]+)"
 )
 
 

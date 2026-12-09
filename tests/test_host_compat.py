@@ -307,14 +307,18 @@ class HostRedactorTests(unittest.TestCase):
         egress_redaction.use_host_redactor(host_compat.host_redactor(Context()))
         bearer = "Bearer " + "a1B2c3D4" * 4
         spaced = "Bearer         " + "z9Y8x7W6" * 4
+        long_jwt = "a1B2c3D4e5" * 30  # 300 chars (> 256)
         text, reason = egress_redaction.redact_for_jev(
-            f"pw hunter2 header {bearer} wide {spaced} Authorization: Bearer short99"
+            f"pw hunter2 header {bearer} wide {spaced} "
+            f"Authorization: Bearer short99 Authorization: Bearer         {long_jwt}"
         )
         self.assertIsNone(reason)
         self.assertEqual(
             text,
-            "pw [host] header Bearer [redacted] wide Bearer         [redacted] Authorization: Bearer [redacted]",
+            "pw [host] header Bearer [redacted] wide Bearer         [redacted] "
+            "Authorization: Bearer [redacted] Authorization: Bearer         [redacted]",
         )
+        self.assertNotIn(long_jwt[-20:], text)
         self.assertTrue(calls and all(calls))
 
     def test_session_search_rerank_redacts_before_truncation_and_caps_scan_size(self):
@@ -339,9 +343,10 @@ class HostRedactorTests(unittest.TestCase):
         candidates = [{"session_id": "s1", "title": "alpha"}, {"session_id": "s2", "title": "beta"}]
         opaque = "fixture-" + "a1B2c3D4" * 3
         straddling = "x" * 1180 + " Bearer " + opaque
-        session_search_rerank.rerank_session_search(
+        selected = session_search_rerank.rerank_session_search(
             query=straddling, candidates=candidates, client=StubClient()
         )
+        self.assertEqual(selected["query_chars"], len(straddling))
         self.assertEqual(len(seen_states), 1)
         self.assertNotIn(opaque[:8], seen_states[0]["recall_question"])
         self.assertIn("Bearer [redacted]", seen_states[0]["recall_question"])
@@ -351,6 +356,7 @@ class HostRedactorTests(unittest.TestCase):
             query=oversized, candidates=candidates, client=StubClient()
         )
         self.assertEqual(out["fail_open_reason"], "request_too_large")
+        self.assertEqual(out["query_chars"], len(oversized))
         self.assertEqual(len(seen_states), 1)
 
     def test_context_without_usable_redact_text_keeps_fallback(self):

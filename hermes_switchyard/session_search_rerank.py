@@ -258,7 +258,7 @@ def fail_open_to_fts(
     """
     if retrieved_screen_enabled:
         candidates, _screen = screen_shortlist(candidates)
-    query_text = (query or "").strip()[:MAX_QUERY_CHARS]
+    query_text = (query or "").strip()
     if not candidates:
         return _empty_result(query=query_text, max_card_chars=max_card_chars)
     normalized = _normalize_candidates(candidates, max_card_chars=max_card_chars)
@@ -464,8 +464,7 @@ def _rerank_session_search(
     _require_public_data_ack(public_or_sanitized_data_ack)
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query must be a non-empty string")
-    raw_query = query.strip()
-    query_text = raw_query[:MAX_QUERY_CHARS]
+    query_text = query.strip()
     if type(max_card_chars) is not int or not 64 <= max_card_chars <= MAX_CARD_CHARS:
         raise ValueError(f"max_card_chars must be an integer between 64 and {MAX_CARD_CHARS}")
     thresholds = {
@@ -490,7 +489,7 @@ def _rerank_session_search(
             pick_match_message=pick_match_message,
         )
 
-    if len(raw_query) > MAX_QUERY_SCAN_CHARS:
+    if len(query_text) > MAX_QUERY_SCAN_CHARS:
         return fail_open_to_fts(
             candidates=normalized,
             query=query_text,
@@ -500,7 +499,7 @@ def _rerank_session_search(
             pick_match_message=pick_match_message,
         )
 
-    wire_query, redaction_failure = egress_redaction.redact_for_jev(raw_query)
+    wire_query, redaction_failure = egress_redaction.redact_for_jev(query_text)
     if wire_query is None:
         return fail_open_to_fts(
             candidates=normalized,
