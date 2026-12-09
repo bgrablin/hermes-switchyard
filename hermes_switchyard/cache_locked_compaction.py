@@ -98,9 +98,24 @@ def _text(message: dict[str, Any]) -> str:
     return ""
 
 
-def _block_id(role: str, text: str) -> str:
-    # The full text is hashed: two results sharing an 800-character head never share a score.
-    return hashlib.sha256(f"{role}\n{text}".encode("utf-8")).hexdigest()[:16]
+def _is_text_only(message: dict[str, Any]) -> bool:
+    """True only when content carries plain text (never images or non-text multimodal parts)."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return True
+    if isinstance(content, list):
+        return all(
+            isinstance(part, dict)
+            and part.get("type", "text") == "text"
+            and isinstance(part.get("text"), str)
+            for part in content
+        )
+    return False
+
+
+def _block_id(role: str, text: str, scope: str = "") -> str:
+    # Full text + session scope hashed: two sessions or identical 800-char heads never share a verdict.
+    return hashlib.sha256(f"{scope}\n{role}\n{text}".encode("utf-8")).hexdigest()[:16]
 
 
 def _head(text: str, limit: int) -> str:
@@ -250,9 +265,11 @@ class _SharedScorer:
                 "purpose": "Label completed conversation blocks for local context compaction.",
                 "blocks": [{"block": i, **block} for i, block in enumerate(blocks)],
             }
-            self.count("jev_calls")
             try:
                 with contextlib.closing(self.client_factory()) as client:
+                    if not self.enabled():
+                        return
+                    self.count("jev_calls")
                     with request_budget_scope(client, max_requests=1, deadline_seconds=JEV_DEADLINE_SECONDS):
                         response = client.decide(state, questions, public_or_sanitized_data_ack=True)
                 answers = response.get("answers") if isinstance(response, dict) else None
@@ -334,6 +351,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
         self._last_cache_tokens = 0
         # blocks_scored when a cold pass below the stock threshold last ran; retry only on new scores.
         self._cold_pass_scored = -1
+        self._session_scope = f"eng-{id(self)}-{self._shared.clock()}"
 
     # -- per-agent copies -------------------------------------------------
     def clone_for_agent(self) -> CacheLockedContextEngine:
@@ -389,7 +407,13 @@ class CacheLockedContextEngine(_ContextEngineBase):
             self._last_warm_ts, self._last_cache_tokens = None, cached
 
     def hard_ceiling(self) -> int:
-        return max(self.threshold_tokens, int(self.context_length * self.hard_ceiling_ratio))
+        reserve = max(
+            0,
+            _int(getattr(self, "output_reservation", 0) or getattr(self, "max_output_tokens", 0)),
+        )
+        usable = max(0, self.context_length - reserve) if reserve < self.context_length else self.context_length
+        ceiling = int(usable * self.hard_ceiling_ratio)
+        return max(self.threshold_tokens, min(usable, ceiling)) if usable > 0 else self.threshold_tokens
 
     def cache_phase(self) -> str:
         """``unknown`` before any response, else ``warm``, ``cold`` or ``lukewarm``.
@@ -476,6 +500,8 @@ class CacheLockedContextEngine(_ContextEngineBase):
 
     def on_session_start(self, session_id: str, **kwargs: Any) -> None:
         # Hermes 1.0 passes no clock source here; one is used only when a host or caller attaches it.
+        if isinstance(session_id, str) and session_id.strip():
+            self._session_scope = session_id.strip()
         source = kwargs.get("prompt_cache_window", kwargs.get("agent"))
         if source is not None:
             self.cache_clock_source = source
@@ -502,10 +528,16 @@ class CacheLockedContextEngine(_ContextEngineBase):
                     break
                 message = messages[index]
                 role = message.get("role")
-                text = _text(message)
-                if role not in ("user", "assistant", "tool") or not text.strip() or text.startswith(TOMBSTONE_PREFIX):
+                if role not in ("assistant", "tool"):
                     continue
-                block_id = _block_id(role, text)
+                if role == "assistant" and self._has_assistant_sidecar(message):
+                    continue
+                if not _is_text_only(message):
+                    continue
+                text = _text(message)
+                if not text.strip() or text.startswith(TOMBSTONE_PREFIX):
+                    continue
+                block_id = _block_id(role, text, self._session_scope)
                 if not shared.claim(block_id):
                     continue
                 block: dict[str, Any] = {"role": role}
@@ -567,9 +599,19 @@ class CacheLockedContextEngine(_ContextEngineBase):
                  focus_topic: str | None = None, force: bool = False,
                  memory_context: str = "", **kwargs: Any) -> list[dict[str, Any]]:
         tokens = current_tokens if current_tokens is not None else max(self.last_prompt_tokens, 0)
+        # Explicit /compress (force=True) runs directly on the untombstoned transcript so a
+        # focused summary never loses details to prior extractive tombstoning.
+        if force:
+            result = self._summarize(
+                messages, current_tokens=tokens, focus_topic=focus_topic, force=True,
+                memory_context=memory_context, **kwargs,
+            )
+            if result is None:
+                return messages
+            return self._compacted(result, "fallback_compactions", strip_persistence=True, count_pass=False)
         # The LLM summarizer is only for /compress or at or above the stock threshold (the hard
         # ceiling is never below it). A cold-cache pass below the threshold stays extractive.
-        summarizer_allowed = force or tokens >= self.threshold_tokens
+        summarizer_allowed = tokens >= self.threshold_tokens
         out = [dict(message) if isinstance(message, dict) else message for message in messages]
         names = _tool_names(out)
         tombstones = chars_saved = 0
@@ -580,10 +622,12 @@ class CacheLockedContextEngine(_ContextEngineBase):
                 continue
             if role == "assistant" and self._has_assistant_sidecar(message):
                 continue
+            if not _is_text_only(message):
+                continue
             text = _text(message)
             if not text.strip() or text.startswith(TOMBSTONE_PREFIX):
                 continue
-            score = self._shared.score(_block_id(role, text))
+            score = self._shared.score(_block_id(role, text, self._session_scope))
             if score is None or score[0] not in TOMBSTONE_KINDS or score[1] > 1:
                 continue
             label = _tool_name(message, names) if role == "tool" else "assistant"

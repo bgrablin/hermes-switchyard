@@ -250,6 +250,7 @@ class TurnScoringTests(RedactorMixin, unittest.TestCase):
         middle = [
             *tool_pair("c1", "terminal", "pytest output password=hunter2 FAILED test_a " + "x " * 600),
             {"role": "assistant", "content": "CONFIDENTIAL\nInternal roadmap notes."},
+            {"role": "assistant", "content": "Intermediate draft answer for review."},
             {"role": "user", "content": "Never touch the migrations folder."},
         ]
         messages = transcript(middle)
@@ -265,11 +266,12 @@ class TurnScoringTests(RedactorMixin, unittest.TestCase):
         sent = repr(state)
         self.assertNotIn("hunter2", sent)
         self.assertNotIn("Internal roadmap", sent)
+        self.assertNotIn("migrations folder", sent)
         self.assertNotIn("Head user request", sent)
         self.assertNotIn("Tail message", sent)
         self.assertNotIn("helpful agent", sent)
         roles = [block["role"] for block in state["blocks"]]
-        self.assertEqual(roles, ["tool", "user"])
+        self.assertEqual(roles, ["tool", "assistant"])
         self.assertEqual(state["blocks"][0]["tool_name"], "terminal")
         limit = 2 * clc.EXCERPT_HALF_CHARS + len(clc.EXCERPT_GAP)
         self.assertTrue(all(len(block["excerpt"]) <= limit for block in state["blocks"]))
@@ -363,13 +365,14 @@ class CompressTests(unittest.TestCase):
         self.messages = transcript(self.middle)
         self.engine = make_engine()
         self.engine.model = "fixture/model"
+        scope = self.engine._session_scope
         remember = self.engine._shared.remember
-        remember(clc._block_id("tool", self.diagnostic), ("superseded_diagnostic", 0))
-        remember(clc._block_id("tool", self.dead_end), ("failed_dead_end", 1))
-        remember(clc._block_id("assistant", self.superseded_text), ("superseded_diagnostic", 1))
-        remember(clc._block_id("user", "Do not change the public API. " * 20), ("superseded_diagnostic", 0))
-        remember(clc._block_id("tool", self.keep_tool), ("active_artifact_or_fix", 0))
-        remember(clc._block_id("tool", "moderately useful output\n" * 80), ("superseded_diagnostic", 2))
+        remember(clc._block_id("tool", self.diagnostic, scope), ("superseded_diagnostic", 0))
+        remember(clc._block_id("tool", self.dead_end, scope), ("failed_dead_end", 1))
+        remember(clc._block_id("assistant", self.superseded_text, scope), ("superseded_diagnostic", 1))
+        remember(clc._block_id("user", "Do not change the public API. " * 20, scope), ("superseded_diagnostic", 0))
+        remember(clc._block_id("tool", self.keep_tool, scope), ("active_artifact_or_fix", 0))
+        remember(clc._block_id("tool", "moderately useful output\n" * 80, scope), ("superseded_diagnostic", 2))
         self.fallback_calls: list = []
         patcher = mock.patch.object(self.engine, "_summarize", side_effect=self._summarize)
         patcher.start()
@@ -428,13 +431,16 @@ class CompressTests(unittest.TestCase):
         self.assertEqual(self.engine.compression_count, 1)
 
     def test_forced_compress_always_uses_builtin_compressor_and_strips_persistence_markers(self):
-        # Manual /compress (force=True) delegates even when focus_topic is None and tokens < threshold.
+        # Manual /compress (force=True) delegates directly on the untombstoned original transcript
+        # so focused summaries never lose details to prior extractive tombstoning.
         self.engine.compress(self.messages, current_tokens=60_000, force=True)
         self.assertEqual(len(self.fallback_calls), 1)
         self.assertTrue(self.fallback_calls[0][1]["force"])
+        self.assertEqual(self.fallback_calls[0][0], self.messages)
         self.engine.compress(self.messages, current_tokens=76_000, focus_topic="database", force=True)
         self.assertEqual(len(self.fallback_calls), 2)
         self.assertEqual(self.fallback_calls[1][1]["focus_topic"], "database")
+        self.assertEqual(self.fallback_calls[1][0], self.messages)
 
         # Extractive compaction strips _db_persisted on every row, clears stale row metadata on
         # tombstoned rows, and skips assistant rows with reasoning replay sidecars or tool_calls.
@@ -504,7 +510,10 @@ class ReviewRegressionTests(RedactorMixin, unittest.TestCase):
         engine._shared.count("blocks_scored")
         self.assertTrue(engine.should_compress(135_000))
         # A scored dead end is still reclaimed extractively below the threshold, with no LLM call.
-        engine._shared.remember(clc._block_id("tool", "unscored output\n" * 200), ("superseded_diagnostic", 0))
+        engine._shared.remember(
+            clc._block_id("tool", "unscored output\n" * 200, engine._session_scope),
+            ("superseded_diagnostic", 0),
+        )
         with mock.patch.object(engine, "_summarize", side_effect=AssertionError("LLM")):
             out = engine.compress(messages, current_tokens=135_000)
         self.assertTrue(out[5]["content"].startswith(clc.TOMBSTONE_PREFIX))
@@ -512,28 +521,67 @@ class ReviewRegressionTests(RedactorMixin, unittest.TestCase):
     def test_send_excerpts_default_false_sends_metadata_only_and_head_tail_when_enabled(self):
         long_output = "HEADMARK collecting tests\n" + "filler line of build output\n" * 300 + "FAILED tailmark_test"
         messages = transcript([*tool_pair("c1", "terminal", long_output),
+                               {"role": "assistant", "content": "Draft progress summary for debugging."},
                                {"role": "user", "content": "Keep the API stable."}])
         engine = make_engine()
         engine.on_turn_complete(messages)
         state = engine.clients[0].calls[0][0]
         sent = repr(state)
-        for fragment in ("HEADMARK", "tailmark", "filler", "Keep the API"):
+        for fragment in ("HEADMARK", "tailmark", "filler", "Draft progress", "Keep the API"):
             self.assertNotIn(fragment, sent)
-        tool_block, user_block = state["blocks"]
+        tool_block, assistant_block = state["blocks"]
         self.assertEqual(tool_block, {"block": 0, "role": "tool", "tool_name": "terminal",
                                       "char_count": len(long_output), "age_turns": 4, "has_error_marker": True})
-        self.assertEqual(set(user_block), {"block", "role", "char_count", "age_turns", "has_error_marker"})
+        self.assertEqual(set(assistant_block), {"block", "role", "char_count", "age_turns", "has_error_marker"})
 
         engine = make_engine(send_excerpts=True)
         engine.on_turn_complete(messages)
-        tool_block, user_block = engine.clients[0].calls[0][0]["blocks"]
+        tool_block, assistant_block = engine.clients[0].calls[0][0]["blocks"]
         excerpt = tool_block["excerpt"]
         head, tail = excerpt.split(clc.EXCERPT_GAP)
         self.assertTrue(head.startswith("HEADMARK"))
         self.assertTrue(tail.endswith("FAILED tailmark_test"))  # the failure at the end stays visible
         self.assertLessEqual(len(head), clc.EXCERPT_HALF_CHARS)
         self.assertLessEqual(len(tail), clc.EXCERPT_HALF_CHARS)
-        self.assertEqual(user_block["excerpt"], "Keep the API stable.")
+        self.assertEqual(assistant_block["excerpt"], "Draft progress summary for debugging.")
+
+    def test_session_scoped_scores_multimodal_guard_output_reserve_and_post_client_consent(self):
+        # Cross-session score isolation & multimodal non-text protection (A12).
+        engine_a = self.sized()
+        engine_a.on_session_start("session-a")
+        engine_b = engine_a.clone_for_agent()
+        engine_b.on_session_start("session-b")
+        body = "diagnostic output\n" * 120
+        engine_a._shared.remember(clc._block_id("tool", body, engine_a._session_scope), ("superseded_diagnostic", 0))
+        img_tool = {"role": "tool", "tool_call_id": "c2", "content": [
+            {"type": "text", "text": body}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        ]}
+        msgs = transcript([*tool_pair("c1", "terminal", body), img_tool])
+        out_b = engine_b.compress(msgs, current_tokens=135_000)
+        self.assertIs(out_b, msgs, "session A's verdict must never apply to session B")
+        out_a = engine_a.compress(msgs, current_tokens=135_000)
+        self.assertTrue(out_a[5]["content"].startswith(clc.TOMBSTONE_PREFIX))
+        self.assertIsInstance(out_a[6]["content"], list, "multimodal tool output must never be tombstoned")
+
+        # Hard ceiling respects output reservation when present (A14).
+        engine_a.context_length, engine_a.threshold_tokens, engine_a.output_reservation = 128_000, 72_000, 32_000
+        self.assertEqual(engine_a.hard_ceiling(), int(96_000 * clc.HARD_CEILING_RATIO))
+
+        # Consent revoked during client construction prevents client.decide() (A6).
+        consent = {"on": True}
+        created = []
+
+        def revoking_factory():
+            consent["on"] = False
+            c = StubClient()
+            created.append(c)
+            return c
+
+        rev = clc.CacheLockedContextEngine(revoking_factory, enabled=lambda: consent["on"], service=InlineService())
+        rev.on_turn_complete(transcript(tool_pair("c1", "terminal", body)))
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].calls, [])
+        self.assertTrue(created[0].closed)
 
     def test_host_cache_clock_overrides_the_local_estimate(self):
         engine = self.sized()
