@@ -56,7 +56,9 @@ from .trivial_turn import is_effort_trivial_turn
 
 DEFAULT_EFFORT = "medium"
 DEFAULT_ADAPTIVE_REASONING_EFFORT = True
+# Route defaults for the Jev decision budget: direct TypeSafe (and an unknown client), and OpenRouter.
 DEFAULT_ADAPTIVE_REASONING_DEADLINE_SECONDS = 0.4
+OPENROUTER_ADAPTIVE_REASONING_DEADLINE_SECONDS = 0.7
 MIN_ADAPTIVE_REASONING_DEADLINE_SECONDS = 0.1
 MAX_ADAPTIVE_REASONING_DEADLINE_SECONDS = 1.5
 DEFAULT_EXCLUDE_MODELS: tuple[str, ...] = ("typesafe/jev-router*",)
@@ -64,13 +66,31 @@ _TIMEOUT_REASON = "kept_requested_on_jev_timeout"
 # Idle Jev clients kept per controller, and decisions allowed in flight at one time.
 _POOL_MAX_IDLE_CLIENTS = 4
 _MAX_DECISION_THREADS = 8
+# Warm prompt cache: a prefix this large is worth keeping, for as long as the provider keeps it.
+WARM_CACHE_LATCH_TOKENS = 16_000
+WARM_CACHE_TTL_SECONDS = 3600.0
+WARM_CACHE_LATCHED_REASON = "warm_cache_latched"
+LOCAL_HIGH_EFFORT_REASON = "kept_requested_local_high_effort"
 
 
-def normalize_deadline_seconds(value: Any) -> float:
-    """Return the Jev decision budget in seconds: 0.1 to 1.5; an invalid value gives 0.4."""
+def normalize_deadline_seconds(value: Any) -> float | None:
+    """Return the configured Jev decision budget, 0.1 to 1.5 seconds.
+
+    0, None, or an invalid value returns None: the route default applies
+    (``route_deadline_seconds``).
+    """
     if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-        return DEFAULT_ADAPTIVE_REASONING_DEADLINE_SECONDS
+        return None
     return float(min(max(value, MIN_ADAPTIVE_REASONING_DEADLINE_SECONDS), MAX_ADAPTIVE_REASONING_DEADLINE_SECONDS))
+
+
+def route_deadline_seconds(endpoint: Any) -> float:
+    """Default decision budget for a Jev endpoint: 0.7 s on OpenRouter, else 0.4 s."""
+    if endpoint == DEFAULT_ENDPOINT:
+        return OPENROUTER_ADAPTIVE_REASONING_DEADLINE_SECONDS
+    return DEFAULT_ADAPTIVE_REASONING_DEADLINE_SECONDS
+
+
 MAX_TASK_CHARS = 1_200
 MAX_TOOL_OUTCOMES = 6
 MAX_OUTCOME_CHARS = 160
@@ -375,6 +395,114 @@ def local_trivial_request(value: Any) -> bool:
     if not is_effort_trivial_turn(text):
         return False
     return not ("```" in text or _URL_RE.search(text) or _FILE_PATH_RE.search(text))
+
+
+# Local-only signals of an unmistakably high-effort coding turn. Never sent.
+_TRACEBACK_RE = re.compile(r"^Traceback \(most recent call last\):", re.MULTILINE)
+_STACK_FRAME_RE = re.compile(
+    r'^[ \t]*(?:File "[^"\n]+", line \d+|at [\w$.<>]+\([^()\n]*:\d+(?::\d+)?\))', re.MULTILINE
+)
+_DIFF_RE = re.compile(r"^(?:diff --git |@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)", re.MULTILINE)
+_FENCED_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+_DEBUG_CUE = re.compile(
+    r"\b(?:debug\w*|bugs?|fix|error|exception|crash\w*|fail(?:s|ed|ing|ure)?|broken|regression)\b",
+    re.IGNORECASE,
+)
+_REFACTOR_RE = re.compile(r"\brefactor\w*\b", re.IGNORECASE)
+_REFACTOR_PATH_RE = re.compile(
+    r"(?:[~.]*/*)?(?:[\w.-]+/)*[\w-]+\."
+    r"(?:py|js|ts|tsx|jsx|go|rs|java|rb|sh|md|json|ya?ml|toml|txt|cfg|ini|c|h|cpp|cs|php|sql|html|css)\b",
+    re.IGNORECASE,
+)
+_MULTI_FILE_REFACTOR = re.compile(
+    r"\brefactor\w*\b[^\n]{0,120}\b(?:across|multiple|several|all|every)\s+(?:the\s+)?(?:files|modules|packages|services)\b"
+    r"|\bmulti-file\s+refactor",
+    re.IGNORECASE,
+)
+_ROOT_CAUSE = re.compile(
+    r"\b(?:find|identify|diagnose|investigate|track\s+down|debug)\b[^\n]{0,80}\broot[- ]cause\b"
+    r"|\broot[- ]cause\s+(?:analysis|investigation|diagnosis|debugging)\b",
+    re.IGNORECASE,
+)
+_HIGH_EFFORT_MIN_FENCE_LINES = 5
+
+
+def local_high_effort_request(value: Any) -> bool:
+    """True when a clean user message is unmistakably high-effort coding or debugging work.
+
+    High precision only: a traceback or two stack frames, a unified diff, a fenced block of at
+    least five code lines with a debugging cue, a refactor across several files, or an explicit
+    root-cause investigation. A short single-line question never matches the cue rules, so
+    lookups and quick explanations still reach Jev.
+    """
+    text = _clean_user_text(value)
+    if text is None or not text.strip():
+        return False
+    text = text[:MAX_SCANNED_TASK_CHARS]
+    if _TRACEBACK_RE.search(text) or len(_STACK_FRAME_RE.findall(text)) >= 2 or _DIFF_RE.search(text):
+        return True
+    blocks = _FENCED_BLOCK_RE.findall(text) if "```" in text else ()
+    if (
+        blocks
+        and any(
+            sum(1 for line in block.splitlines() if line.strip()) >= _HIGH_EFFORT_MIN_FENCE_LINES
+            for block in blocks
+        )
+        and _DEBUG_CUE.search(_FENCED_BLOCK_RE.sub(" ", text))
+    ):
+        return True
+    body = text.strip()
+    if "\n" not in body and body.endswith("?"):
+        return False
+    refactor_files = False
+    if _REFACTOR_RE.search(body):
+        paths = {match.group(0).lower().lstrip("./") for match in _REFACTOR_PATH_RE.finditer(body)}
+        refactor_files = len(paths) >= 2
+    return bool(refactor_files or _MULTI_FILE_REFACTOR.search(body) or _ROOT_CAUSE.search(body))
+
+
+def _text_chars(value: Any) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return sum(
+            len(part) if isinstance(part, str)
+            else len(part["text"]) if isinstance(part, Mapping) and isinstance(part.get("text"), str)
+            else 0
+            for part in value
+        )
+    return 0
+
+
+def warm_prefix_estimate(request: Mapping[str, Any]) -> bool:
+    """True when *request* replays an earlier assistant turn and its cached prefix is ~16k+ tokens.
+
+    A conservative stand-in for observed cache-read tokens: about four characters per token,
+    counting the system prompt and replayed message text through the last assistant turn
+    (excluding uncached trailing user/tool messages and tool schemas).
+    """
+    sys_chars = 0
+    for key in ("system", "instructions"):
+        value = request.get(key)
+        for item in value if isinstance(value, list) else (value,):
+            if isinstance(item, Mapping):
+                sys_chars += _text_chars(item["content"] if "content" in item else [item])
+            else:
+                sys_chars += _text_chars(item)
+    running = 0
+    replayed = 0
+    prior = False
+    for key in ("messages", "input"):
+        value = request.get(key)
+        for item in value if isinstance(value, list) else (value,):
+            if isinstance(item, Mapping):
+                running += _text_chars(item["content"] if "content" in item else [item])
+                if item.get("role") == "assistant" or item.get("type") == "function_call":
+                    prior = True
+                    replayed = running
+            else:
+                running += _text_chars(item)
+    return prior and (sys_chars + replayed) >= WARM_CACHE_LATCH_TOKENS * 4
 
 
 def _closed_shape(shape: Mapping[str, Any]) -> dict[str, Any]:
@@ -690,6 +818,7 @@ _EFFORT_TOKEN = r"(?:none|minimal|low|medium|high|xhigh|max|ultra)"
 _EFFORT_PATH = rf"{_EFFORT_TOKEN}(?:→{_EFFORT_TOKEN})*"
 _KEPT_WHY = (
     r"(?:consequential request|after a tool failure|after a write|change request|"
+    r"high-effort request|warm prompt cache|"
     r"low cloud confidence|cloud unavailable|invalid cloud answer|cloud over \d+ ms budget|"
     r"cloud over budget|cloud decision)"
 )
@@ -1368,6 +1497,8 @@ def _kept_label(receipt: Mapping[str, Any]) -> str:
         _AFTER_WRITE_REASON: "after a write",
         _METADATA_CHANGE_REASON: "change request",
         _LOW_CONFIDENCE_REASON: "low cloud confidence",
+        LOCAL_HIGH_EFFORT_REASON: "high-effort request",
+        WARM_CACHE_LATCHED_REASON: "warm prompt cache",
         "kept_requested_on_jev_failure": "cloud unavailable",
         "invalid_choice": "invalid cloud answer",
     }
@@ -1386,6 +1517,8 @@ def _human_reason(reason_code: Any) -> str:
         "jev_selected": "cloud decision",
         "jev_step_selected": "cloud step decision",
         LOCAL_TRIVIAL_REASON: "local decision",
+        LOCAL_HIGH_EFFORT_REASON: "high-effort request (local)",
+        WARM_CACHE_LATCHED_REASON: "held for warm prompt cache",
         "cached": "reused earlier decision",
         "cached_unchanged": "reused earlier decision",
         "pinned": "pinned (your level)",
@@ -1569,6 +1702,14 @@ class _SessionEffortState:
         "saved",
         "lowered_measured",
         "lowered_unmeasured",
+        "last_sent",
+        "turn_raise",
+        "warm_effort",
+        "warm_prefix",
+        "warm_at",
+        "warm_route",
+        "warm_gen",
+        "warm_holds",
     )
 
     def __init__(self, mode: str) -> None:
@@ -1608,7 +1749,7 @@ class _SessionEffortState:
         self.raised = 0
         self.passed = 0  # requests the plugin did not adapt (pinned, excluded, no room, ...)
         self.cached_reuses = 0
-        self.local_decisions = 0  # local_trivial decisions (no Jev call)
+        self.local_decisions = 0  # local_trivial and local_high_effort decisions (no Jev call)
         self.choice_local = False  # the turn's cached choice came from the local bypass
         self.jev_latencies: deque[float] = deque(maxlen=512)
         # "model|level" -> measured (reasoning, output) tokens for requests sent at the user's level.
@@ -1616,6 +1757,16 @@ class _SessionEffortState:
         self.saved: dict[str, int] = {}  # metric -> estimated tokens saved in this session
         self.lowered_measured = 0
         self.lowered_unmeasured = 0
+        self.last_sent: str | None = None  # last effort sent in the current cache window
+        self.turn_raise: str | None = None  # allow_raise level kept for the rest of the turn
+        # Warm-cache latch: the held wire effort, warm-prefix evidence, the last request time
+        # (monotonic), and the route the cache belongs to.
+        self.warm_effort: str | None = None
+        self.warm_prefix = False
+        self.warm_at: float | None = None
+        self.warm_route: tuple[str, ...] | None = None
+        self.warm_gen = 0
+        self.warm_holds = 0
         self.last_choice: dict[str, Any] = {
             "effort": None,
             "reason_code": "no_request_yet",
@@ -1688,7 +1839,7 @@ class ReasoningEffortController:
         default_effort: str = DEFAULT_EFFORT,
         client_factory: Callable[[], Any] | None = None,
         public_or_sanitized_data_ack: bool = True,
-        deadline_seconds: float = DEFAULT_ADAPTIVE_REASONING_DEADLINE_SECONDS,
+        deadline_seconds: float | None = None,
         allowed_efforts: Sequence[str] | None = None,
         mode: str = DEFAULT_EFFORT_MODE,
         exclude_models: Any = None,
@@ -1707,7 +1858,8 @@ class ReasoningEffortController:
         self.default_effort = normalize_effort(default_effort)
         self.client_factory = client_factory
         self.public_or_sanitized_data_ack = public_or_sanitized_data_ack is True
-        self.deadline_seconds = normalize_deadline_seconds(deadline_seconds)
+        # None: the route default (0.7 s on OpenRouter, 0.4 s otherwise); see deadline_seconds.
+        self.deadline_setting = normalize_deadline_seconds(deadline_seconds)
         # Live route identity (no raw credential); a change replaces the pooled Jev clients.
         self.client_identity = client_identity
         self._capabilities = (
@@ -1762,6 +1914,22 @@ class ReasoningEffortController:
         # request's usage (prompt-cache tokens) and is written when it arrives or is evicted.
         self.defer_records_for_usage = False
 
+    @property
+    def deadline_seconds(self) -> float:
+        """The Jev decision budget: the configured value, else the route default.
+
+        Resolved from ``client_identity`` when unset (0.7 s OpenRouter, 0.4 s direct TypeSafe);
+        without a known endpoint (for example, a test double), uses the 0.4 s default.
+        """
+        if self.deadline_setting is not None:
+            return self.deadline_setting
+        try:
+            identity = self.client_identity() if self.client_identity is not None else None
+            endpoint = identity.get("endpoint") if isinstance(identity, Mapping) else None
+        except Exception:  # noqa: BLE001 -- an unknown route keeps the shorter default
+            endpoint = None
+        return route_deadline_seconds(endpoint)
+
     # -- current-turn capture --------------------------------------------------
 
     @staticmethod
@@ -1806,6 +1974,11 @@ class ReasoningEffortController:
             capture = {"token": self._capture_seq, "excerpt": excerpt, "scan_reason": scan_reason}
             if scan_reason is None and local_trivial_request(user_message):
                 capture["trivial"] = True
+            elif local_high_effort_request(user_message):
+                capture["high_effort"] = True
+            clean_text = _clean_user_text(user_message)
+            if clean_text and _LOCAL_HIGH_STAKES.search(clean_text[:MAX_SCANNED_TASK_CHARS]):
+                capture["high_stakes"] = True
             if metadata is not None:
                 capture["metadata"] = metadata
                 capture["turn_index"] = count
@@ -1992,12 +2165,32 @@ class ReasoningEffortController:
         """Set *mode* on *state*; the caller holds ``state.lock``."""
         state.mode = mode
         state.mode_seq = seq
+        ReasoningEffortController._release_latches(state, clear_turn_raise=True)
         if mode == "auto":
             # Re-baseline at the next request so the current level becomes the cap.
             state.baseline = None
             state.choice_effort = None
             state.choice_cap = None
         state.dirty = True
+
+    @staticmethod
+    def _release_latches(
+        state: _SessionEffortState, *, cache_expired: bool = False, clear_turn_raise: bool = False
+    ) -> None:
+        """Release the warm-cache latch (and optionally turn raise); the caller holds ``state.lock``.
+
+        The warm-prefix evidence survives a /reasoning or mode change (the cache is still warm),
+        so the next decision is latched again; it is dropped when the cache expired or the
+        route changed. ``turn_raise`` survives mid-turn route/model changes and cache expiry,
+        and clears on turn boundaries, mode changes, or /reasoning cap changes.
+        """
+        state.warm_effort = None
+        state.last_sent = None
+        if clear_turn_raise:
+            state.turn_raise = None
+        if cache_expired:
+            state.warm_prefix = False
+            state.warm_gen += 1
 
     def record_tool_outcome(
         self,
@@ -2035,6 +2228,11 @@ class ReasoningEffortController:
         api_request_id = payload.pop("_api_request_id", None)
         _LAST_RECEIPT = dict(payload)
         state.last_choice = dict(payload)
+        if (
+            payload.get("effort") in ALLOWED_EFFORTS
+            and payload.get("reason_code") not in {"disabled", "excluded_model", "unsupported_route"}
+        ):
+            state.last_sent = payload["effort"]
         latency = _finite_or_none(payload.get("jev_latency_ms")) if payload.get("jev_called") else None
         state.recent.append({
             "cap": payload.get("cap") or payload.get("requested_effort"),
@@ -2046,7 +2244,7 @@ class ReasoningEffortController:
         deferred = False
         if not state.delegated:
             self._note_turn_receipt(payload, latency)
-            deferred = self._note_request_usage(payload, api_request_id)
+            deferred = self._note_request_usage(payload, api_request_id, warm_gen=state.warm_gen)
         if not deferred:
             self._write_record(payload)
         return payload
@@ -2068,8 +2266,10 @@ class ReasoningEffortController:
             state.jev_latencies.append(latency)
         if payload.get("status") == "cached":
             state.cached_reuses += 1
-        if payload.get("reason_code") == LOCAL_TRIVIAL_REASON:
+        if payload.get("reason_code") in (LOCAL_TRIVIAL_REASON, LOCAL_HIGH_EFFORT_REASON):
             state.local_decisions += 1
+        if payload.get("reason_code") == WARM_CACHE_LATCHED_REASON:
+            state.warm_holds += 1
         requested, sent = payload.get("requested_effort"), payload.get("effort")
         if payload.get("reason_code") in _PASS_REASONS or requested not in ALLOWED_EFFORTS or sent not in ALLOWED_EFFORTS:
             state.passed += 1
@@ -2134,7 +2334,7 @@ class ReasoningEffortController:
                 entry["jev_ms"] += latency
             if receipt.get("status") == "cached":
                 entry["cached"] += 1
-            if receipt.get("reason_code") == LOCAL_TRIVIAL_REASON:
+            if receipt.get("reason_code") in (LOCAL_TRIVIAL_REASON, LOCAL_HIGH_EFFORT_REASON, WARM_CACHE_LATCHED_REASON):
                 entry["local"] += 1
             if receipt.get("scan_reason") == METADATA_ONLY_REASON:
                 entry["metadata_only"] = True
@@ -2227,7 +2427,9 @@ class ReasoningEffortController:
 
     # -- measured usage (post_api_request) --------------------------------------
 
-    def _note_request_usage(self, receipt: Mapping[str, Any], api_request_id: Any) -> bool:
+    def _note_request_usage(
+        self, receipt: Mapping[str, Any], api_request_id: Any, *, warm_gen: int | None = None
+    ) -> bool:
         """Remember the effort sent for one foreground request until its usage arrives.
 
         Returns True when the decision record is held for that usage. Off-turn requests
@@ -2267,6 +2469,7 @@ class ReasoningEffortController:
                 "model": str(receipt.get("model") or "").strip().lower(),
                 "requested": requested,
                 "sent": sent,
+                "warm_gen": warm_gen,
                 **({"record": record_copy} if record_copy is not None else {}),
             }
             self._request_usage.move_to_end(request_id)
@@ -2317,22 +2520,24 @@ class ReasoningEffortController:
             pending = self._request_usage.pop(request_id, None)
         if pending is None:
             return
+        cache_tokens = _cache_usage(usage)
         if "record" in pending:
             record = pending["record"]
-            for field, keys in _CACHE_USAGE_FIELDS.items():
-                for key in keys:
-                    count = _token_count(usage.get(key)) if isinstance(usage, Mapping) else None
-                    if count is not None:
-                        record[field] = count
-                        break
+            record.update(cache_tokens)
             self._write_record(record)
         if not isinstance(usage, Mapping):
             return
+        state = self._sessions.get(str(pending["session"])) if pending.get("session") else None
+        if state is not None and sum(cache_tokens.values()) >= WARM_CACHE_LATCH_TOKENS:
+            # A cached (read or just written) prefix this large is warm: hold the effort level,
+            # unless the session already switched routes/models or reset its cache window.
+            with state.lock:
+                if pending.get("warm_gen") in (None, state.warm_gen):
+                    state.warm_prefix = True
         reasoning = _token_count(usage.get("reasoning_tokens"))
         output = _token_count(usage.get("output_tokens"))
         if reasoning is None and output is None:
             return
-        state = self._sessions.get(str(pending["session"])) if pending.get("session") else None
         if state is None:
             return
         key = f"{pending['model']}|{pending['requested']}"
@@ -2434,6 +2639,11 @@ class ReasoningEffortController:
             return {**base, "session_id": session_id, "known": False}
         with state.lock:
             last = state.last_choice
+            warm_hold = (
+                None
+                if state.warm_at is not None and time.monotonic() - state.warm_at > WARM_CACHE_TTL_SECONDS
+                else state.warm_effort
+            )
             return {
                 **base,
                 "session_id": session_id,
@@ -2445,6 +2655,7 @@ class ReasoningEffortController:
                 "last_reason": last.get("reason_code"),
                 "jev_calls": state.jev_calls,
                 "requests": state.requests,
+                "warm_cache_hold": warm_hold,
                 "recent": [dict(item) for item in state.recent],
                 "summary": self._session_summary(state),
             }
@@ -2466,6 +2677,7 @@ class ReasoningEffortController:
             "jev_p95_ms": _nearest_rank(latencies, 0.95),
             "cached_reuses": state.cached_reuses,
             "local_decisions": state.local_decisions,
+            "warm_cache_holds": state.warm_holds,
             "tokens_saved_est": measured or None,
             "lowered_measured": state.lowered_measured,
             "lowered_unmeasured": state.lowered_unmeasured,
@@ -2631,6 +2843,7 @@ class ReasoningEffortController:
         )
         lines.append(f"  local decisions: {summary['local_decisions']}")
         lines.append(f"  cached reuses: {summary['cached_reuses']}")
+        lines.append(f"  warm-cache holds: {summary['warm_cache_holds']}")
         saved = summary.get("tokens_saved_est")
         if not saved:
             lines.append("  estimated tokens saved: unknown (no measured baseline yet)")
@@ -2661,6 +2874,7 @@ class ReasoningEffortController:
                 f"({_human_reason(status.get('last_reason'))})"
             )
             lines.append(f"  model: {status.get('model')}")
+            lines.append(f"  warm-cache hold: {status.get('warm_cache_hold') or 'none'}")
             lines.append(f"  requests: {status.get('requests')}, cloud decisions: {status.get('jev_calls')}")
             recent = list(status.get("recent") or [])
             if recent:
@@ -2785,7 +2999,10 @@ class ReasoningEffortController:
 
             # Turn boundary: stored outcomes and step state belong to the previous turn.
             turn_key = _turn_key(turn_id)
-            if turn_key is not None and turn_key != state.last_turn_id:
+            if turn_key is None:
+                # Without a turn_id we cannot detect turn boundaries; never carry a sticky raise.
+                state.turn_raise = None
+            elif turn_key != state.last_turn_id:
                 if state.last_turn_id is not None:
                     state.outcomes = []
                     state.stuck = False
@@ -2796,13 +3013,24 @@ class ReasoningEffortController:
             closed = self._close_round(state)
 
             model_key = str(model or "").strip().lower() or None
-            if state.baseline is None or model_key != state.model or requested != state.baseline:
+            cap_changed = state.baseline is not None and requested != state.baseline
+            if state.baseline is None or model_key != state.model or cap_changed:
                 # A first request, a model switch or fallback, or a /reasoning change on the same
                 # model: the request's level is the new cap. The mode stays as it is; only
                 # /switchyard effort pin pins the session.
                 state.baseline = requested
                 state.model = model_key
                 state.dirty = True
+                self._release_latches(state, clear_turn_raise=cap_changed)
+            # The provider's prompt cache belongs to one route and expires after an idle hour.
+            now = time.monotonic()
+            route = tuple(str(item or "").strip().lower() for item in (provider, model, api_mode, base_url))
+            if route != state.warm_route or (
+                state.warm_at is not None and now - state.warm_at > WARM_CACHE_TTL_SECONDS
+            ):
+                self._release_latches(state, cache_expired=True)
+            state.warm_route = route
+            state.warm_at = now
             base["mode"] = state.mode
 
             if requested == "none":
@@ -2848,6 +3076,15 @@ class ReasoningEffortController:
                 # Host sent a level outside the route ladder after clamp — preserve.
                 return self._unchanged(state, reason="no_room", requested=requested, base=base)
             cap_index = ladder.index(requested_wire)
+            if self.allow_raise and state.turn_raise in ladder and ladder.index(state.turn_raise) > cap_index:
+                # A raise after a failed tool holds for the rest of the turn: no mid-turn drop.
+                base["cap"] = state.turn_raise
+                return self._finish_request(
+                    raw_request, {**base, "status": "cached", "reason_code": "cached"}, state, None,
+                    effort=state.turn_raise, requested=requested, jev_called=False,
+                    provider=provider, model=model, api_mode=api_mode,
+                    base_url=base_url, capabilities=caps,
+                )
             if self.allow_raise and state.stuck and cap_index + 1 < len(ladder):
                 cap_index += 1
             candidates = ladder[: cap_index + 1]
@@ -2882,6 +3119,48 @@ class ReasoningEffortController:
             jev_called = False
             capture = self._captured_task(session_id=session_id, task_id=task_id, turn_id=turn_id)
             token = capture.get("token") if capture is not None else None
+            high_effort = capture is not None and capture.get("high_effort") is True
+            high_stakes = capture is not None and capture.get("high_stakes") is True
+            scan_blocked = capture is not None and bool(capture.get("scan_reason"))
+            warm_held = self._hold_warm_level(state, raw_request, ladder, requested_wire)
+            if warm_held and not (state.stuck and cap != requested_wire):
+                # Warm cache: send the held level with no Jev call. Only a failed tool,
+                # local high-effort/high-stakes turn, or scan-blocked turn moves it, and
+                # only monotonically up to the cap. A raise above the cap goes to Jev.
+                escalate = None
+                if state.warm_effort != requested_wire:
+                    if state.stuck:
+                        escalate = _TOOL_FAILED_REASON
+                    elif high_effort:
+                        escalate = LOCAL_HIGH_EFFORT_REASON
+                    elif high_stakes:
+                        escalate = _HIGH_STAKES_REASON
+                    elif scan_blocked:
+                        escalate = _RESTRICTED_REASON
+                    if escalate is not None:
+                        state.warm_effort = requested_wire
+                effort = state.warm_effort
+                state.dirty = False
+                state.choice_cap = cap
+                state.choice_token = token
+                state.choice_effort = effort
+                state.choice_local = False
+                state.step_choice = None
+                state.turn_stakes = None
+                receipt = {
+                    **base,
+                    "status": "selected" if escalate else "latched",
+                    "reason_code": escalate or WARM_CACHE_LATCHED_REASON,
+                }
+                return self._finish_request(
+                    raw_request, receipt, state, capture,
+                    effort=effort, requested=requested, jev_called=False,
+                    provider=provider, model=model, api_mode=api_mode,
+                    base_url=base_url, capabilities=caps,
+                )
+            if warm_held and state.warm_effort in candidates:
+                # Never offer levels below the held warm effort while checking a failed-tool raise.
+                candidates = candidates[candidates.index(state.warm_effort) :]
             stale_choice = state.choice_effort is not None and state.choice_effort not in candidates
             # A local choice holds only until a tool runs: then the turn is no longer trivial.
             local_expired = state.choice_local and closed is not None
@@ -2909,6 +3188,23 @@ class ReasoningEffortController:
                     return self._finish_request(
                         raw_request, receipt, state, capture,
                         effort=effort, requested=requested, jev_called=False,
+                        provider=provider, model=model, api_mode=api_mode,
+                        base_url=base_url, capabilities=caps,
+                    )
+                if high_effort and not scan_blocked and not (state.stuck and cap != requested_wire):
+                    # Unmistakable coding or debugging work keeps the cap: no Jev call, no wait.
+                    # Only an allowed raise above the cap after a failed tool still asks Jev.
+                    state.dirty = False
+                    state.choice_cap = cap
+                    state.choice_token = token
+                    state.choice_effort = cap
+                    state.turn_stakes = None
+                    state.rounds_since_ask = 0
+                    state.turn_decisions.append(cap)
+                    receipt = {**base, "status": "selected", "reason_code": LOCAL_HIGH_EFFORT_REASON}
+                    return self._finish_request(
+                        raw_request, receipt, state, capture,
+                        effort=cap, requested=requested, jev_called=False,
                         provider=provider, model=model, api_mode=api_mode,
                         base_url=base_url, capabilities=caps,
                     )
@@ -3042,6 +3338,12 @@ class ReasoningEffortController:
         )
         if capture is not None and capture.get("metadata") is not None:
             receipt["scan_reason"] = METADATA_ONLY_REASON
+        if (
+            self.allow_raise
+            and _turn_key(receipt.get("turn_id")) is not None
+            and HERMES_REASONING_EFFORTS.index(effort) > HERMES_REASONING_EFFORTS.index(requested)
+        ):
+            state.turn_raise = effort
         modified = apply_effort_to_request(
             raw_request,
             effort,
@@ -3081,6 +3383,34 @@ class ReasoningEffortController:
         state.step_asks = 0
         state.rounds_since_ask = 0
         state.turn_decisions = []
+        state.turn_raise = None
+
+    @staticmethod
+    def _hold_warm_level(
+        state: _SessionEffortState, request: Mapping[str, Any], ladder: Sequence[str], requested_wire: str
+    ) -> bool:
+        """Engage or raise the warm-cache latch; True while it holds. The caller holds ``state.lock``.
+
+        Warm evidence is observed cache tokens (``record_request_usage``) or, once an earlier turn
+        is replayed, ``warm_prefix_estimate``. The held level starts at the last level sent in
+        this cache window and only rises, never above the user's level.
+        """
+        last_wire = (
+            _clamp_to_supported(state.last_sent, ladder)
+            if state.last_sent in ALLOWED_EFFORTS
+            else None
+        )
+        if last_wire not in ladder:
+            return state.warm_effort in ladder
+        if state.warm_effort is None and not state.warm_prefix and warm_prefix_estimate(request):
+            state.warm_prefix = True
+        if state.warm_effort is None and not state.warm_prefix:
+            return False
+        held = min(ladder.index(last_wire), ladder.index(requested_wire))
+        if state.warm_effort in ladder:
+            held = max(held, ladder.index(state.warm_effort))
+        state.warm_effort = ladder[held]
+        return True
 
     @staticmethod
     def _close_round(state: _SessionEffortState) -> dict[str, Any] | None:
@@ -3356,6 +3686,20 @@ _CACHE_USAGE_FIELDS = {
     "cache_read_input_tokens": ("cache_read_tokens", "cache_read_input_tokens"),
     "cache_creation_input_tokens": ("cache_write_tokens", "cache_creation_input_tokens"),
 }
+
+
+def _cache_usage(usage: Any) -> dict[str, int]:
+    """Prompt-cache read and write token counts from main-model usage; absent fields stay absent."""
+    result: dict[str, int] = {}
+    if not isinstance(usage, Mapping):
+        return result
+    for field, keys in _CACHE_USAGE_FIELDS.items():
+        for key in keys:
+            count = _token_count(usage.get(key))
+            if count is not None:
+                result[field] = count
+                break
+    return result
 
 
 def _jev_accounting(choice: Mapping[str, Any]) -> dict[str, Any]:
@@ -3676,7 +4020,7 @@ def register_reasoning_effort_adapter(
     default_effort: str = DEFAULT_EFFORT,
     client_factory: Callable[[], Any] | None = None,
     public_or_sanitized_data_ack: bool = True,
-    deadline_seconds: float = DEFAULT_ADAPTIVE_REASONING_DEADLINE_SECONDS,
+    deadline_seconds: float | None = None,
     mode: str = DEFAULT_EFFORT_MODE,
     exclude_models: Any = None,
     allow_raise: Any = False,

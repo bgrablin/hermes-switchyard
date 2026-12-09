@@ -55,11 +55,11 @@ API keys are **not** stored in `config.yaml`. Save `TYPESAFE_API_KEY` or `OPENRO
 | `adaptive_reasoning_effort` | `false` | Opt-in master switch. When `false` (default), registers no `llm_request` middleware and sends no message text to Jev. |
 | `adaptive_reasoning_effort_mode` | `auto` | Starting mode for new sessions when adaptive effort is enabled. `auto` may lower effort; `pinned` always sends your level. Change the current session with `/switchyard effort auto` or `/switchyard effort pin`. |
 | `adaptive_reasoning_effort_exclude_models` | `["typesafe/jev-router*"]` | Model name patterns (case-insensitive wildcards such as `"typesafe/jev-router*"`, `"*astra*"`) the feature never touches and never calls Jev for. Setting an explicit list (including `[]` to include every model) replaces the default. |
-| `adaptive_reasoning_effort_allow_raise` | `false` | Opt-in. When `true`, effort may go **one** level above your cap while the latest tool call has failed (changing effort can invalidate warm prompt caches). |
+| `adaptive_reasoning_effort_allow_raise` | `false` | Opt-in. When `true`, effort may go **one** level above your cap after a failed tool call, holding that raised level for the remainder of the turn (changing effort can invalidate warm prompt caches). |
 | `adaptive_reasoning_effort_step_adaptation` | `false` | Opt-in. When `true`, allows extra mid-turn checks after routine read-only tool calls (at most one level below your cap), adding mid-turn Jev calls and potential cache invalidation. `false` (default) makes one decision per turn. |
 | `adaptive_reasoning_effort_receipt_mode` | `auto` | Retained for compatibility (`auto`, `always`, `off`). Switchyard no longer appends `Reasoning: …` lines to replies (`transform_llm_output` is not registered); inspect decisions with `/switchyard effort status` or `summary`. |
 | `adaptive_reasoning_effort_receipt_line` | `true` | Legacy on/off version of the setting above (`true` → `auto`, `false` → `off`). |
-| `adaptive_reasoning_effort_deadline_seconds` | `0.4` | How long to wait for Jev, from 0.1 to 1.5 seconds. On timeout, your level is sent unchanged. |
+| `adaptive_reasoning_effort_deadline_seconds` | `0.0` | How long to wait for Jev: `0.0` (default) uses the route default (`0.7 s` on OpenRouter, `0.4 s` on direct TypeSafe); explicit values from `0.1` to `1.5` seconds override every route. On timeout, your level is sent unchanged. |
 | `adaptive_reasoning_effort_default` | `medium` | Deprecated and unused since 0.5.4. |
 
 ## Automatic skill routing: everyday settings

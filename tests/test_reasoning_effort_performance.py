@@ -2,7 +2,7 @@
 
 The adapter keeps idle Jev clients and reuses them across decisions, so a warm decision does
 not pay DNS, TCP, and TLS again. One client serves one decision at a time. The decision budget
-defaults to 0.4 s. When Jev is slower, the request goes out at the cap with reason
+defaults to 0.4 s (0.7 s on the OpenRouter route). When Jev is slower, the request goes out at the cap with reason
 ``kept_requested_on_jev_timeout``, and the late answer is discarded.
 
 All values are synthetic. No test reaches the network.
@@ -292,20 +292,46 @@ class SlowJev:
 
 
 class DecisionBudgetTests(unittest.TestCase):
-    def test_default_budget_is_a_quarter_second(self):
+    def test_default_budget_follows_the_jev_route(self):
         self.assertEqual(adapter.DEFAULT_ADAPTIVE_REASONING_DEADLINE_SECONDS, 0.4)
+        self.assertEqual(adapter.OPENROUTER_ADAPTIVE_REASONING_DEADLINE_SECONDS, 0.7)
         self.assertEqual(ReasoningEffortController().deadline_seconds, 0.4)
+        routes = ((jev_client.DEFAULT_ENDPOINT, 0.7), (jev_client.TYPESAFE_ENDPOINT, 0.4), (None, 0.4))
+        for endpoint, expected in routes:
+            with self.subTest(endpoint=endpoint):
+                identity = lambda endpoint=endpoint: {"endpoint": endpoint}  # noqa: E731
+                self.assertEqual(ReasoningEffortController(client_identity=identity).deadline_seconds, expected)
+                # An explicit value overrides the route default on every route.
+                explicit = ReasoningEffortController(client_identity=identity, deadline_seconds=0.25)
+                self.assertEqual(explicit.deadline_seconds, 0.25)
         manifest = (Path(__file__).resolve().parent.parent / "plugin.yaml").read_text(encoding="utf-8")
         line = next(item for item in manifest.splitlines() if "adaptive_reasoning_effort_deadline_seconds" in item)
-        self.assertIn("default: 0.4", line)
+        self.assertIn("default: 0.0", line)
 
-    def test_budget_setting_is_bounded(self):
-        cases = {0.05: 0.1, 0.1: 0.1, 0.25: 0.25, 1.5: 1.5, 30: 1.5, 0: 0.4, -1: 0.4,
-                 float("nan"): 0.4, float("inf"): 0.4, True: 0.4, "0.25": 0.4, None: 0.4}
+    def test_budget_setting_is_bounded_and_zero_means_route_default(self):
+        cases = {0.05: 0.1, 0.1: 0.1, 0.25: 0.25, 1.5: 1.5, 30: 1.5, 0: None, -1: None,
+                 float("nan"): None, float("inf"): None, True: None, "0.25": None, None: None}
         for value, expected in cases.items():
             with self.subTest(value=value):
                 self.assertEqual(adapter.normalize_deadline_seconds(value), expected)
-                self.assertEqual(ReasoningEffortController(deadline_seconds=value).deadline_seconds, expected)
+                self.assertEqual(ReasoningEffortController(deadline_seconds=value).deadline_seconds, expected or 0.4)
+
+    def test_openrouter_waits_longer_than_typesafe_and_a_test_double_keeps_the_short_budget(self):
+        slow = SlowJev(0.55)
+        slow.endpoint = jev_client.DEFAULT_ENDPOINT
+        openrouter = make(lambda: slow, client_identity=lambda: {"endpoint": jev_client.DEFAULT_ENDPOINT})
+        self.assertEqual(decide(openrouter, WORK[0], "t1"), "low")
+        self.assertEqual(last_receipt()["reason_code"], "jev_selected")
+        slow.endpoint = jev_client.TYPESAFE_ENDPOINT
+        typesafe = make(lambda: slow, client_identity=lambda: {"endpoint": jev_client.TYPESAFE_ENDPOINT})
+        self.assertEqual(decide(typesafe, WORK[0], "t1"), "high")
+        self.assertEqual(last_receipt()["reason_code"], TIMEOUT)
+        # Switching routes updates the default budget immediately on the next call.
+        route = [jev_client.TYPESAFE_ENDPOINT]
+        switched = make(lambda: slow, client_identity=lambda: {"endpoint": route[0]})
+        self.assertEqual(switched.deadline_seconds, 0.4)
+        route[0] = jev_client.DEFAULT_ENDPOINT
+        self.assertEqual(switched.deadline_seconds, 0.7)
 
     def test_slow_jev_keeps_the_cap_within_the_budget_and_the_late_answer_is_discarded(self):
         slow = SlowJev(0.65)

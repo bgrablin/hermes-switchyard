@@ -134,7 +134,7 @@ Jev is an external service. Here is what each feature sends to it:
 
 Some turns never reach Jev:
 
-- Obvious greetings and thanks are decided on your machine.
+- Obvious greetings, thanks, unmistakable coding/debugging turns (tracebacks, diffs, multi-file refactors), and warm `>= 16k`-token prompt-cache holds are decided on your machine without calling Jev.
 - When Hermes supplies no policy for the turn, messages with document markings such as `proprietary`, `company confidential`, or a standalone `Confidential` banner stay local.
 - If your Hermes version lacks its secret scrubber, skill routing falls back to local matching and adaptive effort sends only message *shape* (length buckets and flags), no text.
 
