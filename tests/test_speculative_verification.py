@@ -42,8 +42,12 @@ class VerificationTests(unittest.TestCase):
         self.client.decide.return_value = {"answers": {"affected_0": {"noul": 0.8}, "acceptance_0": {"score": 3}}}
         self.factory = mock.Mock(return_value=self.client)
         self.enterContext(mock.patch.object(spec, "redact_for_jev", side_effect=lambda text: (text, None)))
-        self.enterContext(mock.patch.dict(os.environ, {ENV_KEY: "normal", AMBIENT_KEY: "fixture"}))
+        hermes_home = self.enterContext(tempfile.TemporaryDirectory(prefix="switchyard-spec-home-"))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "HERMES_HOME": hermes_home, ENV_KEY: "normal", AMBIENT_KEY: "fixture",
+        }))
         os.environ.pop("TERMINAL_CWD", None)
+        os.environ.pop("TERMINAL_ENV", None)
         self.session_cwd = self.enterContext(mock.patch.object(spec.host_compat, "session_cwd", return_value=None))
 
     def create(self, *raw):
@@ -371,6 +375,29 @@ class VerificationTests(unittest.TestCase):
             self.assertEqual(verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"), "native")
         with mock.patch.object(spec.os, "getcwd", return_value=str(self.root)):
             self.assertNotEqual(verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"), "native")
+        # Non-local terminal backends and refusal scopes must never serve host-executed cache results.
+        with mock.patch.object(spec.host_compat, "terminal_backend_is_local", return_value=False):
+            self.assertEqual(
+                verifier.tool_execution("terminal", {"command": COMMAND, "workdir": str(self.root)}, downstream, session_id="s1"),
+                "native",
+            )
+            self.assertEqual(
+                verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1", cwd=str(self.root)),
+                "native",
+            )
+        with mock.patch.object(spec.host_compat, "scope_terminal_cwd", return_value=(False, None)), \
+                mock.patch.object(spec.os, "getcwd", return_value=str(self.root)):
+            self.assertEqual(
+                verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"),
+                "native",
+            )
+        # Sentinel TERMINAL_CWD values (".", "auto", "cwd") fall back to process cwd when backend is local.
+        with mock.patch.dict(os.environ, {"TERMINAL_CWD": "auto"}), \
+                mock.patch.object(spec.os, "getcwd", return_value=str(self.root)):
+            self.assertNotEqual(
+                verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"),
+                "native",
+            )
 
     def test_virtualenv_links_and_vendor_trees_are_skipped(self):
         outside = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

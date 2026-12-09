@@ -82,8 +82,11 @@ _GITHUB_ALLOWED_WORDS = frozenset({
 _MCP_LIST_VERBS = frozenset({"list", "search", "query", "find"})
 _MUTATING_VERBS = frozenset({
     "create", "update", "delete", "remove", "write", "edit", "patch", "close", "merge", "post", "put",
-    "set", "add", "push", "submit", "approve", "cancel", "drop", "run", "exec", "eval", "send", "save",
-    "archive", "move", "rename", "grant", "revoke", "modify",
+    "set", "add", "push", "submit", "approve", "cancel", "drop", "run", "exec", "execute", "eval", "send",
+    "save", "archive", "move", "rename", "grant", "revoke", "modify", "trigger", "purge", "destroy",
+    "wipe", "upload", "publish", "sync", "deploy", "restart", "kill", "stop", "start", "insert",
+    "upsert", "replace", "import", "export", "apply", "reset", "clear", "lock", "unlock", "invite",
+    "assign", "comment", "reply", "forward", "schedule",
 })
 _SPLIT = re.compile(r"[^a-z0-9]+")
 _ARCHIVE_LOCK = threading.Lock()
@@ -98,20 +101,41 @@ def schema_for_tool(tool_name: Any) -> str | None:
         return None
     if name in _SEARCH_EXACT_TOOLS:
         return "search_results_v1"
+    # Hermes names MCP tools mcp__<server>__<tool>: inspect the tool segment alone
+    # so server words like "search" or "list" never authorize mutating tool names.
+    if name.startswith("mcp__"):
+        segments = name.split("__")
+        if len(segments) < 3 or not segments[1]:
+            return None
+        server = segments[1]
+        tool_parts = [part for part in _SPLIT.split("__".join(segments[2:])) if part]
+        if not tool_parts:
+            return None
+        tool_words = set(tool_parts)
+        if server == "github":
+            if tool_words & _GITHUB_READ_VERBS and tool_words <= _GITHUB_ALLOWED_WORDS:
+                return "github_items_v1"
+            return None
+        if (
+            (tool_parts[0] in _MCP_LIST_VERBS or tool_parts[-1] in _MCP_LIST_VERBS)
+            and not tool_words & _MUTATING_VERBS
+            and "and" not in tool_words
+        ):
+            return "search_results_v1"
+        return None
     parts = [part for part in _SPLIT.split(name) if part]
     if not parts:
         return None
     words = set(parts)
-    # Hermes names MCP tools mcp__<server>__<tool>; older hosts used mcp_<server>_<tool>.
-    if name.startswith(("github_", "gh_")) or parts[:2] == ["mcp", "github"]:
+    if name.startswith(("github_", "gh_", "mcp_github_")):
         if words & _GITHUB_READ_VERBS and words <= _GITHUB_ALLOWED_WORDS:
             return "github_items_v1"
         return None
     if (
-        parts[0] == "mcp"
+        name.startswith("mcp_")
         and len(parts) >= 3
-        and words & _MCP_LIST_VERBS
-        and not words & _MUTATING_VERBS
+        and parts[-1] in _MCP_LIST_VERBS
+        and not set(parts[2:]) & _MUTATING_VERBS
         and "and" not in words
     ):
         return "search_results_v1"
@@ -372,10 +396,10 @@ class PredictiveProjector:
         drop = frozenset(key for gid in omitted for key in SCHEMAS[version][2][gid][1])
         container, records = match
         projected_records = [_project(record, drop) for record in records]
-        archived = self._archive(secrets.token_hex(12), result)
-        if archived is None:
+        artifact_id = secrets.token_hex(12)
+        archive_path = self._prepare_archive_path(artifact_id)
+        if archive_path is None:
             return None
-        artifact_id, archive_path = archived
         try:
             if container is None:
                 # Preserve root JSON array shape without wrapping or injecting synthetic elements.
@@ -403,24 +427,15 @@ class PredictiveProjector:
                 else:
                     text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
                     saved_bytes = size - len(text.encode("utf-8"))
-        except Exception:  # noqa: BLE001 -- drop the archive and fail open
-            saved_bytes = -1
-        if saved_bytes < MIN_SAVED_BYTES:
-            # Never leave an archive behind for a result that is returned unchanged.
-            try:
-                os.unlink(archive_path)
-            except OSError:
-                pass
+        except Exception:  # noqa: BLE001 -- fail open without touching the archive directory
+            return None
+        if saved_bytes < MIN_SAVED_BYTES or not self._archive(archive_path, result):
             return None
         return text
 
-    def _archive(self, artifact_id: str, raw: str) -> tuple[str, Path] | None:
-        """Write the original result to a private bounded directory.
-
-        Returns ``(artifact_id, archive_path)``, or None on any failure.
-        """
+    def _prepare_archive_path(self, artifact_id: str) -> Path | None:
+        """Resolve the private archive target path without writing or pruning older files."""
         with _ARCHIVE_LOCK:
-            created: Path | None = None
             try:
                 base = (self.data_dir or receipt_state._plugin_data_dir)()
                 if base is None:
@@ -431,6 +446,18 @@ class PredictiveProjector:
                 path = directory / f"{artifact_id}.json"
                 if path.exists() or path.is_symlink():
                     return None
+                return path
+            except Exception:  # noqa: BLE001 -- never project without a valid archive target
+                return None
+
+    def _archive(self, path: Path, raw: str) -> bool:
+        """Write the original result to ``path`` and prune older artifacts; False on any failure."""
+        with _ARCHIVE_LOCK:
+            created: Path | None = None
+            try:
+                directory = path.parent
+                if directory.is_symlink() or path.exists() or path.is_symlink():
+                    return False
                 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                 fd = os.open(path, flags, 0o600)
                 created = path
@@ -457,13 +484,11 @@ class PredictiveProjector:
                         os.unlink(stale)
                     except OSError:
                         pass
-                if not path.is_file() or path.is_symlink():
-                    return None
-                return artifact_id, path
+                return path.is_file() and not path.is_symlink()
             except Exception:  # noqa: BLE001 -- never project without an archived original
                 if created is not None:
                     try:
                         os.unlink(created)
                     except OSError:
                         pass
-                return None
+                return False

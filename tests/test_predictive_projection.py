@@ -85,7 +85,10 @@ class ToolEligibilityAndPolicyTests(unittest.TestCase):
                      "mcp__github__create_issue", "mcp__github__add_issue_comment",
                      "mcp__linear__delete_issue", "mcp__linear__update_issue",
                      "mcp__notion__search_and_update_pages", "mcp__db__run_query",
-                     "mcp__slack__list_and_send_messages", "mcp__fs__read_file"):
+                     "mcp__slack__list_and_send_messages", "mcp__fs__read_file",
+                     "mcp__search_service__purge_index", "mcp__query_engine__execute_sql",
+                     "mcp__list_manager__trigger_webhook", "mcp__db__execute_query",
+                     "mcp__search__upload_file"):
             self.assertIsNone(pp.schema_for_tool(name), name)
         self.assertEqual(pp.schema_for_tool("mcp__github__list_issues"), "github_items_v1")
         self.assertEqual(pp.schema_for_tool("mcp__github__get_pull_request"), "github_items_v1")
@@ -296,7 +299,17 @@ class ProjectorTests(unittest.TestCase):
         with mock.patch.object(pp, "MAX_ARTIFACTS", 3):
             for n in range(5):
                 self.assertIsNotNone(self._run(_issues(), call_id=f"b{n}"))
-        self.assertEqual(len(list((self.tmp / pp.ARTIFACT_DIR).glob("*.json"))), 3)
+            before = sorted(p.name for p in (self.tmp / pp.ARTIFACT_DIR).glob("*.json"))
+            self.assertEqual(len(before), 3)
+            # A no-op projection (saved_bytes < MIN_SAVED_BYTES) must never evict older valid archives.
+            self.client.omit = ("links_and_media",)
+            tiny_savings = json.dumps({
+                "results": [{"url": f"https://example.com/{n}", "title": f"T{n}", "content": "c" * 800,
+                             "images": []} for n in range(6)]
+            })
+            self.assertIsNone(self._run(tiny_savings, tool="web_extract", call_id="noop"))
+            after = sorted(p.name for p in (self.tmp / pp.ARTIFACT_DIR).glob("*.json"))
+            self.assertEqual(after, before)
 
 
 if __name__ == "__main__":

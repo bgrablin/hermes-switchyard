@@ -391,16 +391,19 @@ def _active_cwd(context: Mapping[str, Any]) -> str | None:
     """Where a terminal call without ``workdir`` runs, as Hermes resolves it.
 
     The hook's ``cwd``, else the session's recorded terminal cwd, else the
-    configured ``TERMINAL_CWD``, else this process's cwd.
+    scope-aware ``TERMINAL_CWD``, else this process's cwd. Returns None under
+    a terminal policy refusal so callers never fall back to the ambient env.
     """
     cwd = context.get("cwd")
     if isinstance(cwd, str) and cwd.strip():
-        return cwd
+        return os.path.expanduser(cwd.strip())
     recorded = host_compat.session_cwd(context.get("task_id"))
     if recorded is not None:
-        return recorded
-    configured = os.environ.get("TERMINAL_CWD")
-    if isinstance(configured, str) and configured.strip():
+        return os.path.expanduser(recorded)
+    ok, configured = host_compat.scope_terminal_cwd()
+    if not ok:
+        return None
+    if configured is not None:
         return configured
     try:
         return os.getcwd()
@@ -586,9 +589,12 @@ class SpeculativeVerifier:
             args.get(key) for key in ("background", "pty", "notify", "notify_on_complete")
         ):
             return None
+        ctx = context or {}
+        if not host_compat.terminal_backend_is_local(ctx.get("task_id")):
+            return None
         workdir = args.get("workdir")
         if workdir is None or (isinstance(workdir, str) and not workdir.strip()):
-            workdir = _active_cwd(context or {})
+            workdir = _active_cwd(ctx)
         if not isinstance(workdir, str) or not workdir.strip():
             return None
         target = Path(workdir)

@@ -27,6 +27,8 @@ from __future__ import annotations
 import copy
 import importlib
 import inspect
+import os
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
@@ -126,16 +128,79 @@ def detect_hardline_command(command: str) -> bool | None:
     return verdict
 
 
+def _loaded_host_attr(module_name: str, attr_name: str) -> Any:
+    """Read an attribute only if ``module_name`` is already imported in this process."""
+    module = sys.modules.get(module_name)
+    return getattr(module, attr_name, None) if module is not None else None
+
+
 def session_cwd(task_id: Any = None) -> str | None:
     """Return the calling session's recorded terminal cwd, or None when the host cannot say."""
-    reader = host_attr("tools.terminal_tool", "tool_session_cwd")
+    task = task_id if isinstance(task_id, str) and task_id else None
+    overrides_fn = _loaded_host_attr("tools.terminal_tool", "resolve_task_overrides")
+    if callable(overrides_fn) and task is not None:
+        try:
+            overrides = overrides_fn(task)
+        except Exception:  # noqa: BLE001 -- drifted host seam
+            overrides = None
+        if isinstance(overrides, dict):
+            override_cwd = overrides.get("cwd")
+            if isinstance(override_cwd, str) and override_cwd.strip():
+                return override_cwd.strip()
+    reader = _loaded_host_attr("tools.terminal_tool", "tool_session_cwd")
     if not callable(reader):
         return None
     try:
-        value = reader(task_id if isinstance(task_id, str) and task_id else None)
+        value = reader(task)
     except Exception:  # noqa: BLE001 -- drifted or unavailable host seam
         return None
     return value if isinstance(value, str) and value.strip() else None
+
+
+def terminal_backend_is_local(task_id: Any = None) -> bool:
+    """True only when Hermes' active terminal backend is provably ``local`` (fail closed)."""
+    reader = host_attr("terminal_backends.terminal_scope", "terminal_env")
+    if callable(reader):
+        try:
+            env_type = reader("TERMINAL_ENV", "local")
+        except Exception:  # noqa: BLE001 -- refusal scope or drifted seam: fail closed
+            return False
+    else:
+        env_type = os.environ.get("TERMINAL_ENV", "local")
+    task = task_id if isinstance(task_id, str) and task_id else None
+    overrides_fn = _loaded_host_attr("tools.terminal_tool", "resolve_task_overrides")
+    if callable(overrides_fn) and task is not None:
+        try:
+            overrides = overrides_fn(task)
+        except Exception:  # noqa: BLE001 -- fail closed if task overrides cannot be read
+            return False
+        if isinstance(overrides, dict):
+            override_type = overrides.get("env_type")
+            if isinstance(override_type, str) and override_type.strip():
+                env_type = override_type
+    return isinstance(env_type, str) and env_type.strip().lower() == "local"
+
+
+def scope_terminal_cwd() -> tuple[bool, str | None]:
+    """Return ``(ok, expanded_cwd)`` from Hermes' scope-aware ``TERMINAL_CWD``.
+
+    Returns ``(False, None)`` under a terminal policy refusal so callers never fall back
+    to the launch process's ambient environment or working directory.
+    """
+    reader = host_attr("agent.runtime_cwd", "scope_terminal_cwd")
+    if callable(reader):
+        try:
+            raw = reader()
+        except Exception:  # noqa: BLE001 -- active refusal scope: fail closed
+            return False, None
+    else:
+        raw = os.environ.get("TERMINAL_CWD", "")
+    if not isinstance(raw, str):
+        return True, None
+    stripped = raw.strip()
+    if not stripped or stripped in {".", "auto", "cwd"}:
+        return True, None
+    return True, os.path.expanduser(stripped)
 
 
 def host_redactor(ctx: Any) -> Callable[[str], str] | None:
