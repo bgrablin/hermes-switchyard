@@ -176,10 +176,10 @@ def projection_tasks() -> list[tuple[str, list[tuple[str, list[str]]], list[str]
     t, pre = [topic.capitalize() for topic in TOPICS], f"Call github_list_issues for {REPO_NAME}. "
     lean, keep = ["body", "comments", "diff", "reactions_and_meta", "people_details"], ["diff", "reactions_and_meta"]
     return [
-        ("meta-a", [(pre + f"Which issue is titled '{t[4]}', and is it open or closed?", ["105", "open"]),
+        ("meta-a", [(pre + f"Which issue is titled '{t[4]}', and is it open or closed?", ["105", ("state", "105", "open")]),
                     ("From that listing, what is the title of issue #118?", [t[17]])], lean),
         ("meta-b", [(pre + "Which closed issue has the highest number? Give its number and title.", ["125", t[24]]),
-                    ("Is issue #110 open or closed?", ["closed"])], lean),
+                    ("Is issue #110 open or closed?", [("state", "110", "closed")])], lean),
         ("comments-a", [(pre + "In the comments on issue #108, which release does the fix ship in?", [release(7)]),
                         ("In the comments on issue #113, what p95 latency was measured?", [latency(12)])], keep),
         ("comments-b", [(pre + "In the comments on issue #120, what p95 latency was measured?", [latency(19)]),
@@ -428,35 +428,58 @@ class DryRunner:
                     tools.append([name, self._tool(name, prompt, spec)])
                     seen += tools[-1][1]
                     self.obs.on_post_tool_call(tool_name=name, args={}, duration_ms=5, **ids)
-            facts = [" and ".join(f) if isinstance(f, tuple) else f for f in spec["expected"]
+            facts = [_render_fact(f) for f in spec["expected"]
                      if not spec.get("tools") or name_in_seen(spec["tools"], f, seen)]
             out.append(Turn(task_id, wall, None, " ".join(facts), tools))
         return out
+
+
+def _render_fact(fact: str | tuple[str, ...]) -> str:
+    if isinstance(fact, tuple) and len(fact) == 3 and fact[0] == "state":
+        return f"#{fact[1]} is {fact[2]}."
+    return " and ".join(fact) if isinstance(fact, tuple) else fact
 
 
 def _normalize_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text.lower()).strip()
 
 
+def _state_asserted(clause: str, state: str) -> bool:
+    negated = rf"\b(?:not|isn't|is\s+not|aren't|are\s+not|no\s+longer|never)\s+{state}\b"
+    cleaned = re.sub(negated, " ", clause)
+    return bool(re.search(rf"\b{state}\b", cleaned))
+
+
+def _state_recalled(text: str, subject: str, expected_state: str) -> bool:
+    opposite = "open" if expected_state == "closed" else "closed"
+    clauses = [c.strip() for c in re.split(r"[.;\n]+", text.lower()) if c.strip()]
+    subject_re = rf"(?<!\d)#?{re.escape(subject.lower())}(?!\d)"
+    matched = [c for c in clauses if re.search(subject_re, c)]
+    scope = matched if matched else [text.lower()]
+    return any(_state_asserted(c, expected_state) and not _state_asserted(c, opposite) for c in scope)
+
+
 def fact_recalled(text: str, expected: str | tuple[str, ...]) -> bool:
     """Match an expected fact while rejecting partial numbers, negated states, and half-fixes."""
     if isinstance(expected, tuple):
+        if len(expected) == 3 and expected[0] == "state":
+            return _state_recalled(text, expected[1], expected[2])
         return all(fact_recalled(text, part) for part in expected)
     lowered = text.lower()
     needle = expected.lower().strip()
     if re.fullmatch(r"\d+", needle):
         return bool(re.search(rf"(?<!\d){re.escape(needle)}(?!\d)", lowered))
     if needle in {"open", "closed"}:
-        negated = rf"\b(?:not|isn't|is\s+not|aren't|are\s+not|no\s+longer|never)\s+{needle}\b"
-        if re.search(negated, lowered):
-            return False
-        return bool(re.search(rf"\b{needle}\b", lowered))
+        opposite = "open" if needle == "closed" else "closed"
+        return _state_asserted(lowered, needle) and not _state_asserted(lowered, opposite)
     return _normalize_ws(needle) in _normalize_ws(lowered)
 
 
 def name_in_seen(tools: Sequence[str], fact: str | tuple[str, ...], seen: str) -> bool:
     if "read_file" in tools:
         return True
+    if isinstance(fact, tuple) and len(fact) == 3 and fact[0] == "state":
+        return fact[1].lower() in seen.lower() and fact[2].lower() in seen.lower()
     parts = fact if isinstance(fact, tuple) else (fact,)
     return all(part.lower() in seen.lower() for part in parts)
 
@@ -786,13 +809,18 @@ def suite_effort(runner, args) -> dict[str, Any]:
         arm_rows.setdefault(arm.name, []).extend(result["rows"])
         arm_events.setdefault(arm.name, []).extend(events)
         holds[arm.name] = holds.get(arm.name, 0) + held
-        max_input = max((int(row["total_input_tokens"] or 0) for row in result["rows"]), default=0)
-        max_cache = max((int(row["usage"]["cache_read_input_tokens"] or 0) for row in result["rows"]), default=0)
+        post_requests = [e for e in events if e.get("event") == "post_api_request" and e.get("task_id") in plan]
+        max_input = max((
+            int(nab._sum((e.get("input_tokens"), e.get("cache_read_input_tokens"),
+                          e.get("cache_creation_input_tokens"))) or 0)
+            for e in post_requests
+        ), default=0)
+        max_cache = max((int(e.get("cache_read_input_tokens") or 0) for e in post_requests), default=0)
         qualified = max_input >= WARM_PREFIX_TOKENS and max_cache >= WARM_PREFIX_TOKENS
         blocks.append({
             "index": index, "slot": slot, "arm": arm.name, "metrics": nab.block_metrics(result["rows"]),
             "wire_efforts_per_turn": [row["wire_efforts"] for row in result["rows"]],
-            "max_turn_input_tokens": max_input, "max_turn_cache_read_tokens": max_cache,
+            "max_request_input_tokens": max_input, "max_request_cache_read_tokens": max_cache,
             "warm_prefix_qualified": qualified, "warm_holds": held,
             "switchyard_status": result["switchyard_status"],
         })
@@ -804,8 +832,8 @@ def suite_effort(runner, args) -> dict[str, Any]:
     if missing:
         abba["gate"]["status"] = "inconclusive"
         abba["gate"]["reasons"].extend(
-            f"block {b['index']} ({b['arm']}) observed max input {b['max_turn_input_tokens']} / cache "
-            f"{b['max_turn_cache_read_tokens']} below {WARM_PREFIX_TOKENS} warm-prefix threshold"
+            f"block {b['index']} ({b['arm']}) observed max single-request input {b['max_request_input_tokens']} / "
+            f"cache {b['max_request_cache_read_tokens']} below {WARM_PREFIX_TOKENS} warm-prefix threshold"
             for b in missing
         )
     return {"suite": "effort-warm", "spec_chars": len(spec), "blocks": blocks, "arms": arms, "abba": abba}

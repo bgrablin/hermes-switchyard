@@ -198,8 +198,11 @@ class CliAndValidityTests(unittest.TestCase):
         self.assertEqual(p4.tool_messages(messages), [["terminal", "ok"], ["github_list_issues", "{\"items\": []}"]])
 
     def test_fact_recalled_rejects_negations_partial_numbers_and_half_overlap_fix(self):
-        self.assertFalse(p4.fact_recalled("Issue #110 is not closed; it is open.", "closed"))
-        self.assertTrue(p4.fact_recalled("Issue #110 is closed, not open.", "closed"))
+        state_110 = ("state", "110", "closed")
+        self.assertFalse(p4.fact_recalled("Issue #110 is not closed; it is open.", state_110))
+        self.assertFalse(p4.fact_recalled("Issue #110 is open; issue #111 is closed.", state_110))
+        self.assertTrue(p4.fact_recalled("Issue #110 is closed, not open.", state_110))
+        self.assertTrue(p4.fact_recalled("Closed.", state_110))
         self.assertFalse(p4.fact_recalled("The quantity is 169.", "69"))
         self.assertTrue(p4.fact_recalled("SKU K-104 qty: 69.", "69"))
         overlap_fact = p4.COHORT_TASKS[2][3]
@@ -254,15 +257,27 @@ class CliAndValidityTests(unittest.TestCase):
         self.assertEqual((code, report), (1, None))
         self.assertIn("completed_results=2/3", err)
 
-        class ColdEffort(p4.DryRunner):
-            def _tool(self, name, prompt, spec):
-                return "short excerpt" if name == "read_file" else super()._tool(name, prompt, spec)
+        class SplitSubThresholdEffort(p4.DryRunner):
+            def run_session(self, session_id, turns, *, plan):
+                out = []
+                for n, (task_id, prompt) in enumerate(turns):
+                    ids = {"task_id": task_id, "session_id": session_id}
+                    self.obs.on_pre_llm_call(user_message=prompt, is_first_turn=n == 0, **ids)
+                    effort = "low" if (self.active.arm.adaptive_effort and n < 2) else self.reasoning_effort
+                    # Two 9,000-cached-token requests sum to 18,000 per turn, yet neither reaches 16,000.
+                    for call in (1, 2):
+                        self.obs.on_pre_api_request(api_call_count=call, request={"reasoning_effort": effort}, **ids)
+                        self.obs.on_post_api_request(api_call_count=call, api_duration=0.3, usage={
+                            "input_tokens": 1000, "output_tokens": 80, "cache_read_input_tokens": 9000,
+                            "cache_creation_input_tokens": 0, "reasoning_tokens": 20}, **ids)
+                    out.append(p4.Turn(task_id, 600.0, None, "60 180", []))
+                return out
 
-        code, report, err = run_dry("--suite", "effort-warm", runner=ColdEffort())
+        code, report, err = run_dry("--suite", "effort-warm", runner=SplitSubThresholdEffort())
         self.assertEqual(code, 0, err)
         gate = report["results"]["effort-warm"]["abba"]["gate"]
         self.assertEqual(gate["status"], "inconclusive")
-        self.assertTrue(any("warm-prefix threshold" in reason for reason in gate["reasons"]))
+        self.assertTrue(any("max single-request" in reason for reason in gate["reasons"]))
 
 
 if __name__ == "__main__":
