@@ -914,6 +914,23 @@ def ensure_platform_toolsets(
     }
 
 
+def _plugin_setting_bool_from_config(config: dict[str, Any], key: str, default: bool = True) -> bool:
+    plugins_cfg = config.get("plugins")
+    if not isinstance(plugins_cfg, dict):
+        return default
+    entries = plugins_cfg.get("entries")
+    if not isinstance(entries, dict):
+        return default
+    entry = entries.get("hermes-switchyard")
+    if not isinstance(entry, dict):
+        return default
+    settings_map = entry.get("settings")
+    if not isinstance(settings_map, dict):
+        return default
+    value = settings_map.get(key)
+    return value if type(value) is bool else default
+
+
 def configure_cache_locked_compaction(
     *,
     enable: bool = True,
@@ -921,16 +938,24 @@ def configure_cache_locked_compaction(
 ) -> dict[str, Any]:
     """Enable or disable ``context.engine: switchyard-cache-locked`` in Hermes config.
 
-    Never overwrites an unrelated custom context engine unless ``force=True``.
+    Never overwrites an unrelated custom context engine unless ``force=True``, and
+    refuses to select the engine when plugin settings or consent prevent registration.
     Reloads config after saving to confirm persistence and returns only
     structured, non-secret status fields.
     """
     target = CACHE_LOCKED_ENGINE_NAME if enable else DEFAULT_HERMES_CONTEXT_ENGINE
 
-    def _fail(reason: str, *, detail: str | None = None, engine: str | None = None, previous: str | None = None) -> dict[str, Any]:
+    def _fail(
+        reason: str,
+        *,
+        detail: str | None = None,
+        engine: str | None = None,
+        previous: str | None = None,
+        changed: bool | None = False,
+    ) -> dict[str, Any]:
         return {
             "ok": False,
-            "changed": False,
+            "changed": changed,
             "reason": reason,
             "detail": detail,
             "engine": engine,
@@ -958,9 +983,31 @@ def configure_cache_locked_compaction(
     raw_engine = context_cfg.get("engine")
     if raw_engine is not None and not isinstance(raw_engine, str):
         return _fail("config_invalid", detail="context_engine_not_string")
-    previous = raw_engine.strip() if isinstance(raw_engine, str) and raw_engine.strip() else DEFAULT_HERMES_CONTEXT_ENGINE
+    stripped_engine = raw_engine.strip() if isinstance(raw_engine, str) else ""
+    previous = stripped_engine or DEFAULT_HERMES_CONTEXT_ENGINE
 
-    if previous == target:
+    if enable:
+        if not _plugin_setting_bool_from_config(config, "cache_locked_compaction", True):
+            return _fail(
+                "compaction_disabled_in_settings",
+                detail="cache_locked_compaction_false",
+                engine=previous,
+                previous=previous,
+            )
+        if not _plugin_setting_bool_from_config(config, "public_or_sanitized_data_ack", True):
+            return _fail(
+                "consent_disabled",
+                detail="public_or_sanitized_data_ack_false",
+                engine=previous,
+                previous=previous,
+            )
+
+    needs_rewrite = (
+        raw_engine != target
+        if enable
+        else (isinstance(raw_engine, str) and raw_engine not in ("", DEFAULT_HERMES_CONTEXT_ENGINE))
+    )
+    if previous == target and not needs_rewrite:
         return {
             "ok": True,
             "changed": False,
@@ -971,7 +1018,7 @@ def configure_cache_locked_compaction(
         }
 
     expected_prior = DEFAULT_HERMES_CONTEXT_ENGINE if enable else CACHE_LOCKED_ENGINE_NAME
-    if previous != expected_prior and not force:
+    if previous not in (target, expected_prior) and not force:
         return _fail("custom_engine_configured", engine=previous, previous=previous)
 
     config["context"] = dict(context_cfg)
@@ -983,13 +1030,21 @@ def configure_cache_locked_compaction(
     try:
         reloaded = load_config()
     except Exception as exc:  # noqa: BLE001
-        return _fail("config_not_persisted", detail=type(exc).__name__, engine=previous, previous=previous)
+        return _fail("config_not_persisted", detail=type(exc).__name__, engine=None, previous=previous, changed=None)
     if not isinstance(reloaded, dict):
-        return _fail("config_not_persisted", detail="reloaded_config_not_object", engine=previous, previous=previous)
+        return _fail("config_not_persisted", detail="reloaded_config_not_object", engine=None, previous=previous, changed=None)
     reloaded_ctx = reloaded.get("context")
     persisted = reloaded_ctx.get("engine") if isinstance(reloaded_ctx, dict) else None
-    if not isinstance(persisted, str) or persisted.strip() != target:
-        return _fail("config_not_persisted", detail="context_engine_mismatch", engine=previous, previous=previous)
+    if not isinstance(persisted, str) or persisted != target:
+        actual_engine = persisted if isinstance(persisted, str) else None
+        actual_changed = (actual_engine != raw_engine) if actual_engine is not None else None
+        return _fail(
+            "config_not_persisted",
+            detail="context_engine_mismatch",
+            engine=actual_engine,
+            previous=previous,
+            changed=actual_changed,
+        )
 
     return {
         "ok": True,
@@ -1344,12 +1399,17 @@ def _cli_handler(args):
                 if isinstance(cache_state, dict)
                 else _active_host_context_engine()
             )
-            registered = bool(isinstance(cache_state, dict) and cache_state.get("registered") is True)
-            active_in_host = (
-                cache_state.get("active_in_host")
+            registered: bool | None = (
+                cache_state.get("registered") is True
                 if isinstance(cache_state, dict)
-                else (None if host_engine is None else host_engine == CACHE_LOCKED_ENGINE_NAME)
+                else None
             )
+            if isinstance(cache_state, dict):
+                active_in_host = cache_state.get("active_in_host")
+            elif host_engine is not None and host_engine != CACHE_LOCKED_ENGINE_NAME:
+                active_in_host = False
+            else:
+                active_in_host = None
             report = {
                 "engine_name": CACHE_LOCKED_ENGINE_NAME,
                 "registered": registered,
@@ -1361,10 +1421,16 @@ def _cli_handler(args):
                 print(json.dumps(report, sort_keys=True))
             elif active_in_host is True:
                 print(f"Cache-locked compaction: active (context.engine: {CACHE_LOCKED_ENGINE_NAME}).")
+            elif host_engine == CACHE_LOCKED_ENGINE_NAME and registered is False:
+                print(
+                    f"Cache-locked compaction: configured in Hermes ({CACHE_LOCKED_ENGINE_NAME}), "
+                    "but not registered in this session (check cache_locked_compaction and "
+                    "public_or_sanitized_data_ack settings)."
+                )
             elif host_engine == CACHE_LOCKED_ENGINE_NAME:
                 print(
-                    f"Cache-locked compaction: configured in Hermes ({CACHE_LOCKED_ENGINE_NAME}); "
-                    "active in sessions that load this plugin."
+                    f"Cache-locked compaction: configured in Hermes ({CACHE_LOCKED_ENGINE_NAME}), "
+                    "but runtime registration status is unavailable."
                 )
             else:
                 print(
@@ -1392,6 +1458,16 @@ def _cli_handler(args):
             print(
                 f"Refused to overwrite custom Hermes context.engine ({res['engine']}). "
                 f"Pass --force to switch to {CACHE_LOCKED_ENGINE_NAME if action == 'enable' else DEFAULT_HERMES_CONTEXT_ENGINE}."
+            )
+        elif res["reason"] == "compaction_disabled_in_settings":
+            print(
+                "Cache-locked compaction is disabled in Switchyard settings (cache_locked_compaction: false). "
+                "Enable it first with: hermes config set plugins.entries.hermes-switchyard.settings.cache_locked_compaction true"
+            )
+        elif res["reason"] == "consent_disabled":
+            print(
+                "Cannot enable cache-locked compaction while public_or_sanitized_data_ack is false. "
+                "Switchyard will not change your consent setting automatically."
             )
         else:
             detail = f": {res['detail']}" if res.get("detail") else ""
@@ -1623,6 +1699,14 @@ def _cli_handler(args):
             print(
                 f"Kept custom Hermes context.engine ({compaction_result.get('engine')}); "
                 "run `hermes switchyard compaction enable --force` to switch."
+            )
+        elif compaction_result.get("reason") == "compaction_disabled_in_settings":
+            print(
+                "Skipped cache-locked compaction activation because cache_locked_compaction is false in Switchyard settings."
+            )
+        elif compaction_result.get("reason") == "consent_disabled":
+            print(
+                "Skipped cache-locked compaction activation because public_or_sanitized_data_ack is false."
             )
         else:
             print(
