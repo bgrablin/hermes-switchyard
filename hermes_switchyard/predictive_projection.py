@@ -41,7 +41,7 @@ ANNOTATION = "_switchyard_projection"
 _OK_STATUSES = frozenset({"", "ok", "success", "completed"})
 
 MANDATORY_KEYS = frozenset({
-    "id", "number", "key", "url", "html_url", "path", "name", "title", "state", "status",
+    "id", "node_id", "number", "key", "url", "html_url", "path", "name", "title", "state", "status",
     "error", "errors", "warning", "warnings", "total", "total_count", "count", "has_more",
     "truncated", "next_cursor", "next_page", "page", "page_info",
 })
@@ -52,8 +52,8 @@ SCHEMAS: dict[str, tuple[tuple[str, ...], bool, dict[str, tuple[str, tuple[str, 
         "body": ("Issue or pull request description text", ("body", "body_text", "body_html")),
         "comments": ("Comment threads and timeline events", ("comments", "review_comments", "timeline")),
         "diff": ("Patches, diff hunks, and changed-file lists", ("patch", "diff", "diff_hunk", "files")),
-        "reactions_and_meta": ("Reactions, node ids, and API link fields", (
-            "reactions", "performed_via_github_app", "node_id", "timeline_url", "events_url",
+        "reactions_and_meta": ("Reactions and secondary API link fields", (
+            "reactions", "performed_via_github_app", "timeline_url", "events_url",
             "comments_url", "repository_url")),
         "labels_and_milestones": ("Labels and milestone objects", ("labels", "milestone")),
         "people_details": ("Author, assignee, and reviewer objects", ("user", "assignees", "requested_reviewers")),
@@ -70,32 +70,36 @@ SCHEMAS: dict[str, tuple[tuple[str, ...], bool, dict[str, tuple[str, tuple[str, 
     }),
 }
 
-_DENIED_TOOLS = frozenset({
-    "terminal", "execute_code", "write_file", "patch", "read_file", "skill_view", "delegate_task",
+_SEARCH_EXACT_TOOLS = frozenset({"web_search", "search_web"})
+_GITHUB_READ_VERBS = frozenset({"list", "get", "search", "view"})
+_GITHUB_ALLOWED_WORDS = frozenset({
+    "mcp", "github", "gh", "list", "get", "search", "view",
+    "issue", "issues", "pull", "request", "requests", "pr", "prs",
+    "repo", "repos", "repository", "repositories", "commit", "commits", "release", "releases",
 })
-_MUTATION_WORDS = frozenset({
-    "create", "update", "delete", "remove", "write", "edit", "patch", "merge", "push", "post", "send",
-    "comment", "close", "reopen", "add", "set", "run", "exec", "execute", "apply", "approve", "assign",
-    "lock", "unlock", "fork", "upload", "move", "rename", "dispatch", "cancel", "submit", "star", "react",
-})
-_READ_WORDS = frozenset({"list", "get", "search", "view", "read", "fetch", "query", "find", "lookup"})
-_MCP_LIST_WORDS = frozenset({"list", "search", "query", "find"})
+_MCP_LIST_VERBS = frozenset({"list", "search", "query", "find"})
 _SPLIT = re.compile(r"[^a-z0-9]+")
+_ARCHIVE_LOCK = threading.Lock()
 
 
 def schema_for_tool(tool_name: Any) -> str | None:
-    """Pick a schema version from an explicit read-only tool name, or None."""
+    """Pick a schema version from an explicit read-only tool allowlist, or None."""
     if not isinstance(tool_name, str) or not tool_name or len(tool_name) > 128:
         return None
     name = tool_name.lower()
-    words = set(_SPLIT.split(name)) - {""}
-    if name in _DENIED_TOOLS or words & _MUTATION_WORDS or not words & _READ_WORDS:
+    if name.startswith("jev_"):
         return None
-    if words & {"github", "gh"}:
-        return "github_items_v1"
-    if words & {"web", "search"}:
+    if name in _SEARCH_EXACT_TOOLS:
         return "search_results_v1"
-    if name.startswith("mcp") and words & _MCP_LIST_WORDS:
+    parts = [part for part in _SPLIT.split(name) if part]
+    if not parts:
+        return None
+    words = set(parts)
+    if name.startswith(("github_", "gh_", "mcp_github_")):
+        if words & _GITHUB_READ_VERBS and words <= _GITHUB_ALLOWED_WORDS:
+            return "github_items_v1"
+        return None
+    if name.startswith("mcp_") and len(parts) >= 3 and parts[-1] in _MCP_LIST_VERBS and "and" not in words:
         return "search_results_v1"
     return None
 
@@ -245,7 +249,7 @@ class PredictiveProjector:
             return self._intents.get(scope)
 
     def on_tool_start(self, tool_name: Any = "", args: Any = None, session_id: Any = "",
-                      task_id: Any = None, tool_call_id: Any = None, **_: Any) -> None:
+                      task_id: Any = None, turn_id: Any = None, tool_call_id: Any = None, **_: Any) -> None:
         try:
             if not self.enabled() or not isinstance(tool_call_id, str) or not 0 < len(tool_call_id) <= 256:
                 return None
@@ -254,23 +258,28 @@ class PredictiveProjector:
             intent = self._intent(scope)
             if version is None or intent is None:
                 return None
+            turn_key = OutputCompactionGuard._identity(turn_id, max_length=256) or ""
             state = {
                 "intent": intent[0],
                 "schema_version": version,
                 "field_groups": {gid: spec[0] for gid, spec in SCHEMAS[version][2].items()},
             }
             self.service.submit(
-                (*scope, tool_call_id),
+                (*scope, turn_key, tool_call_id),
                 functools.partial(self._decide, state, version),
-                metadata={"schema": version, "intent_hash": intent[1]},
+                metadata={"schema": version, "intent_hash": intent[1], "turn_id": turn_key},
             )
         except Exception:  # noqa: BLE001 -- an observer must never affect the tool
             pass
         return None
 
     def _decide(self, state: dict[str, Any], version: str) -> list[str]:
+        if not self.enabled():
+            return []
         client = self.client_factory()
         try:
+            if not self.enabled():
+                return []
             with request_budget_scope(client, max_requests=1, deadline_seconds=self.deadline_seconds):
                 response = client.decide(state, QUESTIONS[version], public_or_sanitized_data_ack=True)
         finally:
@@ -278,15 +287,20 @@ class PredictiveProjector:
         return parse_policy(response.get("answers"), version, self.omit_threshold)
 
     def transform_tool_result(self, tool_name: Any = "", args: Any = None, result: Any = None,
-                              session_id: Any = "", task_id: Any = None, tool_call_id: Any = None,
-                              status: Any = None, error_type: Any = None, ok: Any = None, **_: Any) -> str | None:
+                              session_id: Any = "", task_id: Any = None, turn_id: Any = None,
+                              tool_call_id: Any = None, status: Any = None, error_type: Any = None,
+                              error: Any = None, error_message: Any = None, ok: Any = None, **_: Any) -> str | None:
         try:
-            return self._transform(result, session_id, task_id, tool_call_id, status, error_type, ok)
+            return self._transform(
+                result, session_id, task_id, turn_id, tool_call_id, status, error_type, error, error_message, ok
+            )
         except Exception:  # noqa: BLE001 -- fail open to the stock result
             return None
 
-    def _transform(self, result, session_id, task_id, tool_call_id, status, error_type, ok) -> str | None:
-        if not self.enabled() or error_type or ok is False or not isinstance(result, str):
+    def _transform(
+        self, result, session_id, task_id, turn_id, tool_call_id, status, error_type, error, error_message, ok
+    ) -> str | None:
+        if not self.enabled() or error_type or error or error_message or ok is False or not isinstance(result, str):
             return None
         if status is not None and (not isinstance(status, str) or status.lower() not in _OK_STATUSES):
             return None
@@ -294,13 +308,19 @@ class PredictiveProjector:
         scope = self._scope(session_id, task_id)
         if size < self.min_bytes or size > MAX_RESULT_BYTES or scope is None or not isinstance(tool_call_id, str):
             return None
-        ready = self.service.pop_ready((*scope, tool_call_id))
+        turn_key = OutputCompactionGuard._identity(turn_id, max_length=256) or ""
+        ready = self.service.pop_ready((*scope, turn_key, tool_call_id))
         intent = self._intent(scope)
         if ready is None or intent is None:
             return None
         policy, metadata = ready
         version = metadata.get("schema")
-        if metadata.get("intent_hash") != intent[1] or version not in SCHEMAS or not isinstance(policy, list):
+        if (
+            metadata.get("intent_hash") != intent[1]
+            or metadata.get("turn_id") != turn_key
+            or version not in SCHEMAS
+            or not isinstance(policy, list)
+        ):
             return None
         data = json.loads(result, object_pairs_hook=_unique_object)
         if isinstance(data, dict) and (
@@ -310,6 +330,7 @@ class PredictiveProjector:
             or data.get("ok") is False
             or data.get("success") is False
             or data.get("isError") is True
+            or (isinstance(data.get("status"), str) and data["status"].lower() not in _OK_STATUSES)
             or ANNOTATION in data
         ):
             return None
@@ -323,48 +344,76 @@ class PredictiveProjector:
         drop = frozenset(key for gid in omitted for key in SCHEMAS[version][2][gid][1])
         container, records = match
         projected_records = [_project(record, drop) for record in records]
-        if container is None:
-            projected: dict[str, Any] = {"items": projected_records}
-        elif container == "":
-            projected = dict(projected_records[0])
-        else:
-            projected = {**data, container: projected_records}
         artifact_id = secrets.token_hex(12)
-        note = {"schema": version, "outcome": outcome, "omitted_groups": omitted,
-                "artifact_id": artifact_id, "saved_bytes": 0}
-        projected[ANNOTATION] = note
-        note["saved_bytes"] = size - len(json.dumps(projected, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-        text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
-        if note["saved_bytes"] < MIN_SAVED_BYTES or not self._archive(artifact_id, result):
+        if container is None:
+            # Preserve root JSON array shape without wrapping or injecting synthetic elements.
+            text = json.dumps(projected_records, ensure_ascii=False, allow_nan=False)
+            saved_bytes = size - len(text.encode("utf-8"))
+        else:
+            projected = dict(projected_records[0]) if container == "" else {**data, container: projected_records}
+            note = {
+                "schema": version, "outcome": outcome, "omitted_groups": omitted,
+                "artifact_id": artifact_id, "saved_bytes": 0,
+            }
+            projected[ANNOTATION] = note
+            for _ in range(3):
+                text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
+                saved_bytes = size - len(text.encode("utf-8"))
+                if note["saved_bytes"] == saved_bytes:
+                    break
+                note["saved_bytes"] = saved_bytes
+            else:
+                text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
+                saved_bytes = size - len(text.encode("utf-8"))
+        if saved_bytes < MIN_SAVED_BYTES or not self._archive(artifact_id, result):
             return None
         return text
 
     def _archive(self, artifact_id: str, raw: str) -> bool:
         """Write the original result to a private bounded directory; False on any failure."""
-        try:
-            base = (self.data_dir or receipt_state._plugin_data_dir)()
-            if base is None:
+        with _ARCHIVE_LOCK:
+            created: Path | None = None
+            try:
+                base = (self.data_dir or receipt_state._plugin_data_dir)()
+                if base is None:
+                    return False
+                directory = receipt_state._ensure_private_dir(Path(base) / ARTIFACT_DIR)
+                if directory.is_symlink():
+                    return False
+                path = directory / f"{artifact_id}.json"
+                if path.exists() or path.is_symlink():
+                    return False
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(path, flags, 0o600)
+                created = path
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    if os.name == "nt":
+                        receipt_state._apply_private_permissions(path)
+                    else:
+                        os.fchmod(handle.fileno(), 0o600)
+                    handle.write(raw)
+                if path.is_symlink() or not path.is_file():
+                    raise OSError("archived artifact failed post-write verification")
+                entries = []
+                with os.scandir(directory) as scan:
+                    for entry in scan:
+                        if (
+                            entry.name.endswith(".json")
+                            and entry.path != str(path)
+                            and entry.is_file(follow_symlinks=False)
+                        ):
+                            entries.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.path))
+                keep_other = max(0, MAX_ARTIFACTS - 1)
+                for _, stale in sorted(entries)[: max(0, len(entries) - keep_other)]:
+                    try:
+                        os.unlink(stale)
+                    except OSError:
+                        pass
+                return path.is_file() and not path.is_symlink()
+            except Exception:  # noqa: BLE001 -- never project without an archived original
+                if created is not None:
+                    try:
+                        os.unlink(created)
+                    except OSError:
+                        pass
                 return False
-            directory = receipt_state._ensure_private_dir(Path(base) / ARTIFACT_DIR)
-            path = directory / f"{artifact_id}.json"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(path, flags, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                if os.name == "nt":
-                    receipt_state._apply_private_permissions(path)
-                else:
-                    os.fchmod(handle.fileno(), 0o600)
-                handle.write(raw)
-            entries = []
-            with os.scandir(directory) as scan:
-                for entry in scan:
-                    if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
-                        entries.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.path))
-            for _, stale in sorted(entries)[:-MAX_ARTIFACTS]:
-                try:
-                    os.unlink(stale)
-                except OSError:
-                    pass
-            return True
-        except Exception:  # noqa: BLE001 -- never project without an archived original
-            return False

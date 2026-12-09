@@ -20,7 +20,7 @@ _COUNTERS = ("submitted", "dropped_full", "ready_hits", "not_ready_misses", "err
 
 
 class AsyncDecisionService:
-    """Run at most ``max_pending`` decisions on lazily created daemon threads."""
+    """Run at most ``max_pending`` queued+active decisions on lazy daemon threads."""
 
     def __init__(
         self,
@@ -36,6 +36,7 @@ class AsyncDecisionService:
         self._ttl = float(ttl_seconds)
         self._lock = threading.Lock()
         self._closed = False
+        self._in_flight = 0  # counts every queued (including cancelled) and running item
         self._queue: queue.SimpleQueue[tuple[Future[Any], Callable[[], Any]] | None] = queue.SimpleQueue()
         self._workers: list[threading.Thread] = []
         self._entries: OrderedDict[Hashable, tuple[Future[Any], float, dict[str, Any]]] = OrderedDict()
@@ -53,12 +54,16 @@ class AsyncDecisionService:
             if item is None:
                 return
             future, fn = item
-            if not future.set_running_or_notify_cancel():
-                continue
             try:
-                future.set_result(fn())
-            except BaseException as exc:  # noqa: BLE001 -- stored on Future, never leaked
-                future.set_exception(exc)
+                if not future.set_running_or_notify_cancel():
+                    continue
+                try:
+                    future.set_result(fn())
+                except BaseException as exc:  # noqa: BLE001 -- stored on Future, never leaked
+                    future.set_exception(exc)
+            finally:
+                with self._lock:
+                    self._in_flight = max(0, self._in_flight - 1)
 
     def _ensure_workers_locked(self) -> None:
         if len(self._workers) >= self._max_workers:
@@ -77,10 +82,7 @@ class AsyncDecisionService:
         with self._lock:
             now = time.monotonic()
             self._evict(now)
-            if self._closed:
-                self._counts["dropped_full"] += 1
-                return False
-            if sum(1 for future, _, _ in self._entries.values() if not future.done()) >= self._max_pending:
+            if self._closed or self._in_flight >= self._max_pending:
                 self._counts["dropped_full"] += 1
                 return False
             self._ensure_workers_locked()
@@ -89,6 +91,7 @@ class AsyncDecisionService:
             if previous is not None:
                 previous[0].cancel()
             self._entries[key] = (future, now, dict(metadata or {}))
+            self._in_flight += 1
             self._counts["submitted"] += 1
             self._evict(now)
             self._queue.put((future, fn))
@@ -114,7 +117,7 @@ class AsyncDecisionService:
     def stats(self) -> dict[str, int]:
         with self._lock:
             counts = dict(self._counts)
-            counts["pending"] = sum(1 for future, _, _ in self._entries.values() if not future.done())
+            counts["pending"] = self._in_flight
             return counts
 
     def shutdown(self) -> None:

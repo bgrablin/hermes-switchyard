@@ -80,7 +80,8 @@ class ToolEligibilityAndPolicyTests(unittest.TestCase):
     def test_only_explicit_read_tools_are_eligible(self):
         for name in ("terminal", "execute_code", "write_file", "patch", "read_file", "skill_view",
                      "delegate_task", "mcp_github_create_issue", "mcp_github_add_comment",
-                     "mcp_filesystem_read_file", "mcp_kv_get", "web_extract", ""):
+                     "mcp_filesystem_read_file", "mcp_kv_get", "web_extract",
+                     "web_search_and_save", "jev_session_search_rerank", ""):
             self.assertIsNone(pp.schema_for_tool(name), name)
         self.assertEqual(pp.schema_for_tool("mcp_github_list_issues"), "github_items_v1")
         self.assertEqual(pp.schema_for_tool("github_get_pull_request"), "github_items_v1")
@@ -117,15 +118,19 @@ class ProjectorTests(unittest.TestCase):
                                                 data_dir=lambda: self.tmp)
 
     def _run(self, result, *, message="Which open issues mention login?", tool="mcp_github_list_issues",
-             call_id="c1", **transform):
+             call_id="c1", turn_id="turn-1", **transform):
         self.projector.capture_intent(user_message=message, **SCOPE)
-        self.projector.on_tool_start(tool_name=tool, args={"repo": SECRET_ARG}, tool_call_id=call_id, **SCOPE)
+        self.projector.on_tool_start(
+            tool_name=tool, args={"repo": SECRET_ARG}, turn_id=turn_id, tool_call_id=call_id, **SCOPE
+        )
         scope = self.projector._scope(SCOPE["session_id"], SCOPE["task_id"])
-        entry = self.service._entries.get((*scope, call_id)) if scope is not None else None
+        entry = self.service._entries.get((*scope, turn_id, call_id)) if scope is not None else None
         if entry is not None:
             entry[0].result(timeout=5)
         return self.projector.transform_tool_result(
-            tool_name=tool, result=result, tool_call_id=call_id, **{"status": "ok", **SCOPE, **transform})
+            tool_name=tool, result=result, turn_id=turn_id, tool_call_id=call_id,
+            **{"status": "ok", **SCOPE, **transform},
+        )
 
     def test_projects_optional_groups_keeps_every_record_and_archives_original(self):
         raw = _issues()
@@ -135,10 +140,11 @@ class ProjectorTests(unittest.TestCase):
         self.assertEqual(len(data["items"]), 12)
         self.assertEqual(data["total_count"], 12)
         for item in data["items"]:
-            self.assertEqual(set(item), {"number", "title", "state", "html_url", "labels", "user"})
+            self.assertEqual(set(item), {"number", "node_id", "title", "state", "html_url", "labels", "user"})
         note = data[pp.ANNOTATION]
         self.assertEqual((note["schema"], note["outcome"]), ("github_items_v1", "complete"))
         self.assertEqual(note["omitted_groups"], ["body", "reactions_and_meta"])
+        self.assertEqual(note["saved_bytes"], len(raw.encode("utf-8")) - len(projected.encode("utf-8")))
         self.assertGreaterEqual(note["saved_bytes"], 512)
         artifact = self.tmp / pp.ARTIFACT_DIR / f"{note['artifact_id']}.json"
         self.assertEqual(artifact.read_text(encoding="utf-8"), raw)
@@ -164,8 +170,11 @@ class ProjectorTests(unittest.TestCase):
         # Warning payloads always pass through unmodified.
         self.assertIsNone(self._run(json.dumps({"results": results, "warnings": ["rate limited"]}),
                                     tool="web_search", call_id="c_warn"))
-        wrapped = json.loads(self._run(json.dumps(results), tool="web_search", call_id="c3"))
-        self.assertEqual(len(wrapped["items"]), 10)
+        # Root JSON arrays preserve their array shape without wrapping.
+        array_out = json.loads(self._run(json.dumps(results), tool="web_search", call_id="c3"))
+        self.assertIsInstance(array_out, list)
+        self.assertEqual(len(array_out), 10)
+        self.assertEqual([set(r) for r in array_out], [{"url", "title"}] * 10)
 
     def test_fail_open_cases_return_none(self):
         raw = _issues()
@@ -175,6 +184,7 @@ class ProjectorTests(unittest.TestCase):
             "ineligible tool": dict(tool="terminal"),
             "error status": dict(status="error"),
             "failed status": dict(status="failed"),
+            "error kwarg": dict(error="boom"),
             "ok false": dict(ok=False),
             "error type": dict(error_type="tool_error"),
         }
@@ -186,26 +196,32 @@ class ProjectorTests(unittest.TestCase):
         self.assertIsNone(self._run(json.dumps({"error": "x" * 5000}), call_id="err"))
         self.assertIsNone(self._run(json.dumps({"ok": False, "items": json.loads(raw)["items"]}), call_id="okf"))
         self.assertIsNone(self._run(json.dumps({"isError": True, "items": json.loads(raw)["items"]}), call_id="ise"))
+        self.assertIsNone(self._run(json.dumps({"status": "error", "items": json.loads(raw)["items"]}), call_id="st"))
         self.assertIsNone(self._run("not json " * 1000, call_id="text"))
         self.assertIsNone(self._run(json.dumps({"items": [{"name": "no number"}] * 200}), call_id="shape"))
         self.client.probability = 0.7
         self.assertIsNone(self._run(raw, call_id="weak"))
 
-    def test_unfinished_decision_never_blocks_and_intent_change_invalidates(self):
+    def test_unfinished_decision_never_blocks_and_turn_or_consent_changes_invalidate(self):
         gate = threading.Event()
         self.addCleanup(gate.set)
         self.projector.capture_intent(user_message="List the open issues", **SCOPE)
         with mock.patch.object(self.projector, "_decide", lambda *_: gate.wait(5)):
-            self.projector.on_tool_start(tool_name="mcp_github_list_issues", tool_call_id="slow", **SCOPE)
+            self.projector.on_tool_start(tool_name="mcp_github_list_issues", turn_id="t1", tool_call_id="slow", **SCOPE)
         self.assertIsNone(self.projector.transform_tool_result(
-            tool_name="mcp_github_list_issues", result=_issues(), tool_call_id="slow", status="ok", **SCOPE))
+            tool_name="mcp_github_list_issues", result=_issues(), turn_id="t1", tool_call_id="slow",
+            status="ok", **SCOPE))
+        # Different turn_id with reused tool_call_id cannot consume another turn's decision.
         self.projector.capture_intent(user_message="Summarize issue 3", **SCOPE)
-        self.projector.on_tool_start(tool_name="mcp_github_list_issues", tool_call_id="c9", **SCOPE)
+        self.projector.on_tool_start(tool_name="mcp_github_list_issues", turn_id="t2", tool_call_id="c9", **SCOPE)
         scope = self.projector._scope(SCOPE["session_id"], SCOPE["task_id"])
-        self.service._entries[(*scope, "c9")][0].result(timeout=5)
-        self.projector.capture_intent(user_message="A different request now", **SCOPE)
+        self.service._entries[(*scope, "t2", "c9")][0].result(timeout=5)
         self.assertIsNone(self.projector.transform_tool_result(
-            tool_name="mcp_github_list_issues", result=_issues(), tool_call_id="c9", status="ok", **SCOPE))
+            tool_name="mcp_github_list_issues", result=_issues(), turn_id="t1", tool_call_id="c9",
+            status="ok", **SCOPE))
+        # Revoked consent before worker executes skips Jev call completely.
+        self.projector.enabled = lambda: False
+        self.assertEqual(self.projector._decide({"intent": "x"}, "github_items_v1"), [])
 
     def test_disabled_projector_submits_nothing(self):
         self.projector.enabled = lambda: False
