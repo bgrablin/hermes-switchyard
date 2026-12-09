@@ -194,6 +194,7 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
                 "repeated_output_compaction",
                 "predictive_field_projection",
                 "cohort_delegation_routing",
+                "predictive_skill_staging",
             }
         )
         with tempfile.TemporaryDirectory(prefix="switchyard-manifest-home-") as home, mock.patch.dict(

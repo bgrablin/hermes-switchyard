@@ -237,6 +237,30 @@ def _coerce_bounded_text(value: Any, max_chars: int) -> str:
     return ""
 
 
+# The bundled operations guide only helps turns about Switchyard or Jev
+# themselves. Automatic routing never offers it otherwise, so a general prompt
+# cannot pay for loading it. An explicit "use hermes-switchyard-operations"
+# still wins through the separate explicit-override pool.
+OPERATIONS_SKILL_NAME = "hermes-switchyard-operations"
+_OPERATIONS_TOPIC_RE = re.compile(r"\b(?:switchyard|jev)\b", re.IGNORECASE)
+
+
+def mentions_switchyard_topic(task: Any) -> bool:
+    """True when the turn text names Switchyard or Jev as a whole word."""
+    return _OPERATIONS_TOPIC_RE.search(_coerce_bounded_text(task, MAX_TASK_CHARS)) is not None
+
+
+def routing_candidate_pool(task: Any, candidates: Any) -> tuple[Any, ...]:
+    """Drop the operations guide from automatic routing unless the turn is about it."""
+    pool = tuple(candidates or ())
+    if mentions_switchyard_topic(task):
+        return pool
+    return tuple(
+        item for item in pool
+        if (item.get("name") if isinstance(item, Mapping) else item) != OPERATIONS_SKILL_NAME
+    )
+
+
 def _coerce_text(value: Any) -> str:
     """Return bounded user-task text for the hosted decision boundary."""
     return _coerce_bounded_text(value, MAX_TASK_CHARS)
@@ -1012,7 +1036,9 @@ class AutomaticSkillRecommender:
         candidates_from_prompt: bool = False,
         turn_egress_policy: Any = None,
         egress_policy: Any = None,
+        restrict_to: Any = None,
     ) -> dict[str, Any]:
+        """Recommend one skill. ``restrict_to`` narrows the pool to those exact names."""
         del candidates_from_prompt  # retained for callback compatibility
         if self.routing_mode == "off":
             result = self._empty_result(
@@ -1057,6 +1083,10 @@ class AutomaticSkillRecommender:
                 candidate_set = _validate_candidates(candidates, limit=None)
             except ValueError:
                 candidate_set = ()
+        candidate_set = routing_candidate_pool(task_text, candidate_set)
+        if restrict_to is not None:
+            allowed = _candidate_names(restrict_to)
+            candidate_set = tuple(item for item in candidate_set if item["name"] in allowed)
         if not candidate_set:
             result = self._empty_result(
                 routing_mode=self.routing_mode,
@@ -2221,6 +2251,7 @@ def build_pre_llm_call_hook(
     environ: Mapping[str, str] | None = None,
     context_max_chars: Callable[[], int | None] | None = None,
     skill_view_recorder: Callable[..., Any] | None = None,
+    predictive_stager: Any = None,
 ) -> Callable[..., dict[str, Any] | None] | None:
     """Build a genuine Hermes ``pre_llm_call`` callback, or disable it.
 
@@ -2228,6 +2259,8 @@ def build_pre_llm_call_hook(
     that records which skills the model then loads with ``skill_view`` in the
     same turn. ``skill_view_recorder`` is the opt-in Hermes repeat-view record;
     it is called only after a pre-loaded SKILL.md fits ``context_max_chars``.
+    ``predictive_stager`` is the opt-in post-turn stager; its staged result can
+    preload a skill with no blocking Jev call or narrow hosted routing.
     """
     if enabled is not True:
         return None
@@ -2519,6 +2552,28 @@ def build_pre_llm_call_hook(
         )
         override_pool = _merge_override_candidate_pools(candidates, registry_for_override)
         turn_catalog["names"] = _candidate_names(override_pool)
+        # Opt-in predictive stage from the previous turn: a local read, never a Jev call.
+        stage_mode, stage_skill, stage_pool = "fallback", None, None
+        if (
+            predictive_stager is not None
+            and session_key is not None
+            and recommender.routing_mode == "hosted_sanitized"
+        ):
+            try:
+                policy = turn_egress_policy if turn_egress_policy is not None else egress_policy
+                stage_mode, stage_skill, stage_pool = predictive_stager.resolve_for_turn(
+                    session_key,
+                    user_message,
+                    candidates,
+                    turn_id=turn_id,
+                    egress_allowed=bool(
+                        recommender.public_or_sanitized_data_ack
+                        and (policy is None or evaluate_turn_egress_policy(policy).allowed)
+                    ),
+                )
+            except Exception:  # noqa: BLE001 -- staging never breaks routing
+                logger.debug("predictive skill stage was not read", exc_info=True)
+                stage_mode, stage_skill, stage_pool = "fallback", None, None
         # Explicit skill instructions win before any local/hosted selection so a
         # determined turn never pays for a hosted Jev request.
         override = _explicit_skill_override(user_message, override_pool)
@@ -2584,13 +2639,35 @@ def build_pre_llm_call_hook(
             recommender.adoption_capable = _any_candidate_adoptable(
                 candidates, mandatory_skills
             )
-        result = recommender.recommend(
-            user_message,
-            candidates=catalog_candidates,
-            candidates_from_prompt=False,
-            turn_egress_policy=turn_egress_policy,
-            egress_policy=egress_policy,
-        )
+        if stage_mode == "zero_rtt" and isinstance(stage_skill, str) and stage_skill:
+            # The staged skill was chosen off-path after the previous turn; this
+            # turn makes no Jev request. The receipt records a local selection.
+            result = {
+                "status": "selected",
+                "selected": stage_skill,
+                "source": "local",
+                "abstention_reason": None,
+                "routing_mode": recommender.routing_mode,
+                "routing_status": "local_selection",
+                "routing_reason": "predictive_stage_hit",
+                "hosted_attempted": False,
+                "candidate_count": len(candidates) if isinstance(candidates, (list, tuple)) else 0,
+                "candidates_considered": [stage_skill],
+                "cache_hit": False,
+                "request_count": 0,
+                "shortlist_policy": "predictive_stage_hit",
+            }
+        else:
+            if stage_mode == "zero_rtt":
+                stage_mode = "fallback"
+            result = recommender.recommend(
+                user_message,
+                candidates=catalog_candidates,
+                candidates_from_prompt=False,
+                turn_egress_policy=turn_egress_policy,
+                egress_policy=egress_policy,
+                restrict_to=stage_pool if stage_mode == "shortlist" else None,
+            )
         turn_receipt = build_routing_receipt(result)
         setattr(on_pre_llm_call, "last_result", dict(result))
         setattr(on_pre_llm_call, "last_receipt", dict(turn_receipt))
@@ -2724,6 +2801,13 @@ def build_pre_llm_call_hook(
                     "context": loaded_context or _format_recommendation(selected),
                     "metadata": metadata,
                 }
+        if predictive_stager is not None and "skill_recommendation" in metadata:
+            if stage_mode == "zero_rtt":
+                metadata["skill_recommendation"]["source"] = "predictive_stage_hit"
+            metadata["predictive_skill_stage"] = {
+                "mode": stage_mode,
+                "narrowed_count": len(stage_pool) if stage_mode == "shortlist" and stage_pool else 0,
+            }
         # The routing snapshots were taken before the final receipt save.
         # Refresh only the save outcome so they report it accurately.
         for name in ("last_metadata", "last_routing_metadata"):
