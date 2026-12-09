@@ -324,7 +324,7 @@ Proven off-critical-path and large-catalog features start **on** with zero defau
 
 | Goal | Command to run |
 | --- | --- |
-| Activate Switchyard's cache-locked context engine in Hermes | `hermes config set context.engine switchyard-cache-locked` |
+| Activate Switchyard's cache-locked context engine in Hermes | `hermes switchyard compaction enable` *(or `hermes config set context.engine switchyard-cache-locked`)* |
 | Keep automatic skill routing strictly on your machine (no Jev calls) | `hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_routing_mode local_only` |
 | Restrict hosted skill routing to bare names (no descriptions) | `hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_hosted_detail names` |
 | Turn off automatic skill routing or predictive field projection | `hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation false` *(or `predictive_field_projection false`)* |

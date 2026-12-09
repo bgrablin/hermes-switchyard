@@ -28,7 +28,7 @@ An empty string (`""`) or empty list (`[]`) means "nothing configured." The defa
 
 | I want to… | Setting | Value |
 | --- | --- | --- |
-| Activate Switchyard's cache-locked context engine in Hermes | `context.engine` *(Hermes setting)* | `switchyard-cache-locked` |
+| Activate Switchyard's cache-locked context engine in Hermes | `hermes switchyard compaction enable` *(or `context.engine: switchyard-cache-locked`)* | `switchyard-cache-locked` |
 | Keep automatic skill routing strictly on my machine | `automatic_skill_routing_mode` | `local_only` |
 | Restrict hosted skill routing to bare skill names | `automatic_skill_hosted_detail` | `names` |
 | Turn off automatic skill routing or predictive field projection | `automatic_skill_recommendation` / `predictive_field_projection` | `false` |

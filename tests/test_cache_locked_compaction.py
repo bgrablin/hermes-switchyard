@@ -773,5 +773,135 @@ class OfflineSeamTests(unittest.TestCase):
             self.assertIsNone(host_compat.build_fallback_compressor(model="m"))
 
 
+class CompactionCliTests(HermesHomeTestCase):
+    def _cli(self, *argv: str) -> tuple[int, str]:
+        import argparse
+        import io
+        from contextlib import redirect_stdout
+        import hermes_switchyard as plugin
+
+        parser = argparse.ArgumentParser()
+        plugin._setup_cli(parser)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = plugin._cli_handler(parser.parse_args(list(argv)))
+        return code, buf.getvalue()
+
+    def test_enable_disable_and_custom_engine_protection(self):
+        import json
+        import hermes_switchyard as plugin
+
+        store: dict = {}
+
+        def fake_load():
+            return json.loads(json.dumps(store))
+
+        def fake_save(cfg):
+            store.clear()
+            store.update(json.loads(json.dumps(cfg)))
+
+        def fake_require(mod, attr):
+            if (mod, attr) == ("hermes_cli.config", "load_config"):
+                return fake_load
+            if (mod, attr) == ("hermes_cli.config", "save_config"):
+                return fake_save
+            raise AssertionError(f"unexpected {mod}.{attr}")
+
+        with mock.patch.object(plugin, "require_host_attr", side_effect=fake_require):
+            code, out = self._cli("compaction", "enable", "--json")
+            self.assertEqual(code, 0)
+            payload = json.loads(out)
+            self.assertTrue(payload["ok"] and payload["changed"])
+            self.assertEqual(store["context"]["engine"], "switchyard-cache-locked")
+
+            # Idempotent re-enable.
+            code2, out2 = self._cli("compaction", "enable", "--json")
+            self.assertEqual(code2, 0)
+            self.assertFalse(json.loads(out2)["changed"])
+
+            # Disable reverts to compressor.
+            code3, out3 = self._cli("compaction", "disable", "--json")
+            self.assertEqual(code3, 0)
+            self.assertEqual(store["context"]["engine"], "compressor")
+
+            # Custom third-party engine is never overwritten without --force.
+            store["context"]["engine"] = "custom-third-party"
+            code4, out4 = self._cli("compaction", "enable", "--json")
+            self.assertEqual(code4, 1)
+            self.assertEqual(json.loads(out4)["reason"], "custom_engine_configured")
+            self.assertEqual(store["context"]["engine"], "custom-third-party")
+
+            # --force overrides custom engine when operator explicitly requests it.
+            code5, out5 = self._cli("compaction", "enable", "--force", "--json")
+            self.assertEqual(code5, 0)
+            self.assertEqual(store["context"]["engine"], "switchyard-cache-locked")
+
+    def test_compaction_status_is_read_only_and_status_prints_inactive_hint(self):
+        import json
+        import hermes_switchyard as plugin
+
+        with (
+            mock.patch.object(plugin, "_active_host_context_engine", return_value="compressor"),
+            mock.patch.dict(
+                plugin._RUNTIME_STATUS,
+                {
+                    "cache_locked_compaction": {
+                        "enabled": True,
+                        "registered": True,
+                        "engine_name": "switchyard-cache-locked",
+                    }
+                },
+            ),
+            mock.patch.object(plugin, "_secret", return_value="k"),
+            mock.patch.object(plugin.legacy_cleanup, "status_warnings", return_value=[]),
+            mock.patch.object(plugin, "_cwd_shadow_warning", return_value=None),
+            mock.patch.object(plugin, "_tool_exposure_report", return_value=plugin._unavailable_exposure("test")),
+        ):
+            code, out = self._cli("compaction", "status", "--json")
+            self.assertEqual(code, 0)
+            info = json.loads(out)
+            self.assertEqual(info["host_context_engine"], "compressor")
+            self.assertIs(info["active_in_host"], False)
+            self.assertIs(info["registered"], True)
+
+            s_code, s_out = self._cli("status")
+            self.assertEqual(s_code, 0)
+            self.assertIn("hermes switchyard compaction enable", s_out)
+
+    def test_setup_activates_cache_locked_by_default_and_honors_opt_out(self):
+        import hermes_switchyard as plugin
+
+        ensure_ok = {"ok": True, "added": [], "focus_override": {"active": False}}
+        fake_cfg = mock.Mock()
+        fake_prompt = mock.Mock()
+        fake_prompt.masked_secret_prompt.return_value = "test-key"
+
+        with (
+            mock.patch.dict(
+                "sys.modules",
+                {
+                    "hermes_cli": mock.Mock(config=fake_cfg, secret_prompt=fake_prompt),
+                    "hermes_cli.config": fake_cfg,
+                    "hermes_cli.secret_prompt": fake_prompt,
+                },
+            ),
+            mock.patch.object(plugin, "ensure_platform_toolsets", return_value=ensure_ok),
+            mock.patch.object(
+                plugin,
+                "configure_cache_locked_compaction",
+                return_value={"ok": True, "changed": True, "engine": "switchyard-cache-locked", "reason": "enabled"},
+            ) as cfg_mock,
+        ):
+            code, out = self._cli("setup", "--provider", "typesafe")
+            self.assertEqual(code, 0)
+            cfg_mock.assert_called_once_with(enable=True, force=False)
+            self.assertIn("switchyard-cache-locked", out)
+
+            cfg_mock.reset_mock()
+            code2, _ = self._cli("setup", "--provider", "typesafe", "--no-cache-locked-compaction")
+            self.assertEqual(code2, 0)
+            cfg_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
