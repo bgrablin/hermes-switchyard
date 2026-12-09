@@ -11,7 +11,7 @@ It never changes your system prompt, toolsets, active model, provider, credentia
 There are two ways to choose:
 
 - **Local:** on-device word matching. It costs nothing and sends nothing.
-- **Hosted:** asks Jev. This sends only a bounded, scrubbed copy of your current message and the candidate skill **names**.
+- **Hosted:** asks Jev. By default (`automatic_skill_hosted_detail: descriptions`), this sends a bounded, scrubbed copy of your current message (or the host allow-envelope payload), candidate skill names, and bounded locally scanned Stage-2 finalist / predictive-staging descriptions (set `automatic_skill_hosted_detail: names` to send bare skill names only).
 
 The defaults are hosted (`hosted_sanitized`), `load`, and the standing acknowledgement `true`. Hosting requires `load` mode, the acknowledgement, and one of these:
 
@@ -286,7 +286,7 @@ All settings live under `plugins.entries.hermes-switchyard.settings`. They are r
 
 | Key | Default | Effect |
 | --- | ---: | --- |
-| `automatic_skill_recommendation` | `false` | Opt-in master switch. Registers the automatic `pre_llm_call` hook (and, in `load` mode when `automatic_skill_routing_mode` is not `off`, one static session-frozen `hermes-switchyard.preloaded-skills` prompt section). `false` registers no skill-routing hooks or prompt section. |
+| `automatic_skill_recommendation` | `true` | Master switch (active on auto-discovered catalogs of `>= 40` skills by default, or explicit `automatic_skill_candidates`). Registers the automatic `pre_llm_call` hook (and, in `load` mode when `automatic_skill_routing_mode` is not `off`, one static session-frozen `hermes-switchyard.preloaded-skills` prompt section). `false` registers no skill-routing hooks or prompt section. |
 | `automatic_skill_consumer_mode` | `load` | `load` calls Hermes' normal skill loader once per accepted turn, reports typed load results, and is required for hosted Jev. `advisory` only adds recommendation context and can't authorize hosting (`consumer_contract_unmet`). |
 | `automatic_skill_candidates` | `[]` | Explicit list of strings or `{name, description}` objects. Empty uses your full profile registry. |
 | `automatic_skill_local_threshold` | `0.20` | Minimum local word-overlap score, clamped to `[0, 1]`. |
@@ -299,7 +299,7 @@ All settings live under `plugins.entries.hermes-switchyard.settings`. They are r
 | `automatic_skill_light_turn_bypass` | `true` | Skip hosted routing for acknowledgements, greeting-style instructions, and read-only listings of the current directory that state no changes may be made (other paths stay hosted). Open-ended explanations stay hosted. It runs after `routing_mode=off` and explicit-skill override, so those keep precedence. The optional early probe also refuses when a turn looks like an explicit skill use. `false` forces hosted evaluation on those turns. |
 | `automatic_skill_early_light_bypass_before_discover` | `true` | Run the light-turn check before reading the catalog. Fail-open; consequential and explicit-override turns still read the catalog. |
 | `automatic_skill_honor_no_skill_gate` | `true` | When `true` (default), skip hosted fan-out under `always` when local word overlap is near zero. Set `false` to restore full fan-out for short, opaque tasks such as `fix ci`. |
-| `automatic_skill_public_or_sanitized_data_ack` | `true` | Your attestation that hosted routing may send bounded task text and candidate names to Jev. Not DLP. Private, employer, regulated, credential, payment, and verification content stay prohibited. `local_only` never sends anything. |
+| `automatic_skill_public_or_sanitized_data_ack` | `true` | Your attestation that hosted routing may send bounded task text, candidate names, and (under default `descriptions`) bounded scanned descriptions to Jev. Not DLP. Private, employer, regulated, credential, payment, and verification content stay prohibited. `local_only` never sends anything. |
 | `automatic_skill_mandatory_skills` | `[]` | Exact skill IDs treated as mandatory. In `load` mode, a different pick isn't loaded and is recorded as `mandatory_conflict`. |
 | `automatic_skill_record_skill_view` | `false` | Opt-in experiment. In `load` mode, after a pre-load fits the hook context limit, also record it in Hermes' repeat-view dedup so a model repeat `skill_view` returns Hermes' `unchanged` stub. Cross-turn Switchyard pre-load dedup (`already_loaded`) runs automatically in `load` mode without enabling this flag and re-injects automatically after compaction or `/rewind`; Hermes' own repeat-view record is not cleared on retried or undone turns, so keep this flag off until measured. |
 | `automatic_skill_two_stage` | `true` | Use the bounded two-stage selector. `false` keeps the older full-catalog path. |
@@ -336,14 +336,14 @@ A selected route is an auditable recommendation. It never changes the Hermes run
 
 **The local path** sends nothing to Jev. Your task still goes to your chosen Hermes model as part of the normal turn, so local matching isn't a DLP control.
 
-**The hosted path** sends, by default, only the authorized bounded task text and exact candidate names to your Jev endpoint.
+**The hosted path** sends the authorized bounded task text, exact candidate names, and — by default (`automatic_skill_hosted_detail=descriptions`) — bounded, locally scanned descriptions for stage-two finalists and predictive-staging shortlists/facets to your Jev endpoint.
 
-- `automatic_skill_hosted_detail=descriptions` adds bounded descriptions for stage-two finalists.
-- `excerpt` also adds bounded `SKILL.md` excerpts for stage-two finalists.
+- `automatic_skill_hosted_detail=names` restricts hosted skill metadata to bare skill names only.
+- `excerpt` also adds bounded ≤1,200-character `SKILL.md` excerpts for stage-two finalists (note that a short, clean `SKILL.md` body fitting within 1,200 characters can be sent in full aside from whitespace normalization).
 - `compact_descriptions` sends one locally scanned, Hermes-redacted ≤120-character snippet per offered skill in stage one (a skill whose snippet fails screening degrades only that skill to its bare name; without Hermes' redactor no snippets are sent).
-- All opt-in detail levels are screened locally, not DLP.
+- All detail levels are screened locally, not DLP.
 
-History and full skill bodies always stay local. A clean local classification says nothing about the provider's retention, data residency, or zero-data-retention terms.
+History always stays local, and `SKILL.md` bodies stay local under `names`, `descriptions`, and `compact_descriptions`. A clean local classification says nothing about the provider's retention, data residency, or zero-data-retention terms.
 
 **Your Jev key** is separate from any Codex or ChatGPT subscription. Save it only through the masked setup command, never in a URL, shell history, config value, repository file, or issue report:
 
