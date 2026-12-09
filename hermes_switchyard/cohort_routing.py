@@ -88,7 +88,7 @@ def parse_routes(delegation: Any) -> list[dict[str, Any]]:
     own = backends.get(NAME) if isinstance(backends, Mapping) else None
     entries = own.get("routes") if isinstance(own, Mapping) else None
     routes: list[dict[str, Any]] = []
-    for entry in entries if isinstance(entries, list) else []:
+    for slot, entry in enumerate(entries if isinstance(entries, list) else []):
         if not isinstance(entry, Mapping) or len(routes) >= MAX_ROUTES:
             continue
         route = {k: v for k, v in entry.items() if k in ROUTE_KEYS and v is not None}
@@ -104,7 +104,7 @@ def parse_routes(delegation: Any) -> list[dict[str, Any]]:
         capability = capability if cap is None else cap
         cost = cost if weight is None else weight
         latency = latency if seconds is None else seconds
-        key = _digest(tier, {k: v for k, v in route.items() if k != "api_key"})
+        key = _digest(slot, tier, {k: v for k, v in route.items() if k != "api_key"})
         routes.append({"route": route, "key": key, "capability": capability, "cost": cost, "latency": latency})
     return routes
 
@@ -171,8 +171,7 @@ class CohortRouter:
         self.clock = clock
         self._lock = threading.Lock()
         self._local = threading.local()
-        self._plans: OrderedDict[tuple[Any, str], deque[tuple[float, object, dict[str, Any], str]]] = OrderedDict()
-        self._pending: OrderedDict[str, deque[tuple[float, object, str]]] = OrderedDict()
+        self._pending: OrderedDict[tuple[str, str, str], deque[tuple[object, str | None]]] = OrderedDict()
         self._active: OrderedDict[str, str] = OrderedDict()
         self._observed: OrderedDict[str, list[float]] = OrderedDict()
         self._counters = dict.fromkeys(("batches_routed", "tasks_routed", "bypassed", "jev_errors", "observations"), 0)
@@ -206,69 +205,75 @@ class CohortRouter:
 
     def route_task(self, task: Any, config: Any) -> dict[str, Any]:
         try:
+            stack = getattr(self._local, "stack", None)
+            frame = stack[-1] if stack else None
+            if frame is None or frame[2] is None:
+                return _default_route(config)
+            batch, scope, plan = frame
             index, goal = task.get("index"), task.get("goal")
             digest = _digest(goal, task.get("context"))
-            now = self.clock()
-            stack = getattr(self._local, "stack", None)
-            hit = stack[-1].get(index) if stack else None
-            if hit is not None and hit[0] != digest:
-                hit = None
-            if hit is None:
-                with self._lock:
-                    entries = self._plans.get((index, digest))
-                    while entries and entries[0][0] <= now:
-                        entries.popleft()
-                    if entries is not None and not entries:
-                        del self._plans[(index, digest)]
-                    elif entries:
-                        _, batch, route, key = entries[-1]
-                        hit = (digest, batch, route, key)
-            if hit is None:
+            hit = plan.get(index)
+            if hit is None or hit[0] != digest:
                 return _default_route(config)
-            goal_key = _digest(goal)
+            _, route, obs_key = hit
+            pending_key = (scope[0], scope[1], _digest(goal))
             with self._lock:
-                self._pending.setdefault(goal_key, deque(maxlen=MAX_COHORT_TASKS)).append((now + 30.0, hit[1], hit[3]))
-                self._pending.move_to_end(goal_key)
+                entries = self._pending.setdefault(pending_key, deque(maxlen=MAX_COHORT_TASKS))
+                if obs_key is None or any(existing_key != obs_key for _, existing_key in entries):
+                    entries = deque(((b, None) for b, _ in entries), maxlen=MAX_COHORT_TASKS)
+                    entries.append((batch, None))
+                    self._pending[pending_key] = entries
+                else:
+                    entries.append((batch, obs_key))
+                self._pending.move_to_end(pending_key)
                 while len(self._pending) > 128:
                     self._pending.popitem(last=False)
-            return dict(hit[2])
+            return dict(route)
         except Exception:  # noqa: BLE001 -- fail open to the default route
             return _default_route(config)
 
-    def tool_execution(self, tool_name: Any = "", args: Any = None, next_call: Any = None, **_kwargs: Any) -> Any:
+    def tool_execution(
+        self,
+        tool_name: Any = "",
+        args: Any = None,
+        next_call: Any = None,
+        session_id: Any = None,
+        turn_id: Any = None,
+        **_kwargs: Any,
+    ) -> Any:
         if tool_name != "delegate_task":
             return next_call(args)
         batch = object()
+        scope = (
+            session_id if isinstance(session_id, str) else "",
+            turn_id if isinstance(turn_id, str) else "",
+        )
         try:
-            plan = self._plan(args, batch)
+            plan = self._plan(args)
         except Exception:  # noqa: BLE001 -- planning never affects the tool
             plan = None
         if plan is None:
             self._count("bypassed")
-            return next_call(args)
         stack = self._local.__dict__.setdefault("stack", [])
-        stack.append(plan)
+        stack.append((batch, scope, plan))
         try:
             return next_call(args)
-        except BaseException:
-            with self._lock:
-                self._drop_batch(self._pending, batch)
-            raise
         finally:
             stack.pop()
-            with self._lock:
-                self._drop_batch(self._plans, batch)
+            if plan is not None:
+                with self._lock:
+                    self._drop_batch(self._pending, batch)
 
     @staticmethod
     def _drop_batch(store: OrderedDict[Any, deque[tuple[Any, ...]]], batch: object) -> None:
         for key, entries in list(store.items()):
-            kept = deque((item for item in entries if item[1] is not batch), maxlen=entries.maxlen)
+            kept = deque((item for item in entries if item[0] is not batch), maxlen=entries.maxlen)
             if kept:
                 store[key] = kept
             else:
                 del store[key]
 
-    def _plan(self, args: Any, batch: object) -> dict[int, tuple[str, object, dict[str, Any], str]] | None:
+    def _plan(self, args: Any) -> dict[int, tuple[str, dict[str, Any], str | None]] | None:
         if not isinstance(args, Mapping) or not self.enabled() or args.get("action") not in (None, "", "spawn"):
             return None
         tasks = args.get("tasks")
@@ -297,24 +302,18 @@ class CohortRouter:
                 route["failure"] = (1 - weight) * BASE_FAILURE + weight * (seen[1] if seen else 0.0)
         context_keys = [_digest(t.get("context")) if t.get("context") else "" for t in tasks]
         pick = optimize(list(zip(signals, context_keys)), routes)
+        goal_routes: dict[str, set[str]] = {}
+        for task, r in zip(tasks, pick):
+            goal_routes.setdefault(_digest(task.get("goal")), set()).add(routes[r]["key"])
         plan = {
-            i: (_digest(task.get("goal"), task.get("context")), batch, routes[r]["route"], routes[r]["key"])
+            i: (
+                _digest(task.get("goal"), task.get("context")),
+                routes[r]["route"],
+                routes[r]["key"] if len(goal_routes[_digest(task.get("goal"))]) == 1 else None,
+            )
             for i, (task, r) in enumerate(zip(tasks, pick))
         }
-        now = self.clock()
         with self._lock:
-            for key, entries in list(self._plans.items()):
-                while entries and entries[0][0] <= now:
-                    entries.popleft()
-                if not entries:
-                    del self._plans[key]
-            for index, (digest, _, route, key) in plan.items():
-                self._plans.setdefault((index, digest), deque(maxlen=MAX_COHORT_TASKS)).append(
-                    (now + 30.0, batch, route, key)
-                )
-                self._plans.move_to_end((index, digest))
-            while len(self._plans) > 64:
-                self._plans.popitem(last=False)
             self._counters["batches_routed"] += 1
             self._counters["tasks_routed"] += len(tasks)
         return plan
@@ -369,21 +368,31 @@ class CohortRouter:
                 except Exception:  # noqa: BLE001 -- cleanup cannot change the route
                     pass
 
-    def on_subagent_start(self, child_session_id: Any = None, child_goal: Any = None, **_kwargs: Any) -> None:
+    def on_subagent_start(
+        self,
+        child_session_id: Any = None,
+        child_goal: Any = None,
+        parent_session_id: Any = None,
+        parent_turn_id: Any = None,
+        **_kwargs: Any,
+    ) -> None:
         if not isinstance(child_session_id, str) or not child_session_id:
             return None
-        now = self.clock()
+        pending_key = (
+            parent_session_id if isinstance(parent_session_id, str) else "",
+            parent_turn_id if isinstance(parent_turn_id, str) else "",
+            _digest(child_goal),
+        )
         with self._lock:
-            digest = _digest(child_goal)
-            pending = self._pending.get(digest)
-            while pending and pending[0][0] <= now:
-                pending.popleft()
+            pending = self._pending.get(pending_key)
             if pending:
-                self._active[child_session_id] = pending.popleft()[2]
-                while len(self._active) > 256:
-                    self._active.popitem(last=False)
-            if pending is not None and not pending:
-                del self._pending[digest]
+                _, obs_key = pending.popleft()
+                if not pending:
+                    del self._pending[pending_key]
+                if obs_key is not None:
+                    self._active[child_session_id] = obs_key
+                    while len(self._active) > 256:
+                        self._active.popitem(last=False)
         return None
 
     def on_subagent_stop(self, child_session_id: Any = None, child_status: Any = None,
@@ -409,16 +418,16 @@ class CohortRouter:
 
 
 def register_cohort_router(ctx: Any, router: CohortRouter) -> bool:
-    """Register cohort routing when this Hermes offers the delegation provider seam."""
+    """Register cohort routing when this Hermes offers the delegation provider and middleware seams."""
     registrar = getattr(ctx, "register_delegation_provider", None)
-    if not callable(registrar):
+    middleware_registrar = getattr(ctx, "register_middleware", None)
+    if not callable(registrar) or not callable(middleware_registrar):
         return False
     base = host_attr("agent.delegation_provider", "DelegationProvider")
     if not isinstance(base, type):
         return False
     registrar(router.provider(base))
-    if callable(getattr(ctx, "register_middleware", None)):
-        ctx.register_middleware("tool_execution", router.tool_execution)
+    middleware_registrar("tool_execution", router.tool_execution)
     if callable(getattr(ctx, "register_hook", None)):
         ctx.register_hook("subagent_start", router.on_subagent_start)
         ctx.register_hook("subagent_stop", router.on_subagent_stop)

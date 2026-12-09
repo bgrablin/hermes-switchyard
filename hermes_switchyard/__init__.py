@@ -99,9 +99,17 @@ _REGISTERED_HANDLERS: dict[str, Any] = {}
 # Resolves the provider the configured route uses, so status can check that provider's key
 # instead of any key. Set by register(); absent in a process where register() never ran.
 _ROUTE_STATUS: dict[str, Any] = {}
+_LIVE_STATUS_READERS: dict[str, Callable[[], dict[str, Any]]] = {}
 
 # Providers a Jev route can resolve to, each with its own credential.
 PROVIDERS = ("typesafe", "openrouter")
+
+
+def _runtime_status_value(key: str) -> Any:
+    reader = _LIVE_STATUS_READERS.get(key)
+    if callable(reader):
+        return reader()
+    return _RUNTIME_STATUS.get(key)
 
 
 def reset_runtime_status() -> None:
@@ -110,6 +118,7 @@ def reset_runtime_status() -> None:
     _RUNTIME_STATUS.update(_UNREGISTERED_RUNTIME_STATUS)
     _REGISTERED_HANDLERS.clear()
     _ROUTE_STATUS.clear()
+    _LIVE_STATUS_READERS.clear()
     egress_redaction.use_host_redactor(None)
 
 
@@ -136,7 +145,7 @@ def _publish_runtime_status(
             "reasoning_effort_adapter": _RUNTIME_STATUS.get("reasoning_effort_adapter"),
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
             "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
-            "cohort_delegation_routing": _RUNTIME_STATUS.get("cohort_delegation_routing"),
+            "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
         }
     )
 
@@ -1064,7 +1073,7 @@ def _cli_handler(args):
             "reasoning_effort_adapter": _RUNTIME_STATUS.get("reasoning_effort_adapter"),
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
             "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
-            "cohort_delegation_routing": _RUNTIME_STATUS.get("cohort_delegation_routing"),
+            "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
             "tool_exposure": exposure,
             "toolset_composition": _toolset_composition(),
         }
@@ -1721,10 +1730,12 @@ def register(ctx):
             ctx.register_hook("transform_tool_result", transform_result)
 
     cohort_status = {"enabled": False}
+    _LIVE_STATUS_READERS.pop("cohort_delegation_routing", None)
     if standing_ack and setting_bool("cohort_delegation_routing", False):
         from .cohort_routing import CohortRouter, register_cohort_router
         cohort = CohortRouter(client, enabled=lambda: setting_bool("cohort_delegation_routing", False) and setting_bool("public_or_sanitized_data_ack", True))
         if register_cohort_router(ctx, cohort):
+            _LIVE_STATUS_READERS["cohort_delegation_routing"] = cohort.status
             cohort_status = cohort.status()
         else:
             cohort_status["reason"] = "host_delegation_provider_unavailable"

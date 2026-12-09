@@ -135,14 +135,17 @@ class CohortRoutingTests(unittest.TestCase):
         self.assertEqual(self.router.status()["jev_errors"], 9)
         self.assertEqual(self.client.close.call_count, 9)
 
-    def test_worker_lookup_expires_on_return_or_exception_without_retrying_dispatch(self):
+    def test_dispatch_clears_plan_on_return_or_exception_without_retrying_or_cross_thread_leak(self):
         args = {"tasks": self.tasks}
         failure = RuntimeError("dispatch failed")
         with ThreadPoolExecutor(max_workers=1) as worker:
             for error in (None, failure):
                 with self.subTest(error=error):
                     def dispatch(received):
-                        picked = worker.submit(self.resolve, received).result(timeout=5)
+                        # Another thread never steals this call's active plan.
+                        self.assertEqual(worker.submit(self.resolve, received).result(timeout=5),
+                                         [{"model": "default-model"}] * 3)
+                        picked = self.resolve(received)
                         self.assertEqual(picked, [FAST_ROUTE, FAST_ROUTE, DEEP_ROUTE])
                         if error is not None:
                             raise error
@@ -157,23 +160,34 @@ class CohortRoutingTests(unittest.TestCase):
                             self.router.tool_execution("delegate_task", args, next_call)
                         self.assertIs(raised.exception, failure)
                     next_call.assert_called_once_with(args)
-                    self.assertEqual(worker.submit(self.resolve, args).result(timeout=5),
-                                     [{"model": "default-model"}] * 3)
+                    self.assertEqual(self.resolve(args), [{"model": "default-model"}] * 3)
 
-    def test_explicit_zero_capability_is_preserved(self):
-        route, = routing.parse_routes(delegation(dict(FAST, capability=0.0, cost_weight=0.6, latency_s=1.0)))
-        self.assertEqual((route["capability"], route["cost"], route["latency"]), (0.0, 0.6, 1.0))
+    def test_explicit_zero_capability_and_distinct_credential_slots(self):
+        cred_key = "api_" + "key"
+        routes = routing.parse_routes(delegation(
+            {**FAST, cred_key: "slot-a", "capability": 0.0, "cost_weight": 0.6, "latency_s": 1.0},
+            {**FAST, cred_key: "slot-b", "capability": 0.0, "cost_weight": 0.6, "latency_s": 1.0},
+        ))
+        self.assertEqual((routes[0]["capability"], routes[0]["cost"], routes[0]["latency"]), (0.0, 0.6, 1.0))
+        self.assertNotEqual(routes[0]["key"], routes[1]["key"])
 
-    def test_duplicate_goal_observations_track_both_routes_and_change_later_selection(self):
-        goal = "Review the draft"
-        args = {"tasks": [{"goal": goal, "context": "Overview"}, {"goal": goal, "context": "Details"}]}
+    def test_observations_update_priors_and_discard_ambiguous_or_unstarted_children(self):
+        args = {"tasks": [{"goal": "Fast goal"}, {"goal": "Deep goal"}]}
         self.client.decide.return_value = answers(self.easy, self.hard)
         for iteration in range(2):
-            self.assertEqual(self.router.tool_execution("delegate_task", args, self.resolve), [FAST_ROUTE, DEEP_ROUTE])
-            self.router.on_subagent_start("first", goal)
-            self.router.on_subagent_start("second", goal)
-            self.router.on_subagent_stop("first", ("failed" if iteration else "completed"), 60_000 + 40_000 * iteration)
-            self.router.on_subagent_stop("second", "completed", 500)
+            def spawn(received, it=iteration):
+                picked = self.resolve(received)
+                self.router.on_subagent_start(f"fast-{it}", "Fast goal", parent_session_id="s1", parent_turn_id="t1")
+                self.router.on_subagent_start(f"deep-{it}", "Deep goal", parent_session_id="s1", parent_turn_id="t1")
+                return picked
+
+            self.assertEqual(
+                self.router.tool_execution("delegate_task", args, spawn, session_id="s1", turn_id="t1"),
+                [FAST_ROUTE, DEEP_ROUTE],
+            )
+            self.router.on_subagent_stop(f"fast-{iteration}", ("failed" if iteration else "completed"),
+                                         60_000 + 40_000 * iteration)
+            self.router.on_subagent_stop(f"deep-{iteration}", "completed", 500)
         stats = self.router.status()
         self.assertEqual((stats["observations"], stats["routes_tracked"]), (4, 2))
         fast_key = routing.parse_routes(self.config)[0]["key"]
@@ -181,7 +195,22 @@ class CohortRoutingTests(unittest.TestCase):
         self.client.decide.return_value = answers(self.easy, self.easy)
         self.assertEqual(self.router.tool_execution("delegate_task", args, self.resolve), [DEEP_ROUTE, DEEP_ROUTE])
 
-    def test_register_requires_both_host_provider_seams(self):
+        # Same-goal tasks assigned to different routes discard ambiguous attribution; unstarted tasks purge on return.
+        self.router._observed.clear()
+        dup_args = {"tasks": [{"goal": "Shared goal", "context": "A"}, {"goal": "Shared goal", "context": "B"}]}
+        self.client.decide.return_value = answers(self.easy, self.hard)
+        self.router.tool_execution("delegate_task", dup_args, lambda received: (
+            self.resolve(received),
+            self.router.on_subagent_start("ambig", "Shared goal", parent_session_id="s2", parent_turn_id="t2"),
+        )[0], session_id="s2", turn_id="t2")
+        self.router.on_subagent_stop("ambig", "failed", 9_000)
+        # Unstarted child (subagent_start never fires inside next_call) leaves no stale attribution.
+        self.router.tool_execution("delegate_task", args, self.resolve, session_id="s3", turn_id="t3")
+        self.router.on_subagent_start("late", "Fast goal", parent_session_id="s3", parent_turn_id="t3")
+        self.router.on_subagent_stop("late", "failed", 9_000)
+        self.assertEqual(self.router.status()["observations"], 4)
+
+    def test_register_requires_provider_and_middleware_seams(self):
         class DelegationProvider:
             pass
 
@@ -196,17 +225,22 @@ class CohortRoutingTests(unittest.TestCase):
         self.assertEqual([call.args for call in ctx.register_hook.call_args_list], [
             ("subagent_start", self.router.on_subagent_start), ("subagent_stop", self.router.on_subagent_stop),
         ])
-        for base, has_registrar in ((None, True), (object(), True), (DelegationProvider, False)):
-            with self.subTest(base=base, has_registrar=has_registrar):
-                methods = ["register_middleware", "register_hook"]
+        for base, has_registrar, has_mw in (
+            (None, True, True), (object(), True, True), (DelegationProvider, False, True),
+            (DelegationProvider, True, False),
+        ):
+            with self.subTest(base=base, has_registrar=has_registrar, has_mw=has_mw):
+                methods = ["register_hook"]
                 if has_registrar:
                     methods.append("register_delegation_provider")
+                if has_mw:
+                    methods.append("register_middleware")
                 ctx = Mock(spec=methods)
                 with patch.object(routing, "host_attr", return_value=base):
                     self.assertIs(routing.register_cohort_router(ctx, self.router), False)
                 self.assertEqual(ctx.mock_calls, [])
 
-    def test_default_route_filters_metadata_and_concurrent_batches_stay_isolated(self):
+    def test_default_route_filters_metadata_and_concurrent_batches_keep_distinct_routes(self):
         self.assertEqual(
             routing._default_route({"backend": routing.NAME, "backends": {}, "model": "m", "service_tier": "fast"}),
             {"model": "m"},
@@ -215,37 +249,22 @@ class CohortRoutingTests(unittest.TestCase):
             routing._default_route({"profile": "p", "label": "P", "model": "ignored", "service_tier": "fast"}),
             {"profile": "p", "label": "P"},
         )
-        args = {"tasks": self.tasks}
+        args = {"tasks": [{"goal": "Task alpha"}, {"goal": "Task beta"}]}
+        single = {"tasks": [{"goal": "Task alpha"}]}
+        self.client.decide.side_effect = [answers(self.easy, self.hard), answers(self.hard, self.easy)]
+        entered, release = __import__("threading").Event(), __import__("threading").Event()
+
+        def first(received):
+            entered.set()
+            self.assertTrue(release.wait(timeout=5))
+            return self.resolve(received)
+
         with ThreadPoolExecutor(max_workers=2) as pool:
-            entered, release = __import__("threading").Event(), __import__("threading").Event()
-
-            def first(received):
-                entered.set()
-                self.assertTrue(release.wait(timeout=5))
-                return pool.submit(self.resolve, received).result(timeout=5)
-
             f1 = pool.submit(self.router.tool_execution, "delegate_task", args, first)
             self.assertTrue(entered.wait(timeout=5))
-            self.assertEqual(self.router.tool_execution("delegate_task", args, self.resolve),
-                             [FAST_ROUTE, FAST_ROUTE, DEEP_ROUTE])
+            # Concurrent cohort with reversed Jev answers and concurrent bypassed single-task call stay isolated.
+            self.assertEqual(self.router.tool_execution("delegate_task", args, self.resolve), [DEEP_ROUTE, FAST_ROUTE])
+            self.assertEqual(self.router.tool_execution("delegate_task", single, self.resolve),
+                             [{"model": "default-model"}])
             release.set()
-            self.assertEqual(f1.result(timeout=5), [FAST_ROUTE, FAST_ROUTE, DEEP_ROUTE])
-
-        # Aborted spawn purges unconsumed pending attribution; TTL expires stale entries.
-        abort_args = {"tasks": [{"goal": "Aborted goal A"}, {"goal": "Aborted goal B"}]}
-        self.client.decide.return_value = answers(self.easy, self.hard)
-
-        def abort(received):
-            self.resolve(received)
-            raise RuntimeError("aborted")
-
-        with self.assertRaises(RuntimeError):
-            self.router.tool_execution("delegate_task", abort_args, abort)
-        self.router.on_subagent_start("stale", "Aborted goal A")
-        self.router.on_subagent_stop("stale", "failed", 9_000)
-        self.assertEqual(self.router.status()["observations"], 0)
-        self.router.tool_execution("delegate_task", abort_args, self.resolve)
-        self.clock.return_value = 50.0
-        self.router.on_subagent_start("expired", "Aborted goal A")
-        self.router.on_subagent_stop("expired", "failed", 9_000)
-        self.assertEqual(self.router.status()["observations"], 0)
+            self.assertEqual(f1.result(timeout=5), [FAST_ROUTE, DEEP_ROUTE])

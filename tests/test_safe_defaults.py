@@ -33,6 +33,7 @@ class _Context:
         self.config = dict(config or {})
         self.hooks: list[str] = []
         self.middleware: list[str] = []
+        self.middleware_callbacks: dict[str, object] = {}
         self.tools: dict[str, dict] = {}
         self.prompt_sections: list[str] = []
         self.delegation_providers: list = []
@@ -45,6 +46,7 @@ class _Context:
 
     def register_middleware(self, name, _callback, **_kwargs):
         self.middleware.append(name)
+        self.middleware_callbacks[name] = _callback
 
     def register_tool(self, *, name, toolset, check_fn=None, **_kwargs):
         self.tools[name] = {"toolset": toolset, "check_fn": check_fn}
@@ -153,6 +155,8 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         self.assertEqual(context.hooks, ["subagent_start", "subagent_stop"])
         self.assertEqual(context.middleware, ["tool_execution"])
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["cohort_delegation_routing"]["enabled"], True)
+        context.middleware_callbacks["tool_execution"]("delegate_task", {"tasks": [{"goal": "Single"}]}, lambda a: a)
+        self.assertEqual(hermes_switchyard._runtime_status_value("cohort_delegation_routing")["bypassed"], 1)
 
     def test_cohort_routing_opt_in_without_host_provider_registers_nothing(self):
         with mock.patch("hermes_switchyard.cohort_routing.host_attr", return_value=None):
