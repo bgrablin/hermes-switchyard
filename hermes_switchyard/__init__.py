@@ -50,6 +50,7 @@ from .two_stage_routing import TWO_STAGE_CONFIG_KEYS, TwoStageConfig, skill_exce
 from . import egress_redaction
 from .host_compat import (
     ctx_get_config,
+    host_attr,
     host_redactor,
     platform_tools,
     register_auxiliary_task as register_host_auxiliary_task,
@@ -110,12 +111,25 @@ PROVIDERS = ("typesafe", "openrouter")
 
 
 def _active_host_context_engine() -> str | None:
-    """Return Hermes' configured ``context.engine`` name, or None when host config is unavailable."""
-    try:
-        config = require_host_attr("hermes_cli.config", "load_config")()
-    except Exception:  # noqa: BLE001 -- offline or non-Hermes host
+    """Return Hermes' configured ``context.engine`` strictly read-only, or None if unavailable."""
+    get_path = host_attr("hermes_cli.config", "get_config_path")
+    if not callable(get_path):
         return None
-    if not isinstance(config, dict):
+    try:
+        cfg_path = Path(get_path())
+        if not cfg_path.is_file():
+            config: Any = {}
+        else:
+            import yaml
+
+            loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            if loaded is None:
+                config = {}
+            elif isinstance(loaded, dict):
+                config = loaded
+            else:
+                return None
+    except Exception:  # noqa: BLE001 -- unreadable or non-Hermes host
         return None
     context_cfg = config.get("context")
     if isinstance(context_cfg, dict):

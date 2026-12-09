@@ -508,6 +508,20 @@ class ProjectorTests(unittest.TestCase):
         self.client.omit = ("tail_snippets",)
         self.assertIsNone(self._run(json.dumps(web), message="Compare rankings", tool="web_search", call_id="c_arr"))
 
+        # A fact clipped from result #5 must NOT be added to seen_lines and dropped from result #6.
+        shared_fact = "Critical CVE-2099-0001 remediation requires upgrading gateway-core to 4.2.1."
+        seen_lines: set[str] = set()
+        r5 = ("Lead summary line " * 18).strip() + "\n" + shared_fact
+        r6 = shared_fact + "\nSecondary detail for result six."
+        trimmed_5 = pp._trim_snippet_text(r5, seen_lines)
+        trimmed_6 = pp._trim_snippet_text(r6, seen_lines)
+        self.assertNotIn(shared_fact, trimmed_5)
+        self.assertIn(shared_fact, trimmed_6)
+        # Once preserved completely in result #6, a duplicate in result #7 IS deduplicated.
+        trimmed_7 = pp._trim_snippet_text(shared_fact + "\nUnique note in result seven.", seen_lines)
+        self.assertNotIn(shared_fact, trimmed_7)
+        self.assertIn("Unique note in result seven.", trimmed_7)
+
     def test_untrusted_tool_result_envelope_unwraps_projects_and_rewraps(self):
         web = [{"title": f"T{n}", "url": f"https://example.com/{n}", "description": "w" * 600, "position": n + 1}
                for n in range(10)]
@@ -681,6 +695,23 @@ class ProjectorTests(unittest.TestCase):
         self.assertEqual(reloaded[0]["outcome"], "projected")
         # Invalid supplied session_id must return [] rather than dropping the filter.
         self.assertEqual(pp.read_projection_history(data_dir=bad_dir, session_id="bad session id"), [])
+
+    def test_active_host_context_engine_is_strictly_read_only(self):
+        import hermes_switchyard
+
+        empty_home = self.tmp / "empty-hermes-home"
+        empty_home.mkdir()
+        cfg = empty_home / "config.yaml"
+        with mock.patch.object(hermes_switchyard, "host_attr", return_value=lambda: cfg):
+            self.assertEqual(hermes_switchyard._active_host_context_engine(), "compressor")
+            self.assertEqual(list(empty_home.iterdir()), [])
+
+            cfg.write_text("context:\n  engine: switchyard-cache-locked\n", encoding="utf-8")
+            self.assertEqual(hermes_switchyard._active_host_context_engine(), "switchyard-cache-locked")
+
+            cfg.write_text("context: [invalid: yaml\n", encoding="utf-8")
+            self.assertIsNone(hermes_switchyard._active_host_context_engine())
+            self.assertEqual(sorted(p.name for p in empty_home.iterdir()), ["config.yaml"])
 
 
 if __name__ == "__main__":

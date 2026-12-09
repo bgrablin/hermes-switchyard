@@ -353,19 +353,35 @@ def _unwrap_tool_envelope(result: str) -> tuple[str, str, str]:
 def _trim_snippet_text(text: str, seen_lines: set[str], max_chars: int = TAIL_SNIPPET_MAX_CHARS) -> str:
     """Drop repeated boilerplate lines already seen in higher-ranked hits and bound tail length."""
     kept_lines: list[str] = []
+    local_seen: set[str] = set()
     for raw_line in text.splitlines():
         normalized = " ".join(raw_line.split())
-        if len(normalized) >= _TAIL_DEDUP_MIN_LINE_CHARS and normalized in seen_lines:
+        if len(normalized) >= _TAIL_DEDUP_MIN_LINE_CHARS and (
+            normalized in seen_lines or normalized in local_seen
+        ):
             continue
         if len(normalized) >= _TAIL_DEDUP_MIN_LINE_CHARS:
-            seen_lines.add(normalized)
+            local_seen.add(normalized)
         kept_lines.append(raw_line)
     compact = "\n".join(kept_lines).strip()
     if len(compact) <= max_chars:
+        for line in compact.split("\n"):
+            normalized = " ".join(line.split())
+            if len(normalized) >= _TAIL_DEDUP_MIN_LINE_CHARS:
+                seen_lines.add(normalized)
         return compact
     clipped = compact[: max_chars - 3].rstrip()
     if " " in clipped and len(clipped) > max_chars // 2:
         clipped = clipped.rsplit(" ", 1)[0].rstrip()
+    surviving_lines = clipped.split("\n")
+    if len(clipped) < len(compact) and compact[len(clipped)] != "\n":
+        complete_lines = surviving_lines[:-1]
+    else:
+        complete_lines = surviving_lines
+    for line in complete_lines:
+        normalized = " ".join(line.split())
+        if len(normalized) >= _TAIL_DEDUP_MIN_LINE_CHARS:
+            seen_lines.add(normalized)
     return f"{clipped}..."
 
 
