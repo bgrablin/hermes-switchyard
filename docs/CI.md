@@ -24,7 +24,7 @@ The `upstream-head` job in the same compatibility workflow runs only on the week
 
 Each pinned compatibility matrix job:
 
-1. Fetches Hermes Agent at `d3fc37d081d254498a46226bdd2670f04fd082ad` into the runner's temporary directory outside the candidate workspace.
+1. Fetches Hermes Agent at `2e0157dd930767521e3f9ed1a7f61a7b59a0576d` into the runner's temporary directory outside the candidate workspace.
 2. Creates a venv outside the Hermes checkout with `uv venv`.
 3. Installs the pinned checkout from the upstream lockfile with `uv sync --frozen --extra all --extra anthropic`.
 4. Runs `hermes plugins validate --json` and `hermes plugins doctor --ci` against this candidate.
@@ -48,7 +48,7 @@ REPORT="$(mktemp)"
 HERMES_HOME="$(mktemp -d)" "$HERMES_VENV/bin/python" "$SWITCHYARD_ROOT/scripts/ci/check_native_hermes.py" \
   --plugin-root "$SWITCHYARD_ROOT" \
   --upstream-root "$HERMES_SOURCE_ROOT" \
-  --upstream-sha d3fc37d081d254498a46226bdd2670f04fd082ad \
+  --upstream-sha 2e0157dd930767521e3f9ed1a7f61a7b59a0576d \
   --source-sha "$(git -C "$SWITCHYARD_ROOT" rev-parse --verify HEAD)" \
   --report "$REPORT"
 ```
@@ -84,7 +84,7 @@ HERMES_HOME="$(mktemp -d)" \
   --plugin-root "$SWITCHYARD_ROOT" \
   --upstream-root "$HERMES_SOURCE_ROOT" \
   --source-sha "$(git -C "$SWITCHYARD_ROOT" rev-parse --verify HEAD)" \
-  --upstream-sha d3fc37d081d254498a46226bdd2670f04fd082ad \
+  --upstream-sha 2e0157dd930767521e3f9ed1a7f61a7b59a0576d \
   --secret-home "$HOME/.hermes" \
   --report "$(mktemp)"
 ```

@@ -148,7 +148,7 @@ Since v0.5.5, a message is **scrubbed, not blocked**, unless it contains somethi
 - topic words such as `password`, `credential`, or `confidential` on their own
 - email addresses and phone numbers, which aren't masked either
 
-**Scrubbed before sending:** the whole message goes through Hermes' egress redactor (`agent.redact.redact_for_egress`), plus Switchyard's own masks for `password=VALUE` / `--password VALUE` forms and Luhn-valid card numbers. Only the redacted text, cut to 4,000 characters, is sent.
+**Scrubbed before sending:** the whole message goes through Hermes' egress redactor (`ctx.redact_text(force=True)` on Hermes 1.0+, falling back to `agent.redact.redact_for_egress` on older Hermes), plus Switchyard's own masks for `Bearer <token>` values, `password=VALUE` / `--password VALUE` forms, and Luhn-valid card numbers. Only the redacted text, cut to 4,000 characters, is sent.
 
 **If Hermes' redactor isn't available:** no task text is sent. The hosted call is skipped with `redaction_unavailable`, and local routing still applies.
 

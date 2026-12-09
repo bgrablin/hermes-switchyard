@@ -25,9 +25,9 @@ The defaults come from the `session_search_rerank_*` settings in the [Configurat
 
 ## Guarantees
 
-- **Redaction (cards only):** in candidate cards and message previews, emails, phone numbers, and common token and secret patterns are redacted before sending. The recall question itself is sent as written, cut to 1,200 characters, so it must not contain private data.
-- **No transcripts:** full transcripts are never sent by default, only short card previews.
-- **Safe fallback ("fail-open"):** a provider failure, invalid response, or below-threshold confidence returns the **first** original search result, with `status: fail_open` and a `fail_open_reason`.
+- **Redaction (cards and recall question):** candidate cards and message previews scrub emails, phone numbers, and common token/secret patterns; the recall question is also scrubbed through Hermes egress redaction (`ctx.redact_text(force=True)` on Hermes 1.0+ or `agent.redact.redact_for_egress` fallback) plus Switchyard's bearer-token, secret-assignment/flag, and Luhn-card masks, then cut to 1,200 characters. Still keep inputs public or sanitized — redaction is not DLP.
+- **No transcripts:** full transcripts are never sent by default, only short card previews (sent once in the Choice criteria, without duplicating previews in the state).
+- **Safe fallback ("fail-open"):** an unavailable Hermes egress scrubber (`fail_open_reason: redaction_unavailable`, making no provider call), a provider failure, an invalid response, or below-threshold confidence returns the **first** original search result, with `status: fail_open` and a `fail_open_reason`.
 - **Empty input:** an empty shortlist returns `status: empty` with no provider call.
 - **Refusals:** refusing `public_or_sanitized_data_ack` is an error, not a fail-open.
 

@@ -109,6 +109,7 @@ def reset_runtime_status() -> None:
     _RUNTIME_STATUS.update(_UNREGISTERED_RUNTIME_STATUS)
     _REGISTERED_HANDLERS.clear()
     _ROUTE_STATUS.clear()
+    egress_redaction.use_host_redactor(None)
 
 
 def _publish_runtime_status(
@@ -1295,8 +1296,8 @@ def _cli_handler(args):
         return 2
     provider = args.provider
     key_name = "TYPESAFE_API_KEY" if provider == "typesafe" else "OPENROUTER_API_KEY"
-    save_env_value = require_host_attr("hermes_cli.config", "save_env_value")
-    masked_secret_prompt = require_host_attr("hermes_cli.secret_prompt", "masked_secret_prompt")
+    from hermes_cli.config import save_env_value
+    from hermes_cli.secret_prompt import masked_secret_prompt
 
     value = masked_secret_prompt(f"{key_name}: ").strip()
     if not value:
@@ -1420,7 +1421,7 @@ def _setup_cli(parser):
 
 
 def _secret(provider: str = "auto"):
-    scoped_value = require_host_attr("agent.secret_scope", "get_secret")
+    from agent.secret_scope import get_secret as scoped_value
     names = {
         "typesafe": ("TYPESAFE_API_KEY",),
         "openrouter": ("OPENROUTER_API_KEY",),
@@ -1540,7 +1541,7 @@ def _load_skill_context(name: str, *, task_id: str | None = None) -> str:
     that still needs setup is not pre-loaded, so the model sees its readiness
     status from its own ``skill_view``.
     """
-    skill_view = require_host_attr("tools.skills_tool", "skill_view")
+    from tools.skills_tool import skill_view
     response = (
         skill_view(name=name, task_id=task_id)
         if task_id is not None
@@ -1566,30 +1567,6 @@ def _record_skill_view(name: str, *, task_id: str, dispatch: Callable[..., Any])
     payload = _skill_view_payload(dispatch("skill_view", {"name": name}, task_id=task_id))
     if payload.get("dedup") is True or payload.get("status") == "unchanged":
         raise SkillAlreadyLoaded(name)
-
-
-class _SlashAliasContext:
-    """Also register every ``/switchyard`` slash command as ``/hermes-switchyard``.
-
-    Another installed plugin (such as ``nvidia-switchyard``) may claim ``/switchyard``;
-    the alias keeps the same handler reachable.
-    """
-
-    def __init__(self, ctx: Any) -> None:
-        self._ctx = ctx
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._ctx, name)
-
-    def register_command(self, name: str, handler: Any, *args: Any, **kwargs: Any) -> Any:
-        try:
-            return self._ctx.register_command(name, handler, *args, **kwargs)
-        finally:
-            if name == "switchyard":
-                try:
-                    self._ctx.register_command("hermes-switchyard", handler, *args, **kwargs)
-                except Exception:  # noqa: BLE001 -- the alias is optional
-                    pass
 
 
 def register(ctx):
@@ -1855,7 +1832,7 @@ def register(ctx):
     # that each see the original payload; a second shallow rewrite would drop the
     # effort change.
     _RUNTIME_STATUS["reasoning_effort_adapter"] = register_reasoning_effort_adapter(
-        _SlashAliasContext(ctx) if callable(getattr(ctx, "register_command", None)) else ctx,
+        ctx,
         enabled=setting_bool("adaptive_reasoning_effort", False),
         default_effort=str(
             ctx_get_config(ctx, "adaptive_reasoning_effort_default", default="medium") or "medium"

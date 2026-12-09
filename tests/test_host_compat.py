@@ -12,7 +12,18 @@ from unittest import mock
 from hermes_switchyard import egress_redaction, host_compat
 import hermes_switchyard as plugin
 
-HOST_PACKAGES = frozenset({"agent", "tools", "hermes_cli", "gateway", "model_tools", "toolsets", "hermes_constants"})
+HOST_PACKAGES = frozenset({
+    "agent",
+    "approval",
+    "tools",
+    "hermes_cli",
+    "gateway",
+    "model_tools",
+    "providers",
+    "toolsets",
+    "tui_gateway",
+    "hermes_constants",
+})
 
 
 def _install_fake_hermes_cli(fake_cfg: dict):
@@ -221,6 +232,7 @@ class HostSeamTests(unittest.TestCase):
         codex._reasoning_fields = lambda model, params, *, effort: {"reasoning": {"effort": effort}}
         approval = ModuleType("tools.approval")
         approval.detect_hardline_command = lambda command: (command == "rm -rf /", None)
+        approval.hardline_scan_incomplete = lambda command: command == "budget-exhausted"
         with mock.patch.dict(sys.modules, {
             "hermes_cli.tools_config": module,
             "agent.transports.codex": codex,
@@ -231,6 +243,7 @@ class HostSeamTests(unittest.TestCase):
             self.assertEqual(fields, {"reasoning": {"effort": "low"}})
             self.assertIs(host_compat.detect_hardline_command("rm -rf /"), True)
             self.assertIs(host_compat.detect_hardline_command("ls"), False)
+            self.assertIsNone(host_compat.detect_hardline_command("budget-exhausted"))
         with mock.patch.dict(sys.modules, {"tools.approval": None}):
             self.assertIsNone(host_compat.detect_hardline_command("ls"))
 
@@ -243,7 +256,8 @@ class HostSeamTests(unittest.TestCase):
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 if (isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
                         and node.module.split(".")[0] in HOST_PACKAGES
-                        and any(alias.name.startswith("_") for alias in node.names)):
+                        and (any(part.startswith("_") for part in node.module.split("."))
+                             or any(alias.name.startswith("_") for alias in node.names))):
                     offenders.append(f"{path.relative_to(root)}:{node.lineno}")
         self.assertEqual(offenders, [])
 
@@ -276,6 +290,31 @@ class HostRedactorTests(unittest.TestCase):
         self.assertIsNone(host_compat.host_redactor(OldContext()))
         self.assertIsNone(host_compat.host_redactor(mock.MagicMock()))
         self.assertIsNone(host_compat.host_redactor(SimpleNamespace()))
+
+    def test_reset_and_reregister_clear_previous_host_redactor(self):
+        egress_redaction._reset_for_tests(lambda text: f"fallback:{text}", loaded=True)
+        egress_redaction.use_host_redactor(lambda text: f"host:{text}")
+        self.assertEqual(egress_redaction.redact_for_jev("hi"), ("host:hi", None))
+        plugin.reset_runtime_status()
+        self.assertEqual(egress_redaction.redact_for_jev("hi"), ("fallback:hi", None))
+        egress_redaction.use_host_redactor(lambda text: f"host:{text}")
+        egress_redaction.use_host_redactor(None)
+        self.assertEqual(egress_redaction.redact_for_jev("hi"), ("fallback:hi", None))
+
+    def test_slash_alias_registers_even_when_switchyard_name_collides(self):
+        from hermes_switchyard.reasoning_effort_adapter import register_reasoning_effort_adapter
+
+        registered = {}
+
+        class CollidingCtx:
+            def register_command(self, name, handler, **_kwargs):
+                if name == "switchyard":
+                    raise ValueError("already registered")
+                registered[name] = handler
+
+        receipt = register_reasoning_effort_adapter(CollidingCtx(), enabled=False)
+        self.assertTrue(receipt["command_registered"])
+        self.assertIn("hermes-switchyard", registered)
 
 
 if __name__ == "__main__":

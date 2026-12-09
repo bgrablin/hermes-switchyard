@@ -10,11 +10,11 @@ On hosts without ``get_config``, values fall back to
 ``plugins.entries.<plugin_id>.config`` is also accepted). Missing entries
 return the caller default so install defaults keep working.
 
-Hermes internals (``agent.*``, ``tools.*``, ``hermes_cli.*``, ``gateway.*``
-and top-level host modules) are reached through :func:`host_attr`, so a moved
-or renamed seam degrades to the caller's fallback instead of an ImportError.
-Private host helpers get a named wrapper here that also absorbs signature
-drift: ``_get_platform_tools``, ``_doctor_runtime`` and ``_reasoning_fields``.
+Optional and drifting Hermes host seams (``agent.*``, ``tools.*``, ``hermes_cli.*``,
+``gateway.*`` and top-level host modules) are reached through :func:`host_attr` /
+:func:`require_host_attr` so a moved or renamed seam degrades to the caller's fallback.
+Private host helpers get a named wrapper here that also absorbs signature drift:
+``_get_platform_tools``, ``_doctor_runtime`` and ``_reasoning_fields``.
 ``tests/test_host_compat.py`` rejects private host imports anywhere else.
 """
 
@@ -97,7 +97,17 @@ def detect_hardline_command(command: str) -> bool | None:
         verdict, _description = detector(command)
     except Exception:  # noqa: BLE001 -- unavailable or drifted host policy
         return None
-    return verdict if type(verdict) is bool else None
+    if type(verdict) is not bool:
+        return None
+    if verdict is False:
+        incomplete = host_attr("tools.approval", "hardline_scan_incomplete")
+        if callable(incomplete):
+            try:
+                if incomplete(command):
+                    return None
+            except Exception:  # noqa: BLE001 -- fail closed when incomplete-scan status cannot be read
+                return None
+    return verdict
 
 
 def host_redactor(ctx: Any) -> Callable[[str], str] | None:

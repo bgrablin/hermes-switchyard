@@ -26,10 +26,13 @@ _HERMES_UNAVAILABLE_MARKER = "[redaction-unavailable]"
 
 _redactor: Callable[[str], str] | None = None
 _redactor_loaded = False
+_host_redactor: Callable[[str], str] | None = None
 
 
 def _load_redactor() -> Callable[[str], str] | None:
     global _redactor, _redactor_loaded
+    if _host_redactor is not None:
+        return _host_redactor
     if not _redactor_loaded:
         redact_for_egress = host_attr("agent.redact", "redact_for_egress")
         _redactor = redact_for_egress if callable(redact_for_egress) else None
@@ -38,11 +41,13 @@ def _load_redactor() -> Callable[[str], str] | None:
 
 
 def use_host_redactor(redactor: Callable[[str], str] | None) -> None:
-    """Prefer the plugin context's public redactor over the ``agent.redact`` fallback."""
-    global _redactor, _redactor_loaded
-    if callable(redactor):
-        _redactor = redactor
-        _redactor_loaded = True
+    """Prefer the plugin context's public redactor over the ``agent.redact`` fallback.
+
+    Passing ``None`` clears any previously registered host redactor so subsequent
+    registrations or tests fall back cleanly instead of keeping a stale context.
+    """
+    global _host_redactor
+    _host_redactor = redactor if callable(redactor) else None
 
 
 # Bounded: 13-19 digits with optional single space/dash separators. Linear time.
@@ -305,6 +310,7 @@ def redact_for_jev(text: str) -> tuple[str | None, str | None]:
 
 
 def _reset_for_tests(redactor: Callable[[str], str] | None = None, *, loaded: bool = False) -> None:
-    global _redactor, _redactor_loaded
+    global _redactor, _redactor_loaded, _host_redactor
     _redactor = redactor
     _redactor_loaded = loaded
+    _host_redactor = None
