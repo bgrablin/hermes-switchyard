@@ -420,7 +420,8 @@ _MULTI_FILE_REFACTOR = re.compile(
     re.IGNORECASE,
 )
 _ROOT_CAUSE = re.compile(
-    r"\b(?:find|identify|diagnose|investigate|track\s+down|debug)\b[^\n]{0,80}\broot[- ]cause\b",
+    r"\b(?:find|identify|diagnose|investigate|track\s+down|debug)\b[^\n]{0,80}\broot[- ]cause\b"
+    r"|\broot[- ]cause\s+(?:analysis|investigation|diagnosis|debugging)\b",
     re.IGNORECASE,
 )
 _HIGH_EFFORT_MIN_FENCE_LINES = 5
@@ -440,9 +441,14 @@ def local_high_effort_request(value: Any) -> bool:
     text = text[:MAX_SCANNED_TASK_CHARS]
     if _TRACEBACK_RE.search(text) or len(_STACK_FRAME_RE.findall(text)) >= 2 or _DIFF_RE.search(text):
         return True
-    if _DEBUG_CUE.search(text) and any(
-        sum(1 for line in block.splitlines() if line.strip()) >= _HIGH_EFFORT_MIN_FENCE_LINES
-        for block in _FENCED_BLOCK_RE.findall(text)
+    blocks = _FENCED_BLOCK_RE.findall(text) if "```" in text else ()
+    if (
+        blocks
+        and any(
+            sum(1 for line in block.splitlines() if line.strip()) >= _HIGH_EFFORT_MIN_FENCE_LINES
+            for block in blocks
+        )
+        and _DEBUG_CUE.search(_FENCED_BLOCK_RE.sub(" ", text))
     ):
         return True
     body = text.strip()
@@ -1702,6 +1708,7 @@ class _SessionEffortState:
         "warm_prefix",
         "warm_at",
         "warm_route",
+        "warm_gen",
         "warm_holds",
     )
 
@@ -1758,6 +1765,7 @@ class _SessionEffortState:
         self.warm_prefix = False
         self.warm_at: float | None = None
         self.warm_route: tuple[str, ...] | None = None
+        self.warm_gen = 0
         self.warm_holds = 0
         self.last_choice: dict[str, Any] = {
             "effort": None,
@@ -2157,7 +2165,7 @@ class ReasoningEffortController:
         """Set *mode* on *state*; the caller holds ``state.lock``."""
         state.mode = mode
         state.mode_seq = seq
-        ReasoningEffortController._release_latches(state)
+        ReasoningEffortController._release_latches(state, clear_turn_raise=True)
         if mode == "auto":
             # Re-baseline at the next request so the current level becomes the cap.
             state.baseline = None
@@ -2166,18 +2174,23 @@ class ReasoningEffortController:
         state.dirty = True
 
     @staticmethod
-    def _release_latches(state: _SessionEffortState, *, cache_expired: bool = False) -> None:
-        """Release the warm-cache and turn raise latches; the caller holds ``state.lock``.
+    def _release_latches(
+        state: _SessionEffortState, *, cache_expired: bool = False, clear_turn_raise: bool = False
+    ) -> None:
+        """Release the warm-cache latch (and optionally turn raise); the caller holds ``state.lock``.
 
         The warm-prefix evidence survives a /reasoning or mode change (the cache is still warm),
         so the next decision is latched again; it is dropped when the cache expired or the
-        route changed.
+        route changed. ``turn_raise`` survives mid-turn route/model changes and cache expiry,
+        and clears on turn boundaries, mode changes, or /reasoning cap changes.
         """
         state.warm_effort = None
         state.last_sent = None
-        state.turn_raise = None
+        if clear_turn_raise:
+            state.turn_raise = None
         if cache_expired:
             state.warm_prefix = False
+            state.warm_gen += 1
 
     def record_tool_outcome(
         self,
@@ -2231,7 +2244,7 @@ class ReasoningEffortController:
         deferred = False
         if not state.delegated:
             self._note_turn_receipt(payload, latency)
-            deferred = self._note_request_usage(payload, api_request_id)
+            deferred = self._note_request_usage(payload, api_request_id, warm_gen=state.warm_gen)
         if not deferred:
             self._write_record(payload)
         return payload
@@ -2414,7 +2427,9 @@ class ReasoningEffortController:
 
     # -- measured usage (post_api_request) --------------------------------------
 
-    def _note_request_usage(self, receipt: Mapping[str, Any], api_request_id: Any) -> bool:
+    def _note_request_usage(
+        self, receipt: Mapping[str, Any], api_request_id: Any, *, warm_gen: int | None = None
+    ) -> bool:
         """Remember the effort sent for one foreground request until its usage arrives.
 
         Returns True when the decision record is held for that usage. Off-turn requests
@@ -2454,6 +2469,7 @@ class ReasoningEffortController:
                 "model": str(receipt.get("model") or "").strip().lower(),
                 "requested": requested,
                 "sent": sent,
+                "warm_gen": warm_gen,
                 **({"record": record_copy} if record_copy is not None else {}),
             }
             self._request_usage.move_to_end(request_id)
@@ -2513,9 +2529,11 @@ class ReasoningEffortController:
             return
         state = self._sessions.get(str(pending["session"])) if pending.get("session") else None
         if state is not None and sum(cache_tokens.values()) >= WARM_CACHE_LATCH_TOKENS:
-            # A cached (read or just written) prefix this large is warm: hold the effort level.
+            # A cached (read or just written) prefix this large is warm: hold the effort level,
+            # unless the session already switched routes/models or reset its cache window.
             with state.lock:
-                state.warm_prefix = True
+                if pending.get("warm_gen") in (None, state.warm_gen):
+                    state.warm_prefix = True
         reasoning = _token_count(usage.get("reasoning_tokens"))
         output = _token_count(usage.get("output_tokens"))
         if reasoning is None and output is None:
@@ -2981,7 +2999,10 @@ class ReasoningEffortController:
 
             # Turn boundary: stored outcomes and step state belong to the previous turn.
             turn_key = _turn_key(turn_id)
-            if turn_key is not None and turn_key != state.last_turn_id:
+            if turn_key is None:
+                # Without a turn_id we cannot detect turn boundaries; never carry a sticky raise.
+                state.turn_raise = None
+            elif turn_key != state.last_turn_id:
                 if state.last_turn_id is not None:
                     state.outcomes = []
                     state.stuck = False
@@ -2992,14 +3013,15 @@ class ReasoningEffortController:
             closed = self._close_round(state)
 
             model_key = str(model or "").strip().lower() or None
-            if state.baseline is None or model_key != state.model or requested != state.baseline:
+            cap_changed = state.baseline is not None and requested != state.baseline
+            if state.baseline is None or model_key != state.model or cap_changed:
                 # A first request, a model switch or fallback, or a /reasoning change on the same
                 # model: the request's level is the new cap. The mode stays as it is; only
                 # /switchyard effort pin pins the session.
                 state.baseline = requested
                 state.model = model_key
                 state.dirty = True
-                self._release_latches(state)
+                self._release_latches(state, clear_turn_raise=cap_changed)
             # The provider's prompt cache belongs to one route and expires after an idle hour.
             now = time.monotonic()
             route = tuple(str(item or "").strip().lower() for item in (provider, model, api_mode, base_url))
@@ -3100,9 +3122,8 @@ class ReasoningEffortController:
             high_effort = capture is not None and capture.get("high_effort") is True
             high_stakes = capture is not None and capture.get("high_stakes") is True
             scan_blocked = capture is not None and bool(capture.get("scan_reason"))
-            if self._hold_warm_level(state, raw_request, ladder, requested_wire) and not (
-                state.stuck and cap != requested_wire
-            ):
+            warm_held = self._hold_warm_level(state, raw_request, ladder, requested_wire)
+            if warm_held and not (state.stuck and cap != requested_wire):
                 # Warm cache: send the held level with no Jev call. Only a failed tool,
                 # local high-effort/high-stakes turn, or scan-blocked turn moves it, and
                 # only monotonically up to the cap. A raise above the cap goes to Jev.
@@ -3137,6 +3158,9 @@ class ReasoningEffortController:
                     provider=provider, model=model, api_mode=api_mode,
                     base_url=base_url, capabilities=caps,
                 )
+            if warm_held and state.warm_effort in candidates:
+                # Never offer levels below the held warm effort while checking a failed-tool raise.
+                candidates = candidates[candidates.index(state.warm_effort) :]
             stale_choice = state.choice_effort is not None and state.choice_effort not in candidates
             # A local choice holds only until a tool runs: then the turn is no longer trivial.
             local_expired = state.choice_local and closed is not None
@@ -3167,8 +3191,9 @@ class ReasoningEffortController:
                         provider=provider, model=model, api_mode=api_mode,
                         base_url=base_url, capabilities=caps,
                     )
-                if high_effort and not scan_blocked and not state.stuck:
+                if high_effort and not scan_blocked and not (state.stuck and cap != requested_wire):
                     # Unmistakable coding or debugging work keeps the cap: no Jev call, no wait.
+                    # Only an allowed raise above the cap after a failed tool still asks Jev.
                     state.dirty = False
                     state.choice_cap = cap
                     state.choice_token = token
@@ -3313,7 +3338,11 @@ class ReasoningEffortController:
         )
         if capture is not None and capture.get("metadata") is not None:
             receipt["scan_reason"] = METADATA_ONLY_REASON
-        if self.allow_raise and HERMES_REASONING_EFFORTS.index(effort) > HERMES_REASONING_EFFORTS.index(requested):
+        if (
+            self.allow_raise
+            and _turn_key(receipt.get("turn_id")) is not None
+            and HERMES_REASONING_EFFORTS.index(effort) > HERMES_REASONING_EFFORTS.index(requested)
+        ):
             state.turn_raise = effort
         modified = apply_effort_to_request(
             raw_request,

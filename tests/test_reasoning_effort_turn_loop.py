@@ -356,17 +356,17 @@ class HermesTurnLoopEffortTests(unittest.TestCase):
         print("E2E measured summary sample:\n" + proof["measured_summary"])
         print("E2E summary sample:\n" + summary)
 
-        # Both real wire paths proceed after the bounded wait while Jev is blocked.
+        # Both real wire paths proceed after the bounded OpenRouter wait (0.7 s) while Jev is blocked.
         self.assertEqual(len(proof["slow"]), len(ROUTES))
         for row in proof["slow"]:
             self.assertEqual(row["sent"], "high", row)
-            self.assertEqual(row["wait_budgets"], [0.4], row)
+            self.assertEqual(row["wait_budgets"], [0.7], row)
             self.assertTrue(row["jev_pending_at_dispatch"], row)
             self.assertEqual(row["late_effort"], "low", row)
             self.assertEqual(row["final"], "Synthetic answer.")
             self.assertEqual((row["after_sent"], row["after_jev_calls"]), ("high", 1), row)
         self.assertIn("cloud over budget", proof["slow_status"])  # humanized; raw code stays in --json / receipts
-        self.assertIn("deadline: 0.4 seconds", proof["slow_status"])
+        self.assertIn("deadline: 0.7 seconds", proof["slow_status"])
         print("E2E request-to-provider wall time (includes host work):", [round(row["added_s"] * 1000) for row in proof["slow"]], "ms;",
               proof["slow"][0]["final"].splitlines()[-1])
 

@@ -231,14 +231,17 @@ HIGH_EFFORT = (
     "refactor parser.py and lexer.py to share one tokenizer",
     "Refactor the retry helpers across all modules",
     "Investigate the flaky upload test and find the root cause",
+    "Perform a root-cause investigation on the timeout",
 )
 ROUTINE_WORK = (
     "what is a race condition?",
     "how do I find the root cause of a bug?",
+    "what is root-cause analysis?",
     "refactor the parser module",
     "refactor ./src/parser.py",
     "format this list as a table",
     "explain this:\n```\nx = 1\n```",
+    "explain this snippet:\n```\ndef f(x):\n    error = 0\n    a = x + error\n    b = a + 1\n    return b\n```",
     "ok\n```\nls -la\n```",
     "summarize the differences between parser.py and lexer.py?",
 )
@@ -256,6 +259,13 @@ class LocalHighEffortTests(unittest.TestCase):
                     self.assertEqual(send(controller, "high"), "high")  # cached for the turn
                 self.assertEqual(jev.calls, [])
                 self.assertEqual(controller.session_status()["summary"]["local_decisions"], 1)
+        # A failed tool on a cold high-effort turn with allow_raise=False still stays local.
+        controller, jev, _ = make()
+        begin(controller, HIGH_EFFORT[0])
+        self.assertEqual(send(controller, "high"), "high")
+        tool(controller, "terminal", ok=False)
+        self.assertEqual(send(controller, "high"), "high")
+        self.assertEqual(jev.calls, [])
 
     def test_routine_work_never_matches_and_still_reaches_jev(self):
         from hermes_switchyard.reasoning_effort_adapter import local_high_effort_request
@@ -275,9 +285,11 @@ class LocalHighEffortTests(unittest.TestCase):
         self.assertEqual(len(jev.calls), 1)
 
 
-def send_id(controller, effort, turn, request_id, *, model=OPUS["model"], request=None):
+def send_id(controller, effort, turn, request_id, *, model=OPUS["model"], base_url=None, request=None):
     request = request or opus_request(effort)
     context = {**OPUS, "model": model}
+    if base_url is not None:
+        context["base_url"] = base_url
     result = controller.on_llm_request(
         request, session_id=SESSION, task_id=SESSION, turn_id=turn, api_request_id=request_id, **context
     )
@@ -385,6 +397,29 @@ class WarmCacheLatchTests(unittest.TestCase):
                     self.assertEqual(send_id(controller, cap, "t2", "r2", model=model), cap)
                     self.assertEqual(len(jev.calls), 2, "a reset makes a fresh decision")
                     self.assertNotEqual(last_receipt()["reason_code"], LATCHED)
+
+    def test_stale_route_usage_turnless_raise_and_warm_allow_raise_floor(self):
+        # 1. Late cache usage from a previous route never warms a newly switched route.
+        c, jev, _ = make()
+        begin(c, "status ping", turn="t1")
+        self.assertEqual(send_id(c, "high", "t1", "r1"), "low")
+        begin(c, "status ping", turn="t2")
+        self.assertEqual(send_id(c, "high", "t2", "r2", model="claude-opus-4-6"), "low")
+        cached(c, "r1", 20_000)  # late callback for old route must be ignored
+        begin(c, "refactor the parser module", turn="t3")
+        self.assertEqual(send_id(c, "high", "t3", "r3", model="claude-opus-4-6"), "high")
+        self.assertEqual(len(jev.calls), 3)
+        # 2. Warm latch + allow_raise after tool failure never offers levels below warm_effort.
+        c2, jev2, _ = make(allow_raise=True)
+        begin(c2, "refactor the parser module", turn="t1")
+        self.assertEqual(send_id(c2, "high", "t1", "r1"), "high")
+        cached(c2, "r1", 20_000)
+        tool(c2, "terminal", ok=False)
+        send_id(c2, "high", "t1", "r2")
+        self.assertEqual(list(jev2.calls[-1]["questions"]["reasoning_effort"]["criteria"]), ["high", "xhigh"])
+        # 3. Turn raise survives mid-turn route fallback, and clears when turn_id is omitted.
+        self.assertEqual(send_id(c2, "high", "t1", "r3", base_url="https://backup.example.test/v1"), "xhigh")
+        self.assertEqual(send_id(c2, "high", None, "r4", base_url="https://backup.example.test/v1"), "high")
 
 
 if __name__ == "__main__":
