@@ -14,12 +14,20 @@ Stage 2 re-checks the global top K stage-1 candidates in one request. The
 - ``names`` (default): exact names only. The data boundary does not change.
 - ``descriptions``: bounded local descriptions for the top K only.
 - ``excerpt``: descriptions plus a bounded SKILL.md excerpt for the top K only.
+- ``compact_descriptions``: stage 1 itself carries one bounded single-line
+  snippet per skill as its Choice criterion, sent once. A catalog that fits
+  one partition needs one request and no stage 2.
 
 Detail text is opt-in. Each detail field is scanned locally with the same
 restricted-pattern scan that gates task text. A field that fails the scan is
-withheld and only the exact name is sent. Task text, conversation history, and
-full skill bodies never enter this module's hosted payloads beyond the
-caller-authorized ``task`` string.
+withheld and only the exact name is sent. Compact snippets also pass the
+Hermes egress redactor one by one; without it no snippet is sent. Task text,
+conversation history, and full skill bodies never enter this module's hosted
+payloads beyond the caller-authorized ``task`` string.
+
+With opt-in ``max_preloaded_skills=2``, stage 2 also asks one Noul fit
+question per finalist and may return one extra finalist that meets the
+needs-skill threshold.
 
 The platform gate skips non-interactive turns (API server, cron, batch,
 webhook, Kanban worker) by default. ``automatic_skill_platforms`` overrides it.
@@ -35,6 +43,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any
 
+from . import egress_redaction
 from .client import (
     MAX_DECISION_REQUESTS,
     MAX_REQUEST_BYTES,
@@ -82,10 +91,19 @@ MAX_PLATFORM_NAME_CHARS = 64
 HOSTED_DETAIL_NAMES = "names"
 HOSTED_DETAIL_DESCRIPTIONS = "descriptions"
 HOSTED_DETAIL_EXCERPT = "excerpt"
-HOSTED_DETAIL_LEVELS = (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_DESCRIPTIONS, HOSTED_DETAIL_EXCERPT)
+HOSTED_DETAIL_COMPACT_DESCRIPTIONS = "compact_descriptions"
+HOSTED_DETAIL_LEVELS = (
+    HOSTED_DETAIL_NAMES,
+    HOSTED_DETAIL_DESCRIPTIONS,
+    HOSTED_DETAIL_EXCERPT,
+    HOSTED_DETAIL_COMPACT_DESCRIPTIONS,
+)
 DEFAULT_HOSTED_DETAIL = HOSTED_DETAIL_NAMES
 MAX_DETAIL_DESCRIPTION_CHARS = 400
 MAX_DETAIL_EXCERPT_CHARS = 1_200
+MAX_COMPACT_DESCRIPTION_CHARS = 120
+DEFAULT_MAX_PRELOADED_SKILLS = 1
+MAX_PRELOADED_SKILLS = 2
 
 # Planner bounds --------------------------------------------------------------
 
@@ -128,6 +146,7 @@ TWO_STAGE_CONFIG_KEYS = (
     "automatic_skill_stage1_min_probability",
     "automatic_skill_parallel_requests",
     "automatic_skill_stage1_single_round",
+    "automatic_skill_max_preloaded_skills",
 )
 
 _STAGE2_NONE_TEXT = "No offered skill materially fits the task"
@@ -158,6 +177,18 @@ _SINGLE_PARTITION_EARLY_STOP_QUESTION = {
         "false": "The task is conversational, trivial, or general knowledge",
     },
 }
+_COMPACT_EARLY_STOP_QUESTION = {
+    "type": "noul",
+    "instructions": (
+        "Does this task need a specialized skill from the full catalog? Each skill option carries "
+        "a short description and may cover only one partition; candidate_count is the full "
+        "catalog size. Judge the task itself."
+    ),
+    "criteria": {
+        "true": "The task needs a specialized procedure, tool, or domain constraint",
+        "false": "The task is conversational, trivial, or general knowledge",
+    },
+}
 _NEEDS_SKILL_QUESTION = {
     "type": "noul",
     "instructions": "Does this task need one of the offered skills?",
@@ -165,6 +196,10 @@ _NEEDS_SKILL_QUESTION = {
         "true": "A candidate provides specialized procedure or constraints needed for the task",
         "false": "The task is simple or none of the candidates adds material value",
     },
+}
+_FIT_CRITERIA = {
+    "true": "This skill materially helps with the task, alongside any other chosen skill",
+    "false": "This skill adds no material value for the task",
 }
 
 
@@ -186,6 +221,9 @@ class TwoStageConfig:
     # sequential probe (partition 0 first), which saves requests on no-fit
     # turns but adds one full request round to every other turn.
     stage1_single_round: bool = True
+    # Opt-in: 2 lets stage 2 return one extra finalist that passes its own fit
+    # question. 1 keeps exact single-skill behavior.
+    max_preloaded_skills: int = DEFAULT_MAX_PRELOADED_SKILLS
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "TwoStageConfig":
@@ -217,6 +255,12 @@ class TwoStageConfig:
                 MAX_PARALLEL_REQUESTS,
             ),
             stage1_single_round=_bool(raw.get("automatic_skill_stage1_single_round"), True),
+            max_preloaded_skills=_bounded_int(
+                raw.get("automatic_skill_max_preloaded_skills"),
+                DEFAULT_MAX_PRELOADED_SKILLS,
+                1,
+                MAX_PRELOADED_SKILLS,
+            ),
         )
 
 
@@ -314,6 +358,10 @@ class TwoStagePlan:
     max_requests: int
     hosted_detail: str
     recheck_top_k: int
+    # compact_descriptions only: name -> scanned, redacted snippet. A name
+    # without an entry is sent bare.
+    snippets: Mapping[str, str] | None = None
+    snippets_withheld: int = 0
 
     @property
     def stage1_requests(self) -> int:
@@ -339,23 +387,39 @@ def _partition_parts(
     partition: int,
     include_needs_skill: bool,
     single_partition: bool = False,
+    snippets: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Build the exact stage-1 state and questions for one partition."""
+    """Build the exact stage-1 state and questions for one partition.
+
+    With ``snippets`` (compact_descriptions), each snippet is the skill's Choice
+    criterion and the state carries no duplicate skill list.
+    """
     state, questions = _skill_request_parts(
-        [{"name": name} for name in names],
+        [
+            {"name": name} if snippets is None else {"name": name, "description": snippets.get(name, "")}
+            for name in names
+        ],
         task=task,
         total_count=total_count,
         partition=partition,
         include_needs_skill=False,
     )
+    if snippets is not None:
+        del state["skills"]
     if include_needs_skill:
-        questions["needs_skill"] = dict(
-            _SINGLE_PARTITION_EARLY_STOP_QUESTION if single_partition else _EARLY_STOP_QUESTION
-        )
+        if snippets is not None:
+            question = _COMPACT_EARLY_STOP_QUESTION
+        elif single_partition:
+            question = _SINGLE_PARTITION_EARLY_STOP_QUESTION
+        else:
+            question = _EARLY_STOP_QUESTION
+        questions["needs_skill"] = dict(question)
     return state, questions
 
 
-def _partition_names(names: list[str], task: str) -> tuple[tuple[str, ...], ...]:
+def _partition_names(
+    names: list[str], task: str, snippets: Mapping[str, str] | None = None
+) -> tuple[tuple[str, ...], ...]:
     """Pack names into partitions that each fit exactly one provider request.
 
     Sizing uses the same builder as the wire request, including the longer
@@ -364,6 +428,21 @@ def _partition_names(names: list[str], task: str) -> tuple[tuple[str, ...], ...]
     partitions: list[tuple[str, ...]] = []
     current: list[str] = []
     total = len(names)
+    if names and total <= _SKILL_PARTITION_SIZE:
+        state, questions = _partition_parts(
+            names,
+            task=task,
+            total_count=total,
+            partition=0,
+            include_needs_skill=True,
+            single_partition=True,
+            snippets=snippets,
+        )
+        criteria_bytes = len(
+            json.dumps(questions["skill_chunk_0"]["criteria"], ensure_ascii=False).encode("utf-8")
+        )
+        if criteria_bytes <= _PARTITION_CRITERIA_BYTES and _request_size(state, questions) <= _REQUEST_LIMIT_BYTES:
+            return (tuple(names),)
     for name in names:
         while True:
             index = len(partitions)
@@ -375,6 +454,7 @@ def _partition_names(names: list[str], task: str) -> tuple[tuple[str, ...], ...]
                 partition=index,
                 include_needs_skill=index == 0,
                 single_partition=index == 0,
+                snippets=snippets,
             )
             criteria_bytes = len(
                 json.dumps(questions[f"skill_chunk_{index}"]["criteria"], ensure_ascii=False).encode("utf-8")
@@ -400,8 +480,8 @@ def _partition_names(names: list[str], task: str) -> tuple[tuple[str, ...], ...]
 def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig) -> TwoStagePlan:
     """Plan partitions and the request bound without sending anything.
 
-    A single partition with ``names`` detail needs no stage 2: its stage-1
-    choice already covers every offered name.
+    A single partition with ``names`` or ``compact_descriptions`` detail needs
+    no stage 2: its stage-1 choice already covers every offered skill.
     """
     if type(task) is not str:
         raise ValueError("task must be a string")
@@ -410,6 +490,7 @@ def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig)
     names = _names_only(candidates)
     if (
         config.hosted_detail == HOSTED_DETAIL_NAMES
+        and (config.max_preloaded_skills == 1 or len(names) <= 1)
         and len(names) <= _CHOICE_MAX_OPTIONS
         and _skill_direct_request_fits(task, names)
     ):
@@ -421,8 +502,16 @@ def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig)
             hosted_detail=config.hosted_detail,
             recheck_top_k=config.recheck_top_k,
         )
-    partitions = _partition_names([item["name"] for item in names], task)
-    stage2 = len(partitions) > 1 or config.hosted_detail != HOSTED_DETAIL_NAMES
+    snippets: dict[str, str] | None = None
+    withheld = 0
+    if config.hosted_detail == HOSTED_DETAIL_COMPACT_DESCRIPTIONS:
+        snippets, withheld = compact_snippets(candidates)
+    partitions = _partition_names([item["name"] for item in names], task, snippets)
+    stage2 = (
+        len(partitions) > 1
+        or config.hosted_detail not in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
+        or (config.max_preloaded_skills > 1 and len(names) > 1)
+    )
     total = len(partitions) + (1 if stage2 else 0)
     if total > MAX_PLANNED_REQUESTS:
         raise ValueError("two-stage plan exceeds the bounded request budget")
@@ -433,6 +522,8 @@ def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig)
         max_requests=total,
         hosted_detail=config.hosted_detail,
         recheck_top_k=config.recheck_top_k,
+        snippets=snippets,
+        snippets_withheld=withheld,
     )
 
 
@@ -472,22 +563,54 @@ def skill_excerpt(content: Any, limit: int = MAX_DETAIL_EXCERPT_CHARS) -> str | 
     return _bounded_detail(text, limit)
 
 
+def compact_snippets(candidates: Sequence[Any]) -> tuple[dict[str, str], int]:
+    """Return ``(name -> compact snippet, withheld count)`` for compact_descriptions.
+
+    Each snippet is one bounded line of the local description, checked on its
+    own: a snippet that fails the local scan, or that the Hermes egress
+    redactor cannot process, is withheld and only that skill's bare name is
+    sent. Without a redactor every snippet is withheld.
+    """
+    snippets: dict[str, str] = {}
+    withheld = 0
+    for item in candidates:
+        if not isinstance(item, Mapping):
+            continue
+        name = item.get("name")
+        snippet = _bounded_detail(item.get("description"), MAX_COMPACT_DESCRIPTION_CHARS)
+        if type(name) is not str or snippet is None or snippet == name:
+            continue
+        redacted = None
+        if _scan_reason(snippet) is None:
+            redacted, _reason = egress_redaction.redact_for_jev(snippet)
+            redacted = _bounded_detail(redacted, MAX_COMPACT_DESCRIPTION_CHARS)
+        if redacted is None:
+            withheld += 1
+        elif redacted != name:
+            snippets[name] = redacted
+    return snippets, withheld
+
+
 def build_stage2_skills(
     names: Sequence[str],
     candidates_by_name: Mapping[str, Mapping[str, Any]],
     detail: str,
     *,
     excerpt_loader: Callable[[str], Any] | None = None,
+    snippets: Mapping[str, str] | None = None,
 ) -> tuple[list[dict[str, str]], int]:
     """Return stage-2 skill rows and the count of withheld detail fields.
 
     ``names`` returns exact names only. Opt-in detail is bounded and scanned;
     a field that fails the local scan, or a loader that raises, sends no detail.
+    ``compact_descriptions`` reuses the already checked stage-1 ``snippets``.
     """
     rows: list[dict[str, str]] = []
     withheld = 0
     for name in names:
         row = {"name": name}
+        if detail == HOSTED_DETAIL_COMPACT_DESCRIPTIONS and snippets and name in snippets:
+            row["description"] = snippets[name]
         if detail in (HOSTED_DETAIL_DESCRIPTIONS, HOSTED_DETAIL_EXCERPT):
             source = candidates_by_name.get(name) or {}
             description = _bounded_detail(source.get("description"), MAX_DETAIL_DESCRIPTION_CHARS)
@@ -512,12 +635,13 @@ def build_stage2_skills(
 
 
 def stage2_request_parts(
-    task: str, rows: Sequence[Mapping[str, str]]
+    task: str, rows: Sequence[Mapping[str, str]], *, fit: bool = False
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Build the exact stage-2 state and questions.
 
     Detail stays in ``state``; criteria carry the description when present so
-    the Choice question sees the same bounded text.
+    the Choice question sees the same bounded text. ``fit`` adds one Noul fit
+    question per finalist (``fit_<index>``, in row order).
     """
     criteria: dict[str, str] = {}
     for row in rows:
@@ -537,25 +661,34 @@ def stage2_request_parts(
         },
         "needs_skill": dict(_NEEDS_SKILL_QUESTION),
     }
+    if fit:
+        for index, row in enumerate(rows):
+            questions[f"fit_{index}"] = {
+                "type": "noul",
+                "instructions": f"Does the skill {json.dumps(row['name'])} materially help with this task?",
+                "criteria": dict(_FIT_CRITERIA),
+            }
     state = {"task": task, "stage": 2, "skills": [dict(row) for row in rows]}
     return state, questions
 
 
-def _fit_stage2(task: str, rows: list[dict[str, str]]) -> tuple[list[dict[str, str]], int]:
+def _fit_stage2(
+    task: str, rows: list[dict[str, str]], *, fit: bool = False
+) -> tuple[list[dict[str, str]], int]:
     """Drop excerpts, then descriptions, until the request fits the byte bound."""
     trimmed = 0
     for field in ("excerpt", "description"):
-        state, questions = stage2_request_parts(task, rows)
+        state, questions = stage2_request_parts(task, rows, fit=fit)
         if _request_size(state, questions) <= _REQUEST_LIMIT_BYTES:
             return rows, trimmed
         for row in reversed(rows):
             if field in row:
                 del row[field]
                 trimmed += 1
-                state, questions = stage2_request_parts(task, rows)
+                state, questions = stage2_request_parts(task, rows, fit=fit)
                 if _request_size(state, questions) <= _REQUEST_LIMIT_BYTES:
                     return rows, trimmed
-    state, questions = stage2_request_parts(task, rows)
+    state, questions = stage2_request_parts(task, rows, fit=fit)
     if _request_size(state, questions) > _REQUEST_LIMIT_BYTES:
         raise ValueError("stage-2 request exceeds the bounded serialized request budget")
     return rows, trimmed
@@ -621,6 +754,23 @@ def _rank_local_descriptions(
     return scored
 
 
+def local_nominee_guards_early_stop(
+    task: str,
+    candidates_by_name: Mapping[str, Mapping[str, Any]],
+    hosted_detail: str,
+    local_min_score: float = DEFAULT_STAGE2_LOCAL_MIN_SCORE,
+) -> bool:
+    """True when a detail mode has a local description nominee for stage 2.
+
+    A low partition-0 ``needs_skill`` score then must not stop routing before
+    stage 2 checks that nominee; the stage-2 gate still decides selection.
+    """
+    if hosted_detail in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS):
+        return False
+    ranked = _rank_local_descriptions(task, candidates_by_name)
+    return bool(ranked) and ranked[0][0] >= local_min_score
+
+
 def select_stage2_finalists(
     partition_answers: Sequence[tuple[tuple[str, ...], Mapping[str, float]]],
     *,
@@ -645,7 +795,7 @@ def select_stage2_finalists(
     finalists = rank_stage1(
         partition_answers, top_k=top_k, min_probability=min_probability
     )
-    if hosted_detail == HOSTED_DETAIL_NAMES or top_k < 1:
+    if hosted_detail in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS) or top_k < 1:
         return finalists, 0
     local_ranked = _rank_local_descriptions(task, candidates_by_name)
     if not local_ranked:
@@ -664,7 +814,12 @@ def select_stage2_finalists(
                 added += 1
         return finalists, added
     top_score, _position, top_name = local_ranked[0]
-    if top_k >= 2 and top_name not in seen and top_score >= local_promote_score:
+    if (
+        (top_k >= 2 or local_promote_score <= local_min_score)
+        and finalists
+        and top_name not in seen
+        and top_score >= local_promote_score
+    ):
         finalists[-1] = top_name
         added = 1
     return finalists, added
@@ -725,6 +880,7 @@ def _decide_partition(
     total_count: int,
     include_needs_skill: bool,
     single_partition: bool = False,
+    snippets: Mapping[str, str] | None = None,
 ) -> _PartitionResult:
     state, questions = _partition_parts(
         names,
@@ -733,6 +889,7 @@ def _decide_partition(
         partition=partition,
         include_needs_skill=include_needs_skill,
         single_partition=single_partition,
+        snippets=snippets,
     )
     key = f"skill_chunk_{partition}"
     operation_remaining_deadline()
@@ -879,11 +1036,13 @@ def run_two_stage(
     winning_probability_threshold: float = DEFAULT_SKILL_WINNING_PROBABILITY_THRESHOLD,
     public_or_sanitized_data_ack: bool = True,
 ) -> dict[str, Any]:
-    """Select at most one advisory skill with the two-stage pattern.
+    """Select an advisory skill with the two-stage pattern.
 
     ``task`` must already be the caller-authorized hosted payload. ``candidates``
     are local rows (``name`` and optional ``description``); stage 1 sends names
-    only. ``client_pool`` adds clients for true parallel stage-1 partitions.
+    only, or checked compact snippets under ``compact_descriptions``.
+    ``also_selected`` lists at most ``max_preloaded_skills - 1`` extra stage-2
+    finalists. ``client_pool`` adds clients for true parallel stage-1 partitions.
     The return value is shaped like ``routing.select_skill`` so receipts and
     ``automatic.py`` can consume it unchanged.
     """
@@ -916,6 +1075,7 @@ def run_two_stage(
                 total_count=total,
                 include_needs_skill=index == 0,
                 single_partition=len(plan.partitions) == 1,
+                snippets=plan.snippets,
             )
 
         return job
@@ -934,6 +1094,7 @@ def run_two_stage(
                 )
         result.update(
             {
+                "also_selected": [],
                 "shortlist_policy": SHORTLIST_POLICY_TWO_STAGE_SINGLE,
                 "hosted_detail": plan.hosted_detail,
                 "stage1_request_count": 1,
@@ -986,6 +1147,19 @@ def _run_planned(
 ) -> dict[str, Any]:
     calls: list[dict[str, Any]] = []
     total = len(candidates_by_name)
+    local_guard = False
+
+    def should_stop(needs: float | None) -> bool:
+        nonlocal local_guard
+        if needs is None or needs >= config.early_stop_threshold:
+            return False
+        if plan.stage2_enabled and local_nominee_guards_early_stop(
+            task, candidates_by_name, plan.hosted_detail
+        ):
+            local_guard = True
+            return False
+        return True
+
     with request_budget_scope(client, plan.max_requests, deadline_seconds=deadline_seconds):
         with operation_deadline_scope(deadline_seconds):
             stage1: list[tuple[tuple[str, ...], dict[str, float]]] = []
@@ -997,9 +1171,7 @@ def _run_planned(
                 calls.append(first.metadata)
                 stage1.append((plan.partitions[0], first.probabilities))
                 rounds += 1
-                early_stopped = (
-                    first.needs is not None and first.needs < config.early_stop_threshold
-                )
+                early_stopped = should_stop(first.needs)
                 rest = [] if early_stopped else list(range(1, len(plan.partitions)))
             else:
                 rest = list(range(len(plan.partitions)))
@@ -1020,7 +1192,7 @@ def _run_planned(
                 raise RuntimeError("two-stage partition 0 produced no result")
             needs_stage1 = first.needs
             if config.early_stop and config.stage1_single_round:
-                early_stopped = needs_stage1 is not None and needs_stage1 < config.early_stop_threshold
+                early_stopped = should_stop(needs_stage1)
 
             base: dict[str, Any] = {
                 "thresholds": thresholds,
@@ -1031,8 +1203,12 @@ def _run_planned(
                 "stage1_request_count": len(calls),
                 "stage1_needs_skill_noul": needs_stage1,
                 "early_stop": early_stopped,
+                "early_stop_local_guard": local_guard,
                 "parallel_clients": len(clients),
             }
+            if plan.snippets is not None:
+                base["detail_sent_count"] = len(plan.snippets)
+                base["detail_withheld_count"] = plan.snippets_withheld
             if early_stopped:
                 return _finish(
                     base, calls, started, rounds,
@@ -1061,7 +1237,28 @@ def _run_planned(
                 hosted_detail=plan.hosted_detail,
                 top_k=plan.recheck_top_k,
                 min_probability=config.stage1_min_probability,
+                local_promote_score=(
+                    DEFAULT_STAGE2_LOCAL_MIN_SCORE if local_guard else DEFAULT_STAGE2_LOCAL_PROMOTE_SCORE
+                ),
             )
+            if (
+                len(plan.partitions) == 1
+                and plan.hosted_detail in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
+                and len(finalists) < 2
+            ):
+                # Single partition with fewer than 2 stage-1 contenders: no second
+                # skill could qualify in stage 2, so gate directly at 1 request.
+                names = plan.partitions[0]
+                selected, reasons = _gate(
+                    first.choice, first.confidence, first.probabilities, needs_stage1, thresholds
+                )
+                return _finish(
+                    base, calls, started, rounds,
+                    selected=selected, reasons=reasons, needs=needs_stage1,
+                    policy=SHORTLIST_POLICY_TWO_STAGE_SINGLE,
+                    probabilities={name: first.probabilities[name] for name in names},
+                    confidence=first.confidence,
+                )
             if not finalists:
                 return _finish(
                     base, calls, started, rounds,
@@ -1069,11 +1266,17 @@ def _run_planned(
                     policy=SHORTLIST_POLICY_TWO_STAGE,
                 )
             rows, withheld = build_stage2_skills(
-                finalists, candidates_by_name, plan.hosted_detail, excerpt_loader=excerpt_loader
+                finalists,
+                candidates_by_name,
+                plan.hosted_detail,
+                excerpt_loader=excerpt_loader,
+                snippets=plan.snippets,
             )
-            rows, trimmed = _fit_stage2(task, rows)
-            state, questions = stage2_request_parts(task, rows)
+            fit = config.max_preloaded_skills > 1 and len(rows) > 1
+            rows, trimmed = _fit_stage2(task, rows, fit=fit)
+            state, questions = stage2_request_parts(task, rows, fit=fit)
             stage2_metadata: dict[str, Any] | None = None
+            fit_scores: list[float] = []
             try:
                 operation_remaining_deadline()
                 ledger.claim()
@@ -1090,6 +1293,11 @@ def _run_planned(
                 if not isinstance(needs_answer, dict):
                     raise TypeError("Jev stage-2 response is missing needs_skill")
                 needs = _bounded_number(needs_answer.get("noul"), "needs_skill.noul")
+                for index in range(len(rows) if fit else 0):
+                    fit_answer = answers.get(f"fit_{index}")
+                    if not isinstance(fit_answer, dict):
+                        raise TypeError("Jev stage-2 response is missing a fit answer")
+                    fit_scores.append(_bounded_number(fit_answer.get("noul"), f"fit_{index}.noul"))
             except PartialAccountingError as exc:
                 raise PartialAccountingError(
                     "Jev two-stage recheck failed after stage 1", partial=calls + exc.partial
@@ -1104,23 +1312,37 @@ def _run_planned(
             rounds += 1
             calls.append(stage2_metadata)
             selected, reasons = _gate(choice, confidence, probabilities, needs, thresholds)
+            # An extra skill rides only on a gated primary and must pass its
+            # own fit question at the needs-skill selection threshold.
+            extras = sorted(
+                (
+                    (-score, index, rows[index]["name"])
+                    for index, score in enumerate(fit_scores)
+                    if selected is not None
+                    and rows[index]["name"] != selected
+                    and score >= thresholds["needs_skill"]
+                ),
+            )
+            also_selected = [name for _score, _index, name in extras][: config.max_preloaded_skills - 1]
             base.update(
                 {
                     "stage2_offered_count": len(rows),
                     "stage2_local_nominee_count": local_nominees,
-                    "detail_withheld_count": withheld,
                     "detail_trimmed_count": trimmed,
-                    "detail_sent_count": sum(
-                        1 for row in rows if "description" in row or "excerpt" in row
-                    ),
                 }
             )
+            if plan.snippets is None:
+                base["detail_withheld_count"] = withheld
+                base["detail_sent_count"] = sum(
+                    1 for row in rows if "description" in row or "excerpt" in row
+                )
             return _finish(
                 base, calls, started, rounds,
                 selected=selected, reasons=reasons, needs=needs,
                 policy=SHORTLIST_POLICY_TWO_STAGE,
                 probabilities={name: value for name, value in probabilities.items() if name != _SKILL_NONE},
                 confidence=confidence,
+                also_selected=also_selected,
             )
 
 
@@ -1136,6 +1358,7 @@ def _finish(
     policy: str,
     probabilities: Mapping[str, float] | None = None,
     confidence: float = 0.0,
+    also_selected: Sequence[str] = (),
 ) -> dict[str, Any]:
     probabilities = dict(probabilities or {})
     aggregate = _aggregate_metadata(calls)
@@ -1143,6 +1366,7 @@ def _finish(
     return {
         "status": "selected" if selected is not None else "abstained",
         "selected": selected,
+        "also_selected": list(also_selected),
         "abstention_reason": None if selected is not None else ";".join(reasons),
         "needs_skill_noul": needs,
         "needs_skill_probability": needs,

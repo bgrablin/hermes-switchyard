@@ -23,6 +23,7 @@ from hermes_switchyard.reasoning_effort_adapter import register_reasoning_effort
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPUTER_USE_SECTION = "hermes-switchyard.computer-use"
+PRELOADED_SKILLS_SECTION = "hermes-switchyard.preloaded-skills"
 
 
 class _Context:
@@ -87,6 +88,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         self.assertEqual(context.middleware, [])
         self.assertEqual(context.hooks, [])
         self.assertNotIn(COMPUTER_USE_SECTION, context.prompt_sections)
+        self.assertNotIn(PRELOADED_SKILLS_SECTION, context.prompt_sections)
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["reasoning_effort_adapter"]["enabled"], False)
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["defer_tool_schemas"]["registered"], False)
         tool = context.tools["jev_computer_use"]
@@ -128,6 +130,15 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         context = _register({"automatic_skill_recommendation": True})
         self.assertIn("pre_llm_call", context.hooks)
         self.assertEqual(context.middleware, [])
+        self.assertIn(PRELOADED_SKILLS_SECTION, context.prompt_sections)
+
+    def test_advisory_skill_routing_adds_no_preload_prompt_section(self):
+        context = _register({
+            "automatic_skill_recommendation": True,
+            "automatic_skill_consumer_mode": "advisory",
+        })
+        self.assertIn("pre_llm_call", context.hooks)
+        self.assertNotIn(PRELOADED_SKILLS_SECTION, context.prompt_sections)
 
 
 class DefaultValueTests(unittest.TestCase):
@@ -137,6 +148,8 @@ class DefaultValueTests(unittest.TestCase):
             "adaptive_reasoning_effort_step_adaptation": "false",
             "automatic_skill_recommendation": "false",
             "automatic_skill_early_light_bypass_before_discover": "true",
+            "automatic_skill_honor_no_skill_gate": "true",
+            "automatic_skill_max_preloaded_skills": "1",
             "computer_use_enabled": "false",
             "defer_switchyard_tool_schemas": "false",
         }

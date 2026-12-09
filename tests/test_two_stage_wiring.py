@@ -190,6 +190,7 @@ class TwoStageWiringTests(HermesHomeTestCase):
             "automatic_skill_stage1_min_probability": "float",
             "automatic_skill_parallel_requests": "int",
             "automatic_skill_stage1_single_round": "bool",
+            "automatic_skill_max_preloaded_skills": "int",
         }
         self.assertEqual(set(TWO_STAGE_CONFIG_KEYS), set(expected_types))
         for key, expected_type in expected_types.items():

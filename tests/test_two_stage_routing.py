@@ -12,7 +12,7 @@ import time
 import unittest
 from pathlib import Path
 
-from hermes_switchyard import receipt_state
+from hermes_switchyard import egress_redaction, receipt_state
 from hermes_switchyard.automatic import _copy_redacted_jev_metadata, build_routing_receipt
 from hermes_switchyard.client import (
     EXPECTED_MODEL,
@@ -26,9 +26,11 @@ from hermes_switchyard.client import (
 from hermes_switchyard.two_stage_routing import (
     DEFAULT_HOSTED_DETAIL,
     DEFAULT_RECHECK_TOP_K,
+    HOSTED_DETAIL_COMPACT_DESCRIPTIONS,
     HOSTED_DETAIL_DESCRIPTIONS,
     HOSTED_DETAIL_EXCERPT,
     HOSTED_DETAIL_NAMES,
+    MAX_COMPACT_DESCRIPTION_CHARS,
     MAX_DETAIL_DESCRIPTION_CHARS,
     MAX_DETAIL_EXCERPT_CHARS,
     NONINTERACTIVE_PLATFORMS,
@@ -40,6 +42,7 @@ from hermes_switchyard.two_stage_routing import (
     SHORTLIST_POLICY_TWO_STAGE_SINGLE,
     TwoStageConfig,
     build_stage2_skills,
+    compact_snippets,
     detect_kanban_worker,
     plan_two_stage,
     platform_decision,
@@ -490,14 +493,15 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(result["shortlist_policy"], SHORTLIST_POLICY_TWO_STAGE)
 
     def test_partitions_run_concurrently_with_client_pool(self):
-        plan = plan_two_stage(TASK, catalog(), TwoStageConfig())
+        rows = catalog(800, at=700)
+        plan = plan_two_stage(TASK, rows, TwoStageConfig())
         parties = plan.stage1_requests - 1  # partition 0 runs first for early stop
         self.assertGreaterEqual(parties, 2)
         barrier = threading.Barrier(parties)
         transports = [responder(barrier=barrier) for _ in range(parties + 1)]
         clients = [client_for(item) for item in transports]
         result = run_two_stage(
-            task=TASK, candidates=catalog(), client=clients[0], client_pool=clients[1:],
+            task=TASK, candidates=rows, client=clients[0], client_pool=clients[1:],
             deadline_seconds=5.0,
         )
         # A broken barrier would raise inside the transport and fail the run.
@@ -638,6 +642,188 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(receipt["shortlist_policy"], SHORTLIST_POLICY_TWO_STAGE)
         self.assertNotIn(DESCRIPTION_MARKER, json.dumps(receipt))
         self.assertNotIn(TASK, json.dumps(receipt))
+
+
+def _scripted(stage1: dict[str, float], *, needs1: float = 0.95, needs2: float = 0.95,
+              stage2_pick: str | None = None, fit: dict[str, float] | None = None, sink=None):
+    """Transport with fixed stage-1 probabilities and scripted stage-2 answers."""
+
+    def transport(payload: dict) -> dict:
+        if sink is not None:
+            sink.append(json.loads(json.dumps(payload)))
+        stage2 = payload["state"].get("stage") == 2
+        rows = payload["state"].get("skills", [])
+        answers = {}
+        for key, question in payload["questions"].items():
+            if key.startswith("fit_"):
+                answers[key] = {"noul": (fit or {}).get(rows[int(key[4:])]["name"], 0.1)}
+            elif question["type"] == "noul":
+                answers[key] = {"noul": needs2 if stage2 else needs1}
+            else:
+                keys = list(question["criteria"])
+                weights = {name: stage1.get(name, 0.0) for name in keys if name != NONE}
+                if stage2:
+                    weights = {stage2_pick: 0.97} if stage2_pick in keys else {}
+                weights[NONE] = max(0.0, 1.0 - sum(weights.values()))
+                pick = max(weights, key=weights.get)
+                answers[key] = {"choice": pick, "probabilities": {k: weights.get(k, 0.0) for k in keys},
+                                "confidence": 0.97}
+        return {"model": EXPECTED_MODEL, "answers": answers, "usage": {"cost": 0.0001}, "latency_ms": 5.0}
+
+    return transport
+
+
+class CompactDescriptionsTests(unittest.TestCase):
+    def setUp(self):
+        egress_redaction.use_host_redactor(lambda text: text.replace("hunter2", "[REDACTED]"))
+        self.addCleanup(egress_redaction._reset_for_tests)
+        self.config = TwoStageConfig(hosted_detail=HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
+
+    def test_config_accepts_compact_and_clamps_max_preloaded_skills(self):
+        parsed = TwoStageConfig.from_mapping({
+            "automatic_skill_hosted_detail": HOSTED_DETAIL_COMPACT_DESCRIPTIONS,
+            "automatic_skill_max_preloaded_skills": 9,
+        })
+        self.assertEqual(parsed.hosted_detail, HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
+        self.assertEqual(parsed.max_preloaded_skills, 2)
+        self.assertEqual(TwoStageConfig.from_mapping({"automatic_skill_max_preloaded_skills": 0}).max_preloaded_skills, 1)
+        self.assertEqual(TwoStageConfig().max_preloaded_skills, 1)
+
+    def test_up_to_254_skills_use_one_deduplicated_request(self):
+        rows = catalog(254, at=200)
+        rows[3] = {"name": "long-one", "description": "word " * 100}
+        transport = responder()
+        result = run_two_stage(task=TASK, candidates=rows, client=client_for(transport), config=self.config)
+        self.assertEqual((len(transport.payloads), result["request_count"]), (1, 1))
+        self.assertEqual(result["selected"], "songsee")
+        payload = transport.payloads[0]
+        self.assertNotIn("skills", payload["state"])
+        criteria = payload["questions"]["skill_chunk_0"]["criteria"]
+        self.assertEqual(len(criteria), 255)
+        self.assertIn("needs_skill", payload["questions"])
+        self.assertTrue(all(len(text) <= MAX_COMPACT_DESCRIPTION_CHARS for text in criteria.values()))
+        self.assertEqual(json.dumps(payload).count("audio spectrogram features"), 1)
+        self.assertEqual(result["detail_sent_count"], 254)
+
+    def test_restricted_snippet_degrades_only_that_skill_and_is_redacted(self):
+        rows = catalog(40, at=7)
+        rows[1] = {"name": "private-ops", "description": "Email ops" + "@" + "example.com for access"}
+        rows[2] = {"name": "masked", "description": "Rotate the hunter2 fixture value"}
+        snippets, withheld = compact_snippets(rows)
+        self.assertNotIn("private-ops", snippets)
+        self.assertEqual(withheld, 1)
+        self.assertEqual(snippets["masked"], "Rotate the [REDACTED] fixture value")
+        self.assertEqual(len(snippets), 39)
+
+    def test_missing_redactor_sends_no_snippet(self):
+        egress_redaction._reset_for_tests(None, loaded=True)
+        transport = responder()
+        run_two_stage(task=TASK, candidates=catalog(40, at=7), client=client_for(transport), config=self.config)
+        self.assertNotIn(DESCRIPTION_MARKER, json.dumps(transport.payloads))
+
+    def test_larger_catalog_partitions_with_snippets_then_rechecks(self):
+        transport = responder()
+        result = run_two_stage(task=TASK, candidates=catalog(), client=client_for(transport), config=self.config)
+        plan = plan_two_stage(TASK, catalog(), self.config)
+        self.assertEqual(plan.stage1_requests, 2)
+        self.assertEqual(len(transport.payloads), plan.max_requests)
+        self.assertEqual(result["selected"], "songsee")
+
+
+class EarlyStopLocalGuardTests(unittest.TestCase):
+    ROWS = [{"name": f"filler-{i:02d}", "description": f"Generic filler workflow {i}"} for i in range(39)] + [
+        {"name": "himalaya", "description": "Read, search, and send email over IMAP and SMTP from the terminal."}
+    ]
+
+    def _run(self, task: str, detail: str):
+        sink: list[dict] = []
+        transport = _scripted({}, needs1=0.05, stage2_pick="himalaya", sink=sink)
+        result = run_two_stage(task=task, candidates=self.ROWS, client=client_for(transport),
+                               config=TwoStageConfig(hosted_detail=detail))
+        return result, sink
+
+    def test_local_nominee_overrides_early_stop_in_detail_modes(self):
+        task = "Check my inbox over IMAP and reply to the latest email from the terminal."
+        for detail in (HOSTED_DETAIL_DESCRIPTIONS, HOSTED_DETAIL_EXCERPT):
+            with self.subTest(detail=detail):
+                result, sink = self._run(task, detail)
+                self.assertEqual(result["selected"], "himalaya")
+                self.assertFalse(result["early_stop"])
+                self.assertTrue(result["early_stop_local_guard"])
+                self.assertEqual(len(sink), 2)
+
+    def test_local_guard_promotes_nominee_even_when_top_k_is_full_or_one(self):
+        # Exact overlap score = 0.1667 (passes >=0.15 guard, strictly below 0.20 ordinary promote).
+        rows = [
+            {"name": "alpha-a", "description": "unrelated helper one"},
+            {"name": "alpha-b", "description": "unrelated helper two"},
+            {"name": "himalaya", "description": "oslo prague lisbon dublin athens tokyo"},
+        ]
+        for top_k in (1, 2):
+            with self.subTest(top_k=top_k):
+                sink: list[dict] = []
+                transport = _scripted({"alpha-a": 0.4, "alpha-b": 0.3}, needs1=0.05, stage2_pick="himalaya", sink=sink)
+                result = run_two_stage(
+                    task="tokyo paris berlin madrid rome vienna", candidates=rows, client=client_for(transport),
+                    config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_DESCRIPTIONS, recheck_top_k=top_k),
+                )
+                self.assertTrue(result["early_stop_local_guard"])
+                self.assertEqual(result["selected"], "himalaya")
+                self.assertIn("himalaya", sink[-1]["questions"]["skill"]["criteria"])
+
+    def test_no_local_nominee_still_stops_early(self):
+        result, sink = self._run("Tell me a joke about penguins", HOSTED_DETAIL_DESCRIPTIONS)
+        self.assertTrue(result["early_stop"])
+        self.assertIsNone(result["selected"])
+        self.assertEqual(len(sink), 1)
+
+
+class MultiSkillTests(unittest.TestCase):
+    STAGE1 = {"filler-skill-010": 0.6, "filler-skill-300": 0.3}
+
+    def _run(self, *, max_skills: int, fit: dict[str, float]):
+        sink: list[dict] = []
+        transport = _scripted(self.STAGE1, stage2_pick="filler-skill-010", fit=fit, sink=sink)
+        result = run_two_stage(task=TASK, candidates=catalog(), client=client_for(transport),
+                               config=TwoStageConfig(max_preloaded_skills=max_skills))
+        return result, sink
+
+    def test_opt_in_selects_one_extra_finalist_that_passes_its_fit_question(self):
+        result, sink = self._run(max_skills=2, fit={"filler-skill-010": 0.95, "filler-skill-300": 0.9})
+        self.assertEqual(result["selected"], "filler-skill-010")
+        self.assertEqual(result["also_selected"], ["filler-skill-300"])
+        stage2 = sink[-1]["questions"]
+        self.assertEqual(sorted(key for key in stage2 if key.startswith("fit_")), ["fit_0", "fit_1"])
+
+    def test_extra_below_threshold_is_dropped(self):
+        result, _ = self._run(max_skills=2, fit={"filler-skill-300": 0.5})
+        self.assertEqual(result["also_selected"], [])
+
+    def test_default_sends_no_fit_questions(self):
+        result, sink = self._run(max_skills=1, fit={"filler-skill-300": 0.99})
+        self.assertEqual(result["also_selected"], [])
+        self.assertFalse(any(key.startswith("fit_") for key in sink[-1]["questions"]))
+
+    def test_single_partition_compact_supports_two_skills_and_stays_one_call_for_one_contender(self):
+        egress_redaction._reset_for_tests(lambda text: text, loaded=True)
+        self.addCleanup(egress_redaction._reset_for_tests)
+        small = catalog(10, at=5)
+        # 2 contenders -> runs stage 2 with fit_* and selects both
+        sink2: list[dict] = []
+        t2 = _scripted({"filler-skill-001": 0.6, "filler-skill-002": 0.3}, stage2_pick="filler-skill-001",
+                       fit={"filler-skill-001": 0.95, "filler-skill-002": 0.9}, sink=sink2)
+        r2 = run_two_stage(task=TASK, candidates=small, client=client_for(t2),
+                           config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_COMPACT_DESCRIPTIONS, max_preloaded_skills=2))
+        self.assertEqual((r2["selected"], r2["also_selected"], len(sink2)), ("filler-skill-001", ["filler-skill-002"], 2))
+        # 1 clear contender -> skips stage 2 and stays at 1 request
+        sink1: list[dict] = []
+        t1 = _scripted({"filler-skill-001": 0.96}, sink=sink1)
+        r1 = run_two_stage(task=TASK, candidates=small, client=client_for(t1),
+                           config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_COMPACT_DESCRIPTIONS, max_preloaded_skills=2))
+        self.assertEqual((r1["selected"], r1["also_selected"], len(sink1)), ("filler-skill-001", [], 1))
+        # Direct names-only path also includes also_selected: []
+        rd = run_two_stage(task=TASK, candidates=small, client=client_for(responder()), config=TwoStageConfig())
+        self.assertEqual(rd["also_selected"], [])
 
 
 class OfflineBenchmarkTests(unittest.TestCase):

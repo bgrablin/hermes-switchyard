@@ -75,7 +75,7 @@ API keys are **not** stored in `config.yaml`. Save `TYPESAFE_API_KEY` or `OPENRO
 | `automatic_skill_candidates` | `[]` | Empty uses every skill in the active profile. Otherwise, an explicit list of names or `{name, description}` objects to choose from. |
 | `automatic_skill_mandatory_skills` | `[]` | Exact skill IDs that an automatic load must never displace. A conflicting pick is recorded as `mandatory_conflict` and not loaded. |
 | `automatic_skill_platforms` | `[]` | Empty covers interactive platforms and skips API-server, batch, cron, webhook, and Kanban worker turns. `[all]` covers every platform; `[cli, telegram]` covers just those. |
-| `automatic_skill_hosted_detail` | `names` | What Jev sees about finalist skills. `names` sends names only. `descriptions` adds short descriptions, and `excerpt` also adds short `SKILL.md` excerpts. Only send more if you have approved it. |
+| `automatic_skill_hosted_detail` | `names` | What Jev sees about candidate skills. `names` sends names only; `descriptions` and `excerpt` add bounded detail for stage-two finalists; `compact_descriptions` sends one scanned, Hermes-redacted ≤120-character snippet per offered skill in stage one (1 request up to 254 skills; failing snippets fall back to bare names). Only send more than names if you have approved it. |
 | `automatic_skill_light_turn_bypass` | `true` | Skips hosted routing for obvious no-skill turns ("thanks", a greeting, or "List the files in the current directory. Do not modify anything."). Listings of other paths still use Jev. |
 
 ## Automatic skill routing: tuning (advanced)
@@ -85,7 +85,7 @@ You rarely need these. Thresholds are local policy values, not calibrated probab
 | Key | Default | What it does |
 | --- | --- | --- |
 | `automatic_skill_jev_mode` | `always` | `always` asks Jev on every eligible turn. `uncertain_only` asks only when local matching is unsure, which saves latency but loses some accuracy. |
-| `automatic_skill_honor_no_skill_gate` | `false` | When `true`, skip Jev in `always` mode when the request shares almost no words with any skill. |
+| `automatic_skill_honor_no_skill_gate` | `true` | When `true` (default), skip Jev in `always` mode when the request shares almost no words with any skill. Set `false` to restore full fan-out on short, opaque prompts. |
 | `automatic_skill_early_light_bypass_before_discover` | `true` | Run the light-turn check before reading the skill catalog, so greetings skip discovery when automatic routing is opted in. |
 | `automatic_skill_local_threshold` | `0.2` | Minimum local word-overlap score for a local pick (0–1). |
 | `automatic_skill_local_margin` | `0.05` | How far the top local pick must beat the runner-up (0–1). |
@@ -93,6 +93,7 @@ You rarely need these. Thresholds are local policy values, not calibrated probab
 | `automatic_skill_deadline_seconds` | `20.0` | Total time budget for hosted routing on one turn. It stays below Hermes' ~30 s hook timeout. |
 | `automatic_skill_two_stage` | `true` | Use the two-stage selector (shortlist, then recheck finalists). `false` uses the older single pass. |
 | `automatic_skill_recheck_top_k` | `3` | How many finalists the second stage rechecks (1–8). |
+| `automatic_skill_max_preloaded_skills` | `1` | Opt-in (1–2). `2` lets stage two pick one extra finalist (`>= 0.80` fit) when 2+ finalists qualify and pre-load both if they fit the hook context budget. `1` keeps single-skill behavior. |
 | `automatic_skill_early_stop` | `true` | Allows a "no skill needed" signal to stop early. |
 | `automatic_skill_early_stop_threshold` | `0.3` | Threshold for that early stop (0–1). |
 | `automatic_skill_record_skill_view` | `false` | Experiment. In `load` mode, also record the pre-load in Hermes' repeat-view check, so a repeat `skill_view` by the model gets Hermes' short "unchanged" reply. Hermes keeps that record across retried or undone turns, so the model can get that reply without the skill in context. Off until measured. |

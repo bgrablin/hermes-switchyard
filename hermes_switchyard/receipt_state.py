@@ -217,8 +217,8 @@ VALID_DELIVERY_ADOPTION_PAIRS = frozenset({
 # consumer receipt records the load outcome instead, so `advisory_only` may
 # be False only when the receipt carries a valid consumer record.
 # ``load_deferred``: the framed SKILL.md exceeded Hermes' hook context limit, so
-# only a pointer was delivered. ``already_loaded``: the opt-in Hermes
-# repeat-view record reported this task already holds the unchanged SKILL.md.
+# only a pointer was delivered. ``already_loaded``: an unchanged SKILL.md is
+# already present in live session context (cross-turn dedup or opt-in repeat-view record).
 _CONSUMER_STATUSES = frozenset({
     "loaded", "load_failed", "load_deferred", "already_loaded", "explicit_override", "mandatory_conflict",
 })

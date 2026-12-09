@@ -76,7 +76,7 @@ If a `docker-management` skill is available in that session, you should see:
 
 - that one skill loaded through Hermes' normal `skill_view` loader inside a pre-load frame (or, if its framed `SKILL.md` exceeds Hermes' `hooks.output_spill.max_chars` limit of 10,000 characters by default, a short pointer recorded as `load_deferred` so Hermes does not spill it);
 - a receipt (`hermes switchyard receipt --json`) showing whether the load happened;
-- your system prompt and active model unchanged.
+- your active model unchanged (and only one static, session-frozen `hermes-switchyard.preloaded-skills` prompt section registered in `load` mode when routing is active, never mutated per turn).
 
 Jev is consulted when the acknowledgement is `true` and the local scan is clean (receipt field `egress_authority: standing_ack`), or when Hermes forwards an "allow" policy for the turn.
 
