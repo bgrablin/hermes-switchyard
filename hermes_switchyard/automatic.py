@@ -86,11 +86,13 @@ from .trivial_turn import (  # noqa: F401 -- the limits stay importable from aut
 )
 from .two_stage_routing import (
     MAX_PRELOADED_SKILLS,
+    MAX_SINGLE_PASS_SKILLS,
     TwoStageConfig,
     detect_kanban_worker,
     plan_two_stage,
     platform_decision,
     run_two_stage,
+    single_pass_enabled,
 )
 
 logger = logging.getLogger(__name__)
@@ -110,6 +112,9 @@ DEFAULT_PREFILTER_MIN_SHORTLIST_SIZE = 16
 DEFAULT_PREFILTER_NO_SKILL_THRESHOLD = 0.05
 DEFAULT_PREFILTER_MIN_SCORE = 0.15
 DEFAULT_PREFILTER_CUTOFF_MARGIN = 0.03
+# Opt-in single pass: smallest catalog that may be cut to a clean local
+# shortlist of at most MAX_SINGLE_PASS_SKILLS skills even when it fits one request.
+DEFAULT_SINGLE_PASS_MIN_CATALOG_SIZE = 40
 _CATALOG_FEATURE_CACHE_SIZE = 16
 SHORTLIST_POLICY_NO_SKILL_GATE = "local_no_skill_gate"
 SHORTLIST_POLICY_PREFILTER = "local_prefilter_shortlist"
@@ -723,6 +728,7 @@ def plan_hosted_prefilter(
     cutoff_margin: float = DEFAULT_PREFILTER_CUTOFF_MARGIN,
     single_request_limit: int = _CHOICE_MAX_OPTIONS,
     single_request_fits: bool | None = None,
+    single_pass_shortlist: bool = False,
 ) -> tuple[str, tuple[dict[str, str], ...] | None]:
     """Plan a fail-closed hosted candidate subset.
 
@@ -739,6 +745,15 @@ def plan_hosted_prefilter(
     catalogs, the shortlist path enforces a minimum floor padded by local rank
     and requires a clear score cutoff so recall is preserved when local
     evidence is weak or ambiguous.
+
+    ``single_pass_shortlist`` (the opt-in single pass) first tries a stricter
+    cut on catalogs of at least ``DEFAULT_SINGLE_PASS_MIN_CATALOG_SIZE``
+    skills, including ones that fit one request: the largest top ``k`` from
+    ``min_shortlist_size`` to ``MAX_SINGLE_PASS_SKILLS`` (never above
+    ``shortlist_size``) whose ``k``-th score beats the next by at least
+    ``cutoff_margin``, when the top score reaches ``min_score``. That cut never
+    splits a tie, including the zero-overlap tail, so a weak or flat ranking
+    falls through to the rules above.
     """
     if catalog_size < 0:
         raise ValueError("catalog_size must be non-negative")
@@ -760,6 +775,18 @@ def plan_hosted_prefilter(
     top_score = ranked[0][0]
     if top_score < no_skill_threshold:
         return SHORTLIST_POLICY_NO_SKILL_GATE, ()
+    if (
+        single_pass_shortlist
+        and catalog_size >= DEFAULT_SINGLE_PASS_MIN_CATALOG_SIZE
+        and top_score >= min_score
+    ):
+        # Largest clean cut first: it keeps the most candidates the gap allows.
+        upper = min(MAX_SINGLE_PASS_SKILLS, shortlist_size, len(ranked) - 1)
+        lower = max(1, min(min_shortlist_size, upper))
+        for size in range(upper, lower - 1, -1):
+            gap = ranked[size - 1][0] - ranked[size][0]
+            if gap > 0.0 and gap >= cutoff_margin:
+                return SHORTLIST_POLICY_PREFILTER, tuple(item[2] for item in ranked[:size])
     fits_single_request = (
         single_request_fits
         if single_request_fits is not None
@@ -962,6 +989,7 @@ class AutomaticSkillRecommender:
                     self.two_stage.recheck_top_k,
                     self.two_stage.early_stop,
                     self.two_stage.max_preloaded_skills,
+                    self.two_stage.single_pass,
                 ]
             ),
             "policy": policy_key,
@@ -1279,6 +1307,11 @@ class AutomaticSkillRecommender:
                 cutoff_margin=self.prefilter_cutoff_margin,
                 single_request_limit=single_request_limit,
                 single_request_fits=single_request_fits,
+                single_pass_shortlist=(
+                    self.two_stage is not None
+                    and self.two_stage.enabled
+                    and single_pass_enabled(self.two_stage)
+                ),
             )
             # ``always`` historically forced full fan-out even on near-zero local
             # overlap (opaque identifiers). honor_no_skill_gate=True (the plugin
@@ -1368,9 +1401,11 @@ class AutomaticSkillRecommender:
                 with host_cancel_scope(self.cancel_check), _defer_hosted_warning():
                     if self.two_stage is not None and self.two_stage.enabled:
                         # Stage 1 sends names only, unless compact_descriptions
-                        # opts in to scanned, redacted one-line snippets. Other
-                        # detail reaches stage 2 only when hosted_detail opts
-                        # in, and only for the top-K finalists after a local scan.
+                        # or the opt-in single pass (a pool of at most 24
+                        # skills) sends scanned, redacted one-line snippets.
+                        # Other detail reaches stage 2 only when hosted_detail
+                        # opts in, and only for the top-K finalists after a
+                        # local scan.
                         by_name = {item["name"]: item for item in candidate_set}
                         hosted = run_two_stage(
                             task=outbound_task,

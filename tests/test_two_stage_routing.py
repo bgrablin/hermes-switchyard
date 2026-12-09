@@ -740,6 +740,34 @@ class CompactDescriptionsTests(unittest.TestCase):
         self.assertEqual(result["selected"], "songsee")
 
 
+class SinglePassTests(unittest.TestCase):
+    def test_small_descriptions_pool_sends_only_scanned_redacted_snippets_in_one_request(self):
+        egress_redaction._reset_for_tests(lambda text: text.replace("hunter2", "[REDACTED]"), loaded=True)
+        self.addCleanup(egress_redaction._reset_for_tests)
+        rows = catalog(12, at=7)
+        rows[1] = {"name": "private-ops", "description": "Email ops" + "@" + "example.com for access"}
+        rows[2] = {"name": "masked", "description": "Rotate the hunter2 fixture value"}
+        config = TwoStageConfig.from_mapping({"automatic_skill_single_pass": True})
+        transport = responder()
+        result = run_two_stage(task=TASK, candidates=rows, client=client_for(transport), config=config)
+        self.assertEqual((result["selected"], len(transport.payloads)), ("songsee", 1))
+        self.assertEqual(result["hosted_detail"], HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
+        criteria = transport.payloads[0]["questions"]["skill_chunk_0"]["criteria"]
+        self.assertEqual(criteria["private-ops"], "private-ops")
+        self.assertEqual(criteria["masked"], "Rotate the [REDACTED] fixture value")
+        blob = json.dumps(transport.payloads)
+        self.assertNotIn("example.com", blob)
+        self.assertNotIn("hunter2", blob)
+        self.assertEqual((result["detail_sent_count"], result["detail_withheld_count"]), (11, 1))
+
+        # Without a Hermes redactor no snippet is sent: the usual two-stage plan runs.
+        egress_redaction._reset_for_tests(None, loaded=True)
+        transport = responder()
+        result = run_two_stage(task=TASK, candidates=rows, client=client_for(transport), config=config)
+        self.assertEqual((result["selected"], len(transport.payloads)), ("songsee", 2))
+        self.assertNotIn(DESCRIPTION_MARKER, json.dumps(transport.payloads[0]))
+
+
 class EarlyStopLocalGuardTests(unittest.TestCase):
     ROWS = [{"name": f"filler-{i:02d}", "description": f"Generic filler workflow {i}"} for i in range(39)] + [
         {"name": "himalaya", "description": "Read, search, and send email over IMAP and SMTP from the terminal."}
