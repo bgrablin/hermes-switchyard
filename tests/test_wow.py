@@ -124,7 +124,9 @@ class WowCommandTests(unittest.TestCase):
                          {"value": 21.0, "n": 4, "status": "observed"})
         self.assertEqual(len(receipt_history.read_history(data_dir=self.data)), 6)
         self.assertEqual(set(report["sources"]["routing"]), {"state"})
-        self.assertEqual(set(report["sources"]["effort"]), {"state"})
+        self.assertEqual(set(report["sources"]["effort"]),
+                         {"state", "first_recorded_at", "last_recorded_at", "truncated"})
+        self.assertIs(report["sources"]["effort"]["truncated"], False)
         self.assertNotIn("skill-a", text)
         self.assertNotIn("skill-e", text)
         self.assertEqual(self.command("wow", "--days", "0")[0], 2)
@@ -326,7 +328,10 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["window"], {"days": 7, "from": "2026-09-22T17:00:00Z",
                                             "to": "2026-09-29T17:00:00Z"})
         self.assertEqual(report["sources"], {"routing": {"state": "available"},
-                                             "effort": {"state": "available"}})
+                                             "effort": {"state": "available",
+                                                        "first_recorded_at": "2026-09-22T17:00:00Z",
+                                                        "last_recorded_at": "2026-09-29T17:00:00Z",
+                                                        "truncated": False}})
         self.assert_metric_pairs(report, {
             "observed_turns": (2, 2), "skills_selected": (1, 2), "skills_loaded": (1, 2), "skills_refetched": (None, 0),
             "below_cap_turns": (2, 2), "light_turn_bypasses": (1, 2),
@@ -434,6 +439,8 @@ class WowCommandTests(unittest.TestCase):
                 "unknown_cost_turns": 3,
                 "uncosted_effort_jev_calls": 0,
                 "uncosted_effort_jev_calls_status": "observed",
+                "effort_jev_cost": None,
+                "costed_effort_jev_calls": 0,
                 "scope": "automatic_skill_routing_receipts",
                 "unit": "provider_reported",
             },
@@ -441,6 +448,23 @@ class WowCommandTests(unittest.TestCase):
         text = wow.format_text(report)
         self.assertIn("Recorded Jev cost (routing receipts only, provider-reported): unknown (0/3 hosted turns costed; n=5, 7d, unknown)", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)
+
+    def test_effort_records_with_jev_cost_are_costed_not_counted_as_uncosted(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "receipt-history.jsonl").write_text("", encoding="utf-8")
+        for turn, usage in (("e1", {"cost": 0.00002, "total_tokens": 90}), ("e2", {"total_tokens": 80})):
+            self.assertTrue(append_effort_record({
+                "session_id": "s1", "turn_id": turn, "mode": "auto", "cap": "high", "effort": "low",
+                "jev_called": True, "jev_latency_ms": 20, "jev_usage": usage, "jev_provider": "typesafe",
+                "cache_read_input_tokens": 1200,
+            }, now=clock, data_dir=self.data))
+        report = wow.build_report(days=7, data_dir=self.data, now=clock)
+        cost = report["recorded_cost"]
+        self.assertEqual(report["sources"]["effort"]["state"], "available")
+        self.assertEqual((cost["effort_jev_cost"], cost["costed_effort_jev_calls"]), (0.00002, 1))
+        self.assertEqual(cost["uncosted_effort_jev_calls"], 1)
+        self.assertIn("Recorded adaptive-effort Jev cost (provider-reported): 0.00002 (1 calls costed)",
+                      wow.format_text(report))
 
     def test_recorded_cost_failed_hosted_attempt_with_zero_requests_is_unknown_not_zero(self):
         clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
@@ -496,6 +520,8 @@ class WowCommandTests(unittest.TestCase):
                 "unknown_cost_turns": 1,
                 "uncosted_effort_jev_calls": 2,
                 "uncosted_effort_jev_calls_status": "observed",
+                "effort_jev_cost": None,
+                "costed_effort_jev_calls": 0,
                 "scope": "automatic_skill_routing_receipts",
                 "unit": "provider_reported",
             },

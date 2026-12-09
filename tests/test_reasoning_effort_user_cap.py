@@ -382,8 +382,46 @@ class EffortReplayTests(unittest.TestCase):
                 self.assertTrue(append_effort_record({
                     "session_id": session, "mode": "auto", "requested_effort": "high",
                     "effort": "low", "reason_code": "jev_selected",
-                }, data_dir=tmp, max_records=3))
+                }, data_dir=tmp, max_records=3, slack_records=0))
             self.assertEqual(len(read_effort_history(data_dir=tmp)), 3)
+
+    def test_history_appends_in_place_and_compacts_only_past_the_slack(self):
+        from hermes_switchyard import receipt_history
+
+        receipt = {"session_id": "s1", "mode": "auto", "requested_effort": "high", "effort": "low"}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(receipt_history, "_write_lines", wraps=receipt_history._write_lines) as rewrite:
+                for _ in range(5):
+                    self.assertTrue(append_effort_record(receipt, data_dir=tmp, max_records=3, slack_records=2))
+                self.assertEqual((rewrite.call_count, len(read_effort_history(data_dir=tmp))), (1, 5))
+                self.assertTrue(append_effort_record(receipt, data_dir=tmp, max_records=3, slack_records=2))
+                self.assertEqual((rewrite.call_count, len(read_effort_history(data_dir=tmp))), (2, 3))
+            if sys.platform != "win32":
+                self.assertEqual((Path(tmp) / "effort-history.jsonl").stat().st_mode & 0o777, 0o600)
+
+    def test_stats_report_window_jev_cost_and_truncation(self):
+        from datetime import datetime, timezone
+
+        from hermes_switchyard import reasoning_effort_adapter
+
+        start = datetime(2026, 9, 1, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            for hour, usage in ((0, {"cost": 0.00002}), (1, {"cost": 0.00001}), (2, {})):
+                self.assertTrue(append_effort_record({
+                    "session_id": "s1", "mode": "auto", "requested_effort": "high", "effort": "low",
+                    "jev_called": True, "jev_usage": usage,
+                }, data_dir=tmp, now=start + timedelta(hours=hour)))
+            stats = effort_stats(data_dir=tmp)
+            self.assertEqual((stats["first_recorded_at"], stats["last_recorded_at"]),
+                             ("2026-09-01T00:00:00Z", "2026-09-01T02:00:00Z"))
+            self.assertEqual((stats["jev_calls_costed"], stats["jev_cost_usd_total"]), (2, 0.00003))
+            self.assertIs(stats["cost_total_known"], False)
+            self.assertIs(stats["truncated"], False)
+            with patch.object(reasoning_effort_adapter, "EFFORT_HISTORY_MAX_RECORDS", 3):
+                now = start + timedelta(hours=2)
+                self.assertIs(effort_stats(data_dir=tmp)["truncated"], True)
+                self.assertIs(effort_stats(data_dir=tmp, since=timedelta(hours=3), now=now)["truncated"], True)
+                self.assertIs(effort_stats(data_dir=tmp, since=timedelta(hours=1), now=now)["truncated"], False)
 
     def test_stats_cli_exposes_reasoning_effort_object(self):
         from hermes_switchyard import _cli_handler

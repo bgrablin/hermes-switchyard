@@ -65,6 +65,33 @@ def usage(controller, request_id, *, reasoning=0, output=0, turn="t1", session=S
     )
 
 
+class DeferredRecordTests(unittest.TestCase):
+    def test_record_waits_for_request_usage_and_carries_jev_accounting(self):
+        from hermes_switchyard.client import TYPESAFE_ENDPOINT
+        from hermes_switchyard.reasoning_effort_adapter import build_effort_record
+
+        records = []
+        controller, jev, _ = make(record_decision=records.append)
+        controller.defer_records_for_usage = True
+        decide = jev.decide
+        jev.endpoint = TYPESAFE_ENDPOINT
+        jev.decide = lambda *args, **kwargs: {**decide(*args, **kwargs), "usage": {"cost": 0.00003, "total_tokens": 50}}
+        begin(controller, "refactor the parser module")
+        send_with_id(controller, "high", turn="t1", request_id="r1")
+        self.assertEqual(records, [])
+        controller.build_post_api_request_hook()(
+            api_request_id="r1", usage={"output_tokens": 5, "cache_read_tokens": 900, "cache_write_tokens": 40},
+        )
+        record = build_effort_record(records[0])
+        self.assertEqual((record["cache_read_input_tokens"], record["cache_creation_input_tokens"]), (900, 40))
+        self.assertEqual((record["jev_provider"], record["jev_cost_usd"]), ("typesafe", 0.00003))
+        self.assertEqual(record["jev_usage"], {"cost": 0.00003, "total_tokens": 50})
+        send_with_id(controller, "high", turn="t1", request_id="r2")
+        controller.close()
+        self.assertEqual(len(records), 2)
+        self.assertNotIn("cache_read_input_tokens", build_effort_record(records[1]))
+
+
 class ShapeJev:
     """Fake Jev for metadata-only asks: decides from the closed-set request shape alone.
 

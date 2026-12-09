@@ -160,7 +160,7 @@ class StaleConnectionRetryTests(unittest.TestCase):
         self.assertEqual(first.requests, 2)
 
     def test_idle_limit_is_configurable_and_bounded(self):
-        self.assertEqual(module.MAX_CONNECTION_IDLE_SECONDS, 60.0)
+        self.assertEqual(module.MAX_CONNECTION_IDLE_SECONDS, 300.0)
         clock = [1000.0]
         factory = mock.Mock(side_effect=[_Connection(), _Connection()])
         with mock.patch.object(module.http.client, "HTTPSConnection", factory), \
@@ -174,6 +174,24 @@ class StaleConnectionRetryTests(unittest.TestCase):
             DecisionClient(api_key="fixture", max_connection_idle_seconds=float("inf"))
         with self.assertRaises(ValueError):
             DecisionClient(api_key="fixture", max_connection_idle_seconds=0)
+
+
+class SharedPoolTests(unittest.TestCase):
+    def test_clients_of_one_route_share_a_warm_connection_and_one_tls_context(self):
+        first = _Connection()
+        factory = mock.Mock(side_effect=[first, _Connection(), _Connection()])
+        with mock.patch.object(module.http.client, "HTTPSConnection", factory):
+            for _ in range(2):
+                with DecisionClient(api_key="fixture") as client:
+                    _decide(client)
+            _decide(DecisionClient(api_key="other"))
+        self.assertEqual(first.requests, 2)
+        self.assertFalse(first.closed)
+        self.assertEqual(factory.call_count, 2)
+        contexts = {id(call.kwargs["context"]) for call in factory.call_args_list}
+        self.assertEqual(len(contexts), 1)
+        module.close_idle_connections()
+        self.assertTrue(first.closed)
 
 
 if __name__ == "__main__":

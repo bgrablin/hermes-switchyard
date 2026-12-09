@@ -242,6 +242,33 @@ class RateLimitRetryTests(unittest.TestCase):
                 self.assertNotIn("provider-internal", str(raised.exception))
                 self.assertNotIn("sk-or", str(raised.exception))
 
+    def test_403_maps_structured_errors_to_closed_sub_codes_without_provider_text(self):
+        module._reset_warning_rate_limit()
+        cases = (
+            (b'{"error":{"code":403,"message":"Key limit exceeded sk-or-v1-abc"}}', "http_403_spend_limit"),
+            (b'{"error":{"code":403,"message":"input was flagged","metadata":{"reasons":["x"]}}}', "http_403_moderation"),
+            (b'{"error":{"code":403,"message":"No access to this model"}}', "http_403_model_permission"),
+            (b'{"detail":"Invalid API key sk-or-v1-abc"}', "http_403_auth"),
+            (b'{"error":{"type":"policy_violation"}}', "http_403_policy"),
+            (b'{"error":"Monthly spend limit reached"}', "http_403_spend_limit"),
+            (b'{"error":{"message":"provider-internal-detail"}}', "http_403"),
+            (b"", "http_403"),
+        )
+        for body, detail in cases:
+            with self.subTest(detail=detail):
+                harness = _Harness([_Response(403, body=body)])
+                client = DecisionClient(api_key="fixture")
+                with self.assertLogs(module.logger, level=logging.WARNING) as logs, \
+                        self.assertRaises(JevRequestError) as raised:
+                    _run(harness, lambda: _decide(client))
+                self.assertEqual(raised.exception.detail, detail)
+                self.assertIn(detail, HOSTED_ERROR_DETAILS)
+                self.assertIn(f"({detail})", logs.records[0].getMessage())
+                for text in (str(raised.exception), logs.records[0].getMessage()):
+                    self.assertNotIn("sk-or", text)
+                    self.assertNotIn("flagged", text)
+                module._reset_warning_rate_limit()
+
     def test_sleep_is_interrupted_by_host_cancel(self):
         harness = _Harness([_Response(429, headers={"Retry-After": "4"}), _Response()])
         client = DecisionClient(api_key="fixture")

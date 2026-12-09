@@ -60,6 +60,8 @@ HOSTED_ERROR_DETAILS = frozenset({
     "redirect", "invalid_response", "transport_failed", "validation_failure",
     "request_budget_exhausted", "retry_budget_exhausted", "deadline_exceeded",
     "host_cancelled", "late_result_discarded", "ack_required", "unknown",
+    "http_403_spend_limit", "http_403_moderation", "http_403_model_permission",
+    "http_403_auth", "http_403_policy",
 })
 # Optional so receipts written by older versions remain readable.
 # ``bypass_reason`` names why a hosted call was not needed (for example

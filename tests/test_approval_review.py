@@ -212,6 +212,21 @@ class ApprovalTests(unittest.TestCase):
             review.assert_not_called()
         self.assertEqual(client.timeout, 0.6)
 
+    def test_registered_provider_accepts_either_jev_key_and_follows_the_auto_route(self):
+        from hermes_switchyard.approval_review import register_approval_provider
+
+        for secrets, endpoint, model in (
+            ({"TYPESAFE_API_KEY": "fixture"}, "https://api.typesafe.ai/v1/systemone", "jev-latest"),
+            ({}, "https://openrouter.ai/api/alpha/decisions", "typesafe/jev-1.13"),
+        ):
+            with self.subTest(endpoint=endpoint), patch(
+                "agent.secret_scope.get_secret", side_effect=lambda name, s=secrets: s.get(name, "")
+            ), patch("providers.register_provider") as register:
+                register_approval_provider(lambda: True)
+            profile = register.call_args.args[0]
+            self.assertEqual(profile.env_vars, ("TYPESAFE_API_KEY", "OPENROUTER_API_KEY"))
+            self.assertEqual((profile.base_url, profile.fallback_models), (endpoint, (model,)))
+
     def test_provider_timeout_is_finite(self):
         for timeout in [float("nan"), float("inf"), -1, 0, True, "2"]:
             with self.assertRaises(ValueError):

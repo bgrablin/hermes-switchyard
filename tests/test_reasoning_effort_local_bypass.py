@@ -33,6 +33,7 @@ NEGATIVE = (
     "thanks " + "C" + ":\\done",
     "ok done.py",
 )
+CONTINUATIONS = ("yes", "yep", "go ahead", "continue", "proceed", "done", "again", "ok go ahead")
 LOCAL = "local_trivial"
 
 
@@ -57,9 +58,25 @@ class SharedDetectorTests(unittest.TestCase):
         from hermes_switchyard import reasoning_effort_adapter, trivial_turn
 
         self.assertIs(automatic._trivial_turn, trivial_turn.is_trivial_turn)
-        self.assertIs(reasoning_effort_adapter.is_trivial_turn, trivial_turn.is_trivial_turn)
+        self.assertIs(reasoning_effort_adapter.is_effort_trivial_turn, trivial_turn.is_effort_trivial_turn)
         self.assertIs(automatic._TRIVIAL_ACK_WORDS, trivial_turn.TRIVIAL_ACK_WORDS)
+        self.assertEqual(
+            trivial_turn.TRIVIAL_ACK_WORDS,
+            trivial_turn.CONVERSATIONAL_TRIVIAL_WORDS | trivial_turn.CONTINUATION_WORDS,
+        )
         self.assertEqual(automatic.TRIVIAL_ACK_MAX_WORDS, trivial_turn.TRIVIAL_ACK_MAX_WORDS)
+
+    def test_continuations_skip_skill_routing_but_never_lower_effort(self):
+        from hermes_switchyard.trivial_turn import hosted_skill_bypass_reason
+
+        for text in CONTINUATIONS:
+            with self.subTest(text=text):
+                self.assertEqual(hosted_skill_bypass_reason(text), "trivial_turn")
+                controller, jev, _ = make()
+                begin(controller, text)
+                send(controller, "high")
+                self.assertEqual(len(jev.calls), 1)
+                self.assertNotEqual(last_receipt()["reason_code"], LOCAL)
 
 
 class LocalTrivialBypassTests(unittest.TestCase):
