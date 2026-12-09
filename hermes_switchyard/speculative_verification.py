@@ -22,6 +22,7 @@ from fnmatch import fnmatch
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from . import host_compat
 from .async_decisions import AsyncDecisionService
 from .client import request_budget_scope
 from .egress_redaction import redact_for_jev
@@ -37,7 +38,15 @@ MAX_RUNS_PER_EDIT = 2
 MAX_ENTRIES = 32
 MAX_DIRTY_SESSIONS = 256
 TTL_SECONDS = 180.0
-_SKIP = {".git", "__pycache__"}
+MAX_PATCH_PATHS = 64
+_SKIP = frozenset({
+    ".git", "__pycache__", ".venv", "venv", "node_modules", ".tox", ".nox", ".pytest_cache",
+    ".mypy_cache", ".ruff_cache", "build", "dist", ".eggs",
+})
+# V4A patch headers, matched as leniently as Hermes' own patch parser.
+_V4A_FILE = re.compile(r"\*\*\*\s*(?:Update|Add|Delete)\s+File:\s*(.+)")
+_V4A_MOVE_TO = re.compile(r"\*\*\*\s*Move\s+to:\s*(.+)")
+_V4A_MOVE_FILE = re.compile(r"\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)")
 _ERRORS = {"error", "failed", "blocked", "interrupted"}
 _PRIVATE_ENV = {"HOME", "TMPDIR", "TEMP", "TMP"}
 _PROVIDER_KEYS = {"OPENROUTER_API_KEY", "TYPESAFE_API_KEY"}
@@ -347,12 +356,56 @@ def _run_bounded(
     return returncode, text[:MAX_OUTPUT_CHARS]
 
 
+def _v4a_paths(patch: Any) -> list[str] | None:
+    """Every path a V4A patch touches, in order; None when it names none or too many."""
+    if not isinstance(patch, str):
+        return None
+    paths: list[str] = []
+    for line in patch.splitlines():
+        line = line.strip()
+        if move := _V4A_MOVE_FILE.match(line):
+            found = list(move.groups())
+        elif match := _V4A_FILE.match(line) or _V4A_MOVE_TO.match(line):
+            found = [match.group(1)]
+        else:
+            continue
+        for path in (item.strip() for item in found):
+            if not path:
+                return None
+            if path not in paths:
+                paths.append(path)
+        if len(paths) > MAX_PATCH_PATHS:
+            return None
+    return paths or None
+
+
 def _session_key(kwargs: Mapping[str, Any]) -> str:
     for key in ("session_id", "task_id"):
         value = kwargs.get(key)
         if isinstance(value, str) and value:
             return value
     return ""
+
+
+def _active_cwd(context: Mapping[str, Any]) -> str | None:
+    """Where a terminal call without ``workdir`` runs, as Hermes resolves it.
+
+    The hook's ``cwd``, else the session's recorded terminal cwd, else the
+    configured ``TERMINAL_CWD``, else this process's cwd.
+    """
+    cwd = context.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return cwd
+    recorded = host_compat.session_cwd(context.get("task_id"))
+    if recorded is not None:
+        return recorded
+    configured = os.environ.get("TERMINAL_CWD")
+    if isinstance(configured, str) and configured.strip():
+        return configured
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
 
 
 class SpeculativeVerifier:
@@ -368,6 +421,7 @@ class SpeculativeVerifier:
                                              ttl_seconds=TTL_SECONDS)
         self._lock = threading.Lock()
         self._closed = False
+        self._edit_gen = 0
         self._cache: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
         self._dirty_sessions: OrderedDict[str, None] = OrderedDict()
         self._counts = dict.fromkeys((
@@ -409,23 +463,39 @@ class SpeculativeVerifier:
                 or str(result.get("status")).lower() in _ERRORS
             ):
                 return
-            path = self._root / Path(args.get("path") or args.get("file_path"))
-            relative = path.relative_to(self._root).as_posix()
-            if relative == "." or not _paths_without_links(path):
+            explicit = args.get("path") or args.get("file_path")
+            raw_paths = [explicit] if explicit else _v4a_paths(args.get("patch")) if tool_name == "patch" else None
+            if not raw_paths:
                 return
-            if _clean_text(relative):
-                self._count("edits_seen")
-                self._service.submit(relative, lambda: self._verify(relative))
+            edited: list[str] = []
+            for raw in raw_paths:
+                path = self._root / Path(raw)
+                relative = path.relative_to(self._root).as_posix()
+                if relative == "." or not _paths_without_links(path) or not _clean_text(relative):
+                    return
+                if relative not in edited:
+                    edited.append(relative)
+            with self._lock:
+                self._edit_gen += 1
+                gen = self._edit_gen
+            self._count("edits_seen")
+            self._service.submit(tuple(edited), lambda: self._verify(edited, gen))
         except Exception:  # noqa: BLE001 -- observing an edit cannot affect its result
             return
 
-    def _verify(self, relative: str) -> None:
-        if not self.enabled():
+    def _superseded(self, gen: int | None) -> bool:
+        """True when a newer edit has arrived since this run was submitted."""
+        return gen is not None and self._edit_gen != gen
+
+    def _verify(self, edited_paths: str | list[str], gen: int | None = None) -> None:
+        if not self.enabled() or self._superseded(gen):
             return
+        if isinstance(edited_paths, str):
+            edited_paths = [edited_paths]
         recipes = [r for r in self._recipes.values() if _clean_text(r.id) and _clean_text(r.description)]
         if not recipes:
             return
-        state = {"edited_paths": [relative], "recipes": [{"id": r.id, "description": r.description} for r in recipes]}
+        state = {"edited_paths": list(edited_paths), "recipes": [{"id": r.id, "description": r.description} for r in recipes]}
         questions = {}
         for i, recipe in enumerate(recipes):
             questions[f"affected_{i}"] = {
@@ -439,7 +509,7 @@ class SpeculativeVerifier:
             with closing(self._client()) as client, request_budget_scope(
                 client, max_requests=1, deadline_seconds=self._deadline,
             ):
-                if not self.enabled():
+                if not self.enabled() or self._superseded(gen):
                     return
                 self._count("jev_calls")
                 answers = client.decide(state, questions, public_or_sanitized_data_ack=True)["answers"]
@@ -455,10 +525,10 @@ class SpeculativeVerifier:
             self._count("jev_errors")
             return
         for _, recipe in sorted(ranked, key=lambda item: item[0], reverse=True)[:MAX_RUNS_PER_EDIT]:
-            if self.enabled():
-                self._execute(recipe)
+            if self.enabled() and not self._superseded(gen):
+                self._execute(recipe, gen)
 
-    def _execute(self, recipe: Recipe) -> None:
+    def _execute(self, recipe: Recipe, gen: int | None = None) -> None:
         try:
             with tempfile.TemporaryDirectory(prefix="switchyard-spec-") as directory:
                 snapshot, home = Path(directory) / "workspace", Path(directory) / "home"
@@ -469,7 +539,7 @@ class SpeculativeVerifier:
                 identity = _workspace_digest(self._root, recipe, env, env_digest, snapshot)
                 if identity is None:
                     raise ValueError("verification inputs unavailable")
-                if not self.enabled():
+                if not self.enabled() or self._superseded(gen):
                     return
                 outcome = _run_bounded(recipe.argv, cwd=snapshot, env=env, timeout=recipe.timeout_seconds)
                 if outcome is None:
@@ -478,7 +548,7 @@ class SpeculativeVerifier:
             result = json.dumps({"output": output, "exit_code": returncode}, ensure_ascii=False)
             if self.enabled():
                 with self._lock:
-                    if not self._closed:
+                    if not self._closed and not self._superseded(gen):
                         key = (recipe.command, identity)
                         self._cache[key] = (time.monotonic() + TTL_SECONDS, result)
                         self._cache.move_to_end(key)
@@ -502,7 +572,7 @@ class SpeculativeVerifier:
             command = raw_command.strip() if isinstance(raw_command, str) else ""
             try:
                 if self.enabled() and isinstance(args, Mapping):
-                    if (result := self._lookup(args, command, session)) is not None:
+                    if (result := self._lookup(args, command, session, kwargs)) is not None:
                         return result
             except Exception:  # noqa: BLE001 -- fail open without catching downstream exceptions
                 pass
@@ -510,12 +580,15 @@ class SpeculativeVerifier:
                 self._mark_dirty(session)
         return next_call(args)
 
-    def _lookup(self, args: Mapping, command: str, session: str) -> str | None:
+    def _lookup(self, args: Mapping, command: str, session: str,
+                context: Mapping[str, Any] | None = None) -> str | None:
         if args.get("timeout") is not None or any(
             args.get(key) for key in ("background", "pty", "notify", "notify_on_complete")
         ):
             return None
         workdir = args.get("workdir")
+        if workdir is None or (isinstance(workdir, str) and not workdir.strip()):
+            workdir = _active_cwd(context or {})
         if not isinstance(workdir, str) or not workdir.strip():
             return None
         target = Path(workdir)

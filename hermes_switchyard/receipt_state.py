@@ -144,6 +144,7 @@ HOSTED_SKIP_REASONS = frozenset(
         "noninteractive_platform",
         "platform_not_listed",
         "kanban_worker",
+        "small_catalog_bypass",
     }
 )
 USAGE_NUMERIC_KEYS = frozenset(

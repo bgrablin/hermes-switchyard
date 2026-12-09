@@ -1145,7 +1145,10 @@ def persist_plugin_receipt_mode(mode: str) -> bool:
     """
     wanted = parse_receipt_mode(mode)
     try:
-        from hermes_cli.config import load_config, save_config
+        from .host_compat import require_host_attr
+
+        load_config = require_host_attr("hermes_cli.config", "load_config")
+        save_config = require_host_attr("hermes_cli.config", "save_config")
     except Exception:
         return False
     try:
@@ -1228,8 +1231,9 @@ def model_is_excluded(model: Any, patterns: Sequence[str]) -> bool:
 def _session_env(name: str) -> str:
     """Read Hermes' session context variable, falling back to the process environment."""
     try:
-        from gateway.session_context import get_session_env
+        from .host_compat import require_host_attr
 
+        get_session_env = require_host_attr("gateway.session_context", "get_session_env")
         return str(get_session_env(name, "") or "")
     except Exception:  # noqa: BLE001 -- older hosts or no gateway package
         return str(os.environ.get(name, "") or "")

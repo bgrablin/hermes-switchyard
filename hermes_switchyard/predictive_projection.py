@@ -60,7 +60,7 @@ SCHEMAS: dict[str, tuple[tuple[str, ...], bool, dict[str, tuple[str, tuple[str, 
     }),
     "search_results_v1": (("results", "hits", "entries", "records"), False, {
         "snippets_and_content": ("Page or document content and snippets", (
-            "content", "raw_content", "body", "text", "markdown", "html")),
+            "content", "raw_content", "body", "text", "markdown", "html", "snippet", "description")),
         "metadata": ("Raw metadata, headers, debug, and facet data", (
             "metadata", "headers", "raw", "debug", "trace", "facets")),
         "links_and_media": ("Images, thumbnails, favicons, links, and citations", (
@@ -70,7 +70,9 @@ SCHEMAS: dict[str, tuple[tuple[str, ...], bool, dict[str, tuple[str, tuple[str, 
     }),
 }
 
-_SEARCH_EXACT_TOOLS = frozenset({"web_search", "search_web"})
+_SEARCH_EXACT_TOOLS = frozenset({"web_search", "search_web", "web_extract"})
+# Hermes native web tools wrap records one level down: {"success": true, "data": {"web": [...]}}.
+_NESTED_SEARCH_CONTAINERS = ("web", "results", "hits", "entries", "records")
 _GITHUB_READ_VERBS = frozenset({"list", "get", "search", "view"})
 _GITHUB_ALLOWED_WORDS = frozenset({
     "mcp", "github", "gh", "list", "get", "search", "view",
@@ -78,6 +80,11 @@ _GITHUB_ALLOWED_WORDS = frozenset({
     "repo", "repos", "repository", "repositories", "commit", "commits", "release", "releases",
 })
 _MCP_LIST_VERBS = frozenset({"list", "search", "query", "find"})
+_MUTATING_VERBS = frozenset({
+    "create", "update", "delete", "remove", "write", "edit", "patch", "close", "merge", "post", "put",
+    "set", "add", "push", "submit", "approve", "cancel", "drop", "run", "exec", "eval", "send", "save",
+    "archive", "move", "rename", "grant", "revoke", "modify",
+})
 _SPLIT = re.compile(r"[^a-z0-9]+")
 _ARCHIVE_LOCK = threading.Lock()
 
@@ -95,11 +102,18 @@ def schema_for_tool(tool_name: Any) -> str | None:
     if not parts:
         return None
     words = set(parts)
-    if name.startswith(("github_", "gh_", "mcp_github_")):
+    # Hermes names MCP tools mcp__<server>__<tool>; older hosts used mcp_<server>_<tool>.
+    if name.startswith(("github_", "gh_")) or parts[:2] == ["mcp", "github"]:
         if words & _GITHUB_READ_VERBS and words <= _GITHUB_ALLOWED_WORDS:
             return "github_items_v1"
         return None
-    if name.startswith("mcp_") and len(parts) >= 3 and parts[-1] in _MCP_LIST_VERBS and "and" not in words:
+    if (
+        parts[0] == "mcp"
+        and len(parts) >= 3
+        and words & _MCP_LIST_VERBS
+        and not words & _MUTATING_VERBS
+        and "and" not in words
+    ):
         return "search_results_v1"
     return None
 
@@ -146,16 +160,30 @@ def parse_policy(answers: Any, version: str, threshold: float) -> list[str]:
     return omitted
 
 
-def _records(data: Any, version: str) -> tuple[str | None, list[dict[str, Any]]] | None:
-    """Return (container key or None, records) when ``data`` matches the schema."""
+def _records(data: Any, version: str) -> tuple[str | tuple[str, str] | None, list[dict[str, Any]]] | None:
+    """Return (container, records) when ``data`` matches the schema.
+
+    The container is None for a root array, "" for a single top-level record, a
+    key for a top-level list, or ``("data", key)`` for a list nested in a ``data``
+    envelope (Hermes native ``web_search`` / ``web_extract``).
+    """
     containers, single, _ = SCHEMAS[version]
+    container: str | tuple[str, str] | None
     if isinstance(data, list):
         container, records = None, data
     elif isinstance(data, dict):
         found = [key for key in containers if isinstance(data.get(key), list)]
+        inner = data.get("data")
+        nested = (
+            [key for key in _NESTED_SEARCH_CONTAINERS if isinstance(inner.get(key), list)]
+            if version == "search_results_v1" and not found and isinstance(inner, dict)
+            else []
+        )
         if len(found) == 1:
             container, records = found[0], data[found[0]]
-        elif not found and single and "number" in data and "title" in data:
+        elif not found and len(nested) == 1:
+            container, records = ("data", nested[0]), inner[nested[0]]
+        elif not found and not nested and single and "number" in data and "title" in data:
             return "", [data]
         else:
             return None
@@ -344,45 +372,65 @@ class PredictiveProjector:
         drop = frozenset(key for gid in omitted for key in SCHEMAS[version][2][gid][1])
         container, records = match
         projected_records = [_project(record, drop) for record in records]
-        artifact_id = secrets.token_hex(12)
-        if container is None:
-            # Preserve root JSON array shape without wrapping or injecting synthetic elements.
-            text = json.dumps(projected_records, ensure_ascii=False, allow_nan=False)
-            saved_bytes = size - len(text.encode("utf-8"))
-        else:
-            projected = dict(projected_records[0]) if container == "" else {**data, container: projected_records}
-            note = {
-                "schema": version, "outcome": outcome, "omitted_groups": omitted,
-                "artifact_id": artifact_id, "saved_bytes": 0,
-            }
-            projected[ANNOTATION] = note
-            for _ in range(3):
-                text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
+        archived = self._archive(secrets.token_hex(12), result)
+        if archived is None:
+            return None
+        artifact_id, archive_path = archived
+        try:
+            if container is None:
+                # Preserve root JSON array shape without wrapping or injecting synthetic elements.
+                text = json.dumps(projected_records, ensure_ascii=False, allow_nan=False)
                 saved_bytes = size - len(text.encode("utf-8"))
-                if note["saved_bytes"] == saved_bytes:
-                    break
-                note["saved_bytes"] = saved_bytes
             else:
-                text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
-                saved_bytes = size - len(text.encode("utf-8"))
-        if saved_bytes < MIN_SAVED_BYTES or not self._archive(artifact_id, result):
+                if container == "":
+                    projected = dict(projected_records[0])
+                elif isinstance(container, tuple):
+                    outer, key = container
+                    projected = {**data, outer: {**data[outer], key: projected_records}}
+                else:
+                    projected = {**data, container: projected_records}
+                note = {
+                    "schema": version, "outcome": outcome, "omitted_groups": omitted,
+                    "artifact_id": artifact_id, "archive_path": str(archive_path), "saved_bytes": 0,
+                }
+                projected[ANNOTATION] = note
+                for _ in range(3):
+                    text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
+                    saved_bytes = size - len(text.encode("utf-8"))
+                    if note["saved_bytes"] == saved_bytes:
+                        break
+                    note["saved_bytes"] = saved_bytes
+                else:
+                    text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
+                    saved_bytes = size - len(text.encode("utf-8"))
+        except Exception:  # noqa: BLE001 -- drop the archive and fail open
+            saved_bytes = -1
+        if saved_bytes < MIN_SAVED_BYTES:
+            # Never leave an archive behind for a result that is returned unchanged.
+            try:
+                os.unlink(archive_path)
+            except OSError:
+                pass
             return None
         return text
 
-    def _archive(self, artifact_id: str, raw: str) -> bool:
-        """Write the original result to a private bounded directory; False on any failure."""
+    def _archive(self, artifact_id: str, raw: str) -> tuple[str, Path] | None:
+        """Write the original result to a private bounded directory.
+
+        Returns ``(artifact_id, archive_path)``, or None on any failure.
+        """
         with _ARCHIVE_LOCK:
             created: Path | None = None
             try:
                 base = (self.data_dir or receipt_state._plugin_data_dir)()
                 if base is None:
-                    return False
+                    return None
                 directory = receipt_state._ensure_private_dir(Path(base) / ARTIFACT_DIR)
                 if directory.is_symlink():
-                    return False
+                    return None
                 path = directory / f"{artifact_id}.json"
                 if path.exists() or path.is_symlink():
-                    return False
+                    return None
                 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                 fd = os.open(path, flags, 0o600)
                 created = path
@@ -409,11 +457,13 @@ class PredictiveProjector:
                         os.unlink(stale)
                     except OSError:
                         pass
-                return path.is_file() and not path.is_symlink()
+                if not path.is_file() or path.is_symlink():
+                    return None
+                return artifact_id, path
             except Exception:  # noqa: BLE001 -- never project without an archived original
                 if created is not None:
                     try:
                         os.unlink(created)
                     except OSError:
                         pass
-                return False
+                return None

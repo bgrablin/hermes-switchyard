@@ -43,6 +43,8 @@ class VerificationTests(unittest.TestCase):
         self.factory = mock.Mock(return_value=self.client)
         self.enterContext(mock.patch.object(spec, "redact_for_jev", side_effect=lambda text: (text, None)))
         self.enterContext(mock.patch.dict(os.environ, {ENV_KEY: "normal", AMBIENT_KEY: "fixture"}))
+        os.environ.pop("TERMINAL_CWD", None)
+        self.session_cwd = self.enterContext(mock.patch.object(spec.host_compat, "session_cwd", return_value=None))
 
     def create(self, *raw):
         verifier = spec.SpeculativeVerifier(
@@ -321,3 +323,95 @@ class VerificationTests(unittest.TestCase):
             default_v.close()
             high_v.close()
             low_v.close()
+
+    def test_v4a_patch_paths_are_extracted_validated_and_deduplicated(self):
+        single = "*** Begin Patch\n*** Update File: sample.txt\n@@\n-one\n+two\n*** End Patch\n"
+        self.assertEqual(spec._v4a_paths(single), ["sample.txt"])
+        multi = (
+            "*** Begin Patch\n*** Update File: sample.txt\n*** Move to: moved.txt\n"
+            "***Add File:  docs/new.txt \n*** Delete File: old.txt\n*** Update File: sample.txt\n"
+            "*** Move File: a.txt -> b.txt\n*** End Patch"
+        )
+        self.assertEqual(spec._v4a_paths(multi), ["sample.txt", "moved.txt", "docs/new.txt", "old.txt", "a.txt", "b.txt"])
+        for empty in (None, 7, "", "*** Begin Patch\n*** End Patch"):
+            self.assertIsNone(spec._v4a_paths(empty))
+
+        verifier = self.create()
+        with mock.patch.object(spec, "_run_bounded", return_value=(0, "")):
+            self.edit(verifier, tool_name="patch", args={"mode": "patch", "patch": single}, result='{"success": true}')
+            self.wait(verifier)
+            self.edit(verifier, tool_name="patch", args={"mode": "patch", "patch": multi}, result='{"success": true}')
+            self.wait(verifier)
+        sent = [call.args[0]["edited_paths"] for call in self.client.decide.call_args_list]
+        self.assertEqual(sent, [["sample.txt"], ["sample.txt", "moved.txt", "docs/new.txt", "old.txt", "a.txt", "b.txt"]])
+        # Any path outside the root rejects the whole patch before Jev.
+        for patch in ("*** Update File: ../outside.txt\n", f"*** Update File: sample.txt\n*** Add File: {self.root.parent / 'x'}\n"):
+            self.edit(verifier, tool_name="patch", args={"mode": "patch", "patch": patch}, result='{"success": true}')
+        self.edit(verifier, tool_name="write_file", args={"patch": single}, result='{"success": true}')
+        self.assertEqual(verifier.status()["edits_seen"], 2)
+
+    def test_omitted_workdir_uses_session_cwd_only_when_it_is_the_root(self):
+        verifier = self.create()
+        self.edit(verifier)
+        self.wait(verifier)
+        downstream = mock.Mock(return_value="native")
+        hit = verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1", cwd=str(self.root))
+        self.assertEqual(json.loads(hit)["exit_code"], 3)
+        other = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for kwargs in ({"cwd": str(other)}, {"cwd": "relative"}, {}):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(verifier.tool_execution(
+                    "terminal", {"command": COMMAND, "workdir": "  "}, downstream, session_id="s1", **kwargs), "native")
+        # The recorded session cwd, then TERMINAL_CWD, then the process cwd, stand in for a missing hook cwd.
+        self.session_cwd.return_value = str(self.root)
+        self.assertNotEqual(verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1", task_id="t"), "native")
+        self.session_cwd.assert_called_with("t")
+        self.session_cwd.return_value = None
+        with mock.patch.dict(os.environ, {"TERMINAL_CWD": str(other)}), mock.patch.object(spec.os, "getcwd", return_value=str(self.root)):
+            self.assertEqual(verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"), "native")
+        with mock.patch.object(spec.os, "getcwd", return_value=str(self.root)):
+            self.assertNotEqual(verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"), "native")
+
+    def test_virtualenv_links_and_vendor_trees_are_skipped(self):
+        outside = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (outside / "lib.txt").touch()
+        self.link(self.root / ".venv", outside)
+        (self.root / "node_modules" / "pkg").mkdir(parents=True)
+        (self.root / "node_modules" / "pkg" / "readme.txt").touch()
+        (self.root / "pkg").mkdir()
+        (self.root / "pkg" / "inner.txt").touch()
+        self.assertEqual(spec._input_paths(self.root, ["**/*.txt"]), {self.input, self.root / "pkg" / "inner.txt"})
+        self.assertEqual(len(spec.parse_recipes([self.recipe], self.root)), 1)
+
+    def test_newer_edit_supersedes_a_pending_run(self):
+        verifier = self.create()
+        with mock.patch.object(spec, "_run_bounded", return_value=(0, "")) as run:
+            # A newer edit before the Jev call skips Jev entirely.
+            with verifier._lock:
+                verifier._edit_gen = 1
+            verifier._verify(["sample.txt"], 0)
+            self.client.decide.assert_not_called()
+            # A newer edit during the Jev call skips every recipe run.
+            def decide_then_edit(*args, **kwargs):
+                verifier._edit_gen += 1
+                return self.client.decide.return_value
+            with mock.patch.object(self.client, "decide", side_effect=decide_then_edit):
+                verifier._verify(["sample.txt"], verifier._edit_gen)
+            run.assert_not_called()
+            # A newer edit before the subprocess or the cache write leaves no result.
+            recipe = next(iter(verifier._recipes.values()))
+            verifier._execute(recipe, verifier._edit_gen - 1)
+            run.assert_not_called()
+            def run_then_edit(*args, **kwargs):
+                verifier._edit_gen += 1
+                return 0, "stale"
+            run.side_effect = run_then_edit
+            verifier._execute(recipe, verifier._edit_gen)
+            run.assert_called_once()
+        self.assertEqual(verifier.status()["runs_completed"], 0)
+        self.assertEqual(self.terminal(verifier), "native")
+        # Each accepted edit advances the generation.
+        before = verifier._edit_gen
+        self.edit(verifier)
+        self.wait(verifier)
+        self.assertEqual(verifier._edit_gen, before + 1)

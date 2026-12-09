@@ -80,9 +80,18 @@ class ToolEligibilityAndPolicyTests(unittest.TestCase):
     def test_only_explicit_read_tools_are_eligible(self):
         for name in ("terminal", "execute_code", "write_file", "patch", "read_file", "skill_view",
                      "delegate_task", "mcp_github_create_issue", "mcp_github_add_comment",
-                     "mcp_filesystem_read_file", "mcp_kv_get", "web_extract",
-                     "web_search_and_save", "jev_session_search_rerank", ""):
+                     "mcp_filesystem_read_file", "mcp_kv_get",
+                     "web_search_and_save", "jev_session_search_rerank", "",
+                     "mcp__github__create_issue", "mcp__github__add_issue_comment",
+                     "mcp__linear__delete_issue", "mcp__linear__update_issue",
+                     "mcp__notion__search_and_update_pages", "mcp__db__run_query",
+                     "mcp__slack__list_and_send_messages", "mcp__fs__read_file"):
             self.assertIsNone(pp.schema_for_tool(name), name)
+        self.assertEqual(pp.schema_for_tool("mcp__github__list_issues"), "github_items_v1")
+        self.assertEqual(pp.schema_for_tool("mcp__github__get_pull_request"), "github_items_v1")
+        self.assertEqual(pp.schema_for_tool("mcp__linear__list_issues"), "search_results_v1")
+        self.assertEqual(pp.schema_for_tool("mcp__notion__search_pages"), "search_results_v1")
+        self.assertEqual(pp.schema_for_tool("web_extract"), "search_results_v1")
         self.assertEqual(pp.schema_for_tool("mcp_github_list_issues"), "github_items_v1")
         self.assertEqual(pp.schema_for_tool("github_get_pull_request"), "github_items_v1")
         self.assertEqual(pp.schema_for_tool("web_search"), "search_results_v1")
@@ -175,6 +184,60 @@ class ProjectorTests(unittest.TestCase):
         self.assertIsInstance(array_out, list)
         self.assertEqual(len(array_out), 10)
         self.assertEqual([set(r) for r in array_out], [{"url", "title"}] * 10)
+
+    def test_archive_path_points_to_private_original(self):
+        raw = _issues()
+        data = json.loads(self._run(raw, tool="mcp__github__list_issues"))
+        note = data[pp.ANNOTATION]
+        archive = Path(note["archive_path"])
+        self.assertEqual(archive, self.tmp / pp.ARTIFACT_DIR / f"{note['artifact_id']}.json")
+        self.assertEqual(archive.read_text(encoding="utf-8"), raw)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+
+    def test_generic_mcp_double_underscore_list_tool_projects(self):
+        self.client.omit = ("snippets_and_content",)
+        results = [{"id": f"L-{n}", "title": f"T{n}", "description": "d" * 600} for n in range(10)]
+        out = json.loads(self._run(json.dumps({"results": results}), tool="mcp__linear__list_issues"))
+        self.assertEqual([set(r) for r in out["results"]], [{"id", "title"}] * 10)
+        self.assertEqual(out[pp.ANNOTATION]["schema"], "search_results_v1")
+
+    def test_mutating_mcp_tool_never_submits_or_projects(self):
+        self.client.omit = ("snippets_and_content",)
+        results = [{"id": f"L-{n}", "title": f"T{n}", "description": "d" * 600} for n in range(10)]
+        for tool in ("mcp__github__create_issue", "mcp__linear__delete_issue"):
+            with self.subTest(tool):
+                self.assertIsNone(self._run(json.dumps({"results": results}), tool=tool, call_id=tool))
+        self.assertEqual(self.client.calls, [])
+
+    def test_native_web_search_envelope_projects_descriptions_in_place(self):
+        web = [{"title": f"T{n}", "url": f"https://example.com/{n}", "description": "w" * 600, "position": n + 1}
+               for n in range(10)]
+        raw = json.dumps({"success": True, "data": {"web": web, "query": "q"}, "elapsed": 1})
+        self.client.omit = ("snippets_and_content",)
+        out = json.loads(self._run(raw, tool="web_search"))
+        self.assertIs(out["success"], True)
+        self.assertEqual(out["elapsed"], 1)
+        self.assertEqual(out["data"]["query"], "q")
+        self.assertEqual([set(r) for r in out["data"]["web"]], [{"title", "url", "position"}] * 10)
+        self.assertEqual(out[pp.ANNOTATION]["omitted_groups"], ["snippets_and_content"])
+        self.assertEqual(Path(out[pp.ANNOTATION]["archive_path"]).read_text(encoding="utf-8"), raw)
+        # A retain decision leaves the native result untouched.
+        self.client.omit = ()
+        self.assertIsNone(self._run(raw, tool="web_search", call_id="keep"))
+
+    def test_native_web_extract_results_project(self):
+        results = [{"url": f"https://example.com/{n}", "title": f"T{n}", "content": "c" * 800} for n in range(6)]
+        self.client.omit = ("snippets_and_content",)
+        out = json.loads(self._run(json.dumps({"results": results}), tool="web_extract"))
+        self.assertEqual([set(r) for r in out["results"]], [{"url", "title"}] * 6)
+
+    def test_insufficient_savings_leaves_no_archive(self):
+        self.client.omit = ("links_and_media",)
+        results = [{"url": f"https://example.com/{n}", "title": f"T{n}", "content": "c" * 800,
+                    "images": []} for n in range(6)]
+        self.assertIsNone(self._run(json.dumps({"results": results}), tool="web_extract"))
+        self.assertEqual(list((self.tmp / pp.ARTIFACT_DIR).glob("*.json")), [])
 
     def test_fail_open_cases_return_none(self):
         raw = _issues()

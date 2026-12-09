@@ -42,6 +42,16 @@ def require_host_attr(module: str, name: str) -> Any:
         raise ImportError(f"Hermes host seam {module}.{name} is unavailable") from exc
 
 
+def require_host_module(module: str) -> Any:
+    """Return the Hermes host ``module``; raise ImportError when it is missing."""
+    try:
+        return importlib.import_module(module)
+    except ImportError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- a host module that fails to import
+        raise ImportError(f"Hermes host module {module} is unavailable") from exc
+
+
 def host_attr(module: str, name: str) -> Any:
     """Return ``module.name`` from the Hermes host, or None when it is missing."""
     try:
@@ -114,6 +124,18 @@ def detect_hardline_command(command: str) -> bool | None:
             except Exception:  # noqa: BLE001 -- fail closed when incomplete-scan status cannot be read
                 return None
     return verdict
+
+
+def session_cwd(task_id: Any = None) -> str | None:
+    """Return the calling session's recorded terminal cwd, or None when the host cannot say."""
+    reader = host_attr("tools.terminal_tool", "tool_session_cwd")
+    if not callable(reader):
+        return None
+    try:
+        value = reader(task_id if isinstance(task_id, str) and task_id else None)
+    except Exception:  # noqa: BLE001 -- drifted or unavailable host seam
+        return None
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def host_redactor(ctx: Any) -> Callable[[str], str] | None:
