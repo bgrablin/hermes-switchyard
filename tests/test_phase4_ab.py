@@ -41,7 +41,7 @@ class DryRunReportTests(unittest.TestCase):
         self.assertTrue(self.report["synthetic"])
         self.assertEqual(self.report["evidence"], "synthetic_pipeline_check")
         self.assertEqual(set(self.report["results"]), set(p4.SUITES))
-        self.assertEqual(self.report["planned_turns"], 24 + 6 + 6 + 16)
+        self.assertEqual(self.report["planned_turns"], 24 + 6 + 12 + 16)
         self.assertNotIn("offline-only-placeholder", json.dumps(self.report))
 
     def test_stock_arms_get_only_the_provider_credential(self):
@@ -62,19 +62,28 @@ class DryRunReportTests(unittest.TestCase):
         self.assertEqual(arms["switchyard-projection"]["summary"]["fact_recall"]["score"], 1.0)
 
     def test_cohort_and_speculative_record_their_signals(self):
-        for item in self.results("cohort").values():
+        cohort = self.results("cohort")
+        for item in cohort.values():
             self.assertEqual(item["summary"]["tool_calls"], {"delegate_task": 3})
             self.assertEqual(item["summary"]["fact_recall"]["total"], 9)
+            self.assertEqual(item["subagents"]["api_calls"], 9)
+            self.assertGreater(item["combined"]["total_tokens_sum"], item["summary"]["total_tokens_sum"])
+        self.assertEqual(cohort["stock"]["subagents"]["wire_efforts"], {"high": 9})
+        self.assertEqual(cohort["switchyard-cohort"]["subagents"]["wire_efforts"], {"low": 6, "high": 3})
         for item in self.results("speculative").values():
             self.assertEqual(item["calc_pass_rate"], 1.0)
             self.assertEqual(item["summary"]["tool_calls"]["terminal"], 3)
             self.assertIsNotNone(item["summary"]["terminal_ms_median"])
+            self.assertIn("cache_hits", item["speculative"])
 
     def test_effort_warm_runs_abba_behind_a_warm_prefix(self):
         effort = self.report["results"]["effort-warm"]
         self.assertEqual(effort["abba"]["order"], ["A", "B", "B", "A"])
+        self.assertEqual(effort["abba"]["gate"]["status"], "pass")
         self.assertGreaterEqual(effort["spec_chars"] // 4, 16_000)
+        self.assertTrue(all(len(prompt) < 16_000 for prompt, _, _ in p4.EFFORT_TURNS))
         self.assertEqual(effort["arms"]["effort-on"]["turns"], 8)
+        self.assertEqual(effort["arms"]["effort-on"]["tool_calls"], {"read_file": 2})
         self.assertTrue(effort["arms"]["effort-on"]["warm_cache_latched"])
         self.assertFalse(effort["arms"]["effort-off"]["warm_cache_latched"])
         self.assertEqual(len(effort["blocks"][0]["wire_efforts_per_turn"]), 4)
@@ -111,8 +120,8 @@ class FixtureTests(unittest.TestCase):
             settings = p4.speculative_arms()[1].settings
             recipes = parse_recipes(settings["speculative_verification_recipes"], ws)
             self.assertEqual([(r.id, r.command, r.argv[0]) for r in recipes],
-                             [("unit", "python3 test_calc.py", sys.executable),
-                              ("lint", "python3 check_style.py", sys.executable)])
+                             [("unit", f"{p4.PYTHON_CMD} test_calc.py", sys.executable),
+                              ("lint", f"{p4.PYTHON_CMD} check_style.py", sys.executable)])
             calc = ws / "calc.py"
             calc.write_text(calc.read_text(encoding="utf-8").replace("(len(values) + 1)", "len(values)"),
                             encoding="utf-8")
@@ -126,7 +135,8 @@ class FixtureTests(unittest.TestCase):
             return yaml.safe_load(p4.render_config(arm, workspace=ws, provider="nous", model="m", max_turns=6))
         stock, cohort = (config(arm) for arm in p4.cohort_arms("nous", "m", 6))
         self.assertFalse(stock["security"]["allow_lazy_installs"])
-        self.assertEqual(stock["plugins"]["enabled"], ["e2e-observer", "phase4-bench-tools"])
+        self.assertEqual(stock["plugins"]["enabled"], ["e2e-observer"])
+        self.assertEqual(config(p4.projection_arms()[0])["plugins"]["enabled"], ["e2e-observer", "phase4-bench-tools"])
         self.assertNotIn("entries", stock["plugins"])
         self.assertEqual(stock["delegation"]["backend"], "default")
         self.assertEqual((stock["agent"]["max_turns"], stock["model"]), (6, {"default": "m", "provider": "nous"}))
@@ -141,21 +151,39 @@ class FixtureTests(unittest.TestCase):
 
 
 class CliAndValidityTests(unittest.TestCase):
-    def test_live_requires_ack_and_modes_are_exclusive(self):
-        for argv in (["--live"], ["--dry-run", "--live", "--public-synthetic-ack"], []):
+    def test_live_requires_ack_max_turns_and_exclusive_modes(self):
+        for argv in (
+            ["--live"],
+            ["--live", "--public-synthetic-ack", "--suite", "cohort"],
+            ["--live", "--public-synthetic-ack", "--suite", "cohort", "--max-turns", "5"],
+            ["--dry-run", "--live", "--public-synthetic-ack"],
+            [],
+        ):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 p4.parse_args(argv)
         self.assertEqual(p4.parse_args(["--dry-run"]).model, "openai/gpt-6.2-sol")
+        self.assertEqual(p4.parse_args(["--live", "--public-synthetic-ack", "--suite", "cohort",
+                                        "--max-turns", "6"]).max_turns, 6)
 
     def test_a_live_feature_arm_without_enabled_status_is_invalid(self):
-        class NotEnabled(p4.DryRunner):
-            synthetic = False
+        cases = (
+            ("projection", "predictive_field_projection", {"enabled": False}),
+            ("cohort", "cohort_delegation_routing", {"enabled": False}),
+            ("speculative", "speculative_verification", {"enabled": False}),
+            ("effort-warm", "reasoning_effort_adapter", {"enabled": False}),
+            ("effort-warm", "reasoning_effort_adapter",
+             {"enabled": True, "can_apply": False, "llm_request_registered": False}),
+        )
+        for suite, status_key, payload in cases:
+            with self.subTest(suite=suite, payload=payload):
+                class BadStatus(p4.DryRunner):
+                    synthetic = False
 
-            def switchyard_status(self, home):
-                return {"cohort_delegation_routing": {"enabled": False}}
-        code, report, err = run_dry("--suite", "cohort", runner=NotEnabled())
-        self.assertEqual((code, report), (1, None))
-        self.assertIn("cohort_delegation_routing is not enabled", err)
+                    def switchyard_status(self, home, _k=status_key, _p=payload):
+                        return {_k: _p}
+                code, report, err = run_dry("--suite", suite, runner=BadStatus())
+                self.assertEqual((code, report), (1, None))
+                self.assertIn(status_key, err)
 
     def test_tool_messages_join_results_to_their_calls(self):
         messages = [{"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "terminal"}}]},
