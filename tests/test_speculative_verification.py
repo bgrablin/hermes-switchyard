@@ -270,7 +270,7 @@ class VerificationTests(unittest.TestCase):
         helper = self.root / "helper.py"
         helper.write_text("print('exec-ok')\n", encoding="utf-8")
         if os.name == "posix":
-            os.chmod(helper, 0o755)
+            os.chmod(helper, 0o700)
             mode_recipe = {
                 **self.recipe,
                 "inputs": ["helper.py", "sample.txt"],
@@ -280,7 +280,7 @@ class VerificationTests(unittest.TestCase):
             self.edit(verifier)
             self.wait(verifier)
             self.assertEqual(json.loads(self.terminal(verifier))["output"].strip(), "True")
-            os.chmod(helper, 0o644)
+            os.chmod(helper, 0o600)
             self.assertEqual(self.terminal(verifier), "native")
 
         # Non-recipe terminal call taints that session's persistent env without blocking other sessions.
