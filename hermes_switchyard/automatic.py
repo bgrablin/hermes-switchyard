@@ -61,6 +61,7 @@ from .client import (
 from .egress import (
     DEFAULT_CONSUMER_MODE,
     DEFAULT_ROUTING_MODE,
+    EGRESS_AUTHORITY_HOST_ENVELOPE,
     EGRESS_AUTHORITY_STANDING_ACK,
     ROUTING_MODES,
     TurnEgressEvaluation,
@@ -2701,6 +2702,14 @@ def build_pre_llm_call_hook(
             try:
                 policy = turn_egress_policy if turn_egress_policy is not None else egress_policy
                 adoptable = consumer_mode != "load" or recommender.adoption_capable
+                # Evaluate the host envelope before any stage is read, so a deny
+                # envelope blocks a zero_rtt hit and a narrow allowed_payload
+                # bounds what the post-turn stager may summarize.
+                stage_policy = evaluate_turn_egress_policy(policy) if policy is not None else None
+                stage_from_envelope = (
+                    stage_policy is not None
+                    and stage_policy.egress_authority == EGRESS_AUTHORITY_HOST_ENVELOPE
+                )
                 stage_mode, stage_skill, stage_pool = predictive_stager.resolve_for_turn(
                     session_key,
                     user_message,
@@ -2710,8 +2719,10 @@ def build_pre_llm_call_hook(
                         route_turn
                         and adoptable
                         and recommender.public_or_sanitized_data_ack
-                        and (policy is None or evaluate_turn_egress_policy(policy).allowed)
+                        and (stage_policy is None or stage_policy.allowed)
                     ),
+                    egress_authority=stage_policy.egress_authority if stage_policy is not None else None,
+                    allowed_payload=stage_policy.allowed_payload if stage_from_envelope else None,
                 )
             except Exception:  # noqa: BLE001 -- staging never breaks routing
                 logger.debug("predictive skill stage was not read", exc_info=True)

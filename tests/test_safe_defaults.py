@@ -99,6 +99,17 @@ class _EngineContext(_Context):
         return True
 
 
+class _CallbackContext(_Context):
+    """A host that keeps each hook callback so a test can call it."""
+
+    def __init__(self, config=None):
+        super().__init__(config)
+        self.callbacks: dict[str, list] = {}
+
+    def register_hook(self, name, callback):
+        super().register_hook(name, callback)
+        self.callbacks.setdefault(name, []).append(callback)
+
 def _register(config=None, platform="linux", context_type=_Context):
     context = context_type(config)
     with tempfile.TemporaryDirectory(prefix="switchyard-defaults-home-") as home, mock.patch.dict(
@@ -339,15 +350,63 @@ class DefaultValueTests(unittest.TestCase):
         self.assertEqual(f'"{DEFAULT_HOSTED_DETAIL}"', _manifest_default("automatic_skill_hosted_detail"))
 
     def test_register_defaults_match_the_manifest(self):
-        source = inspect.getsource(hermes_switchyard.register)
-        for key in ("predictive_field_projection", "automatic_skill_recommendation",
-                    "predictive_skill_staging", "cache_locked_compaction"):
+        hermes_switchyard.reset_runtime_status()
+        self.addCleanup(hermes_switchyard.reset_runtime_status)
+        on = _register(context_type=_EngineContext)
+        # What an empty config registers, and what that one setting set to false removes.
+        surfaces = {
+            "predictive_field_projection": (["on_tool_start", "transform_tool_result"], []),
+            "automatic_skill_recommendation": ([], []),
+            "predictive_skill_staging": (["post_llm_call", "on_skill_lifecycle"], []),
+            "cache_locked_compaction": ([], [1]),
+        }
+        self.assertEqual(on.hooks, DEFAULT_HOOKS)
+        self.assertEqual(len(on.engines), 1)
+        for callback in on.unload_callbacks:
+            callback()
+        for key, (hooks, engines) in surfaces.items():
             with self.subTest(setting=key):
                 self.assertEqual(_manifest_default(key), "true")
-                self.assertNotIn(f'setting_bool("{key}", False)', source)
-                self.assertIn(f'setting_bool("{key}", True)', source)
-        self.assertIn('"automatic_skill_min_catalog_size", default=40', source)
+                off = _register({key: False}, context_type=_EngineContext)
+                for callback in off.unload_callbacks:
+                    callback()
+                for hook in hooks:
+                    self.assertIn(hook, on.hooks)
+                    self.assertNotIn(hook, off.hooks)
+                self.assertEqual(len(off.engines), len(on.engines) - len(engines))
+                if key == "automatic_skill_recommendation":
+                    self.assertNotIn(PRELOADED_SKILLS_SECTION, off.prompt_sections)
+                    self.assertEqual(off.hooks.count("pre_llm_call"), on.hooks.count("pre_llm_call") - 1)
 
+    def test_registered_routing_hook_floors_discovered_catalogs_at_forty(self):
+        self.assertEqual(_manifest_default("automatic_skill_min_catalog_size"), "40")
+        context = _CallbackContext({"predictive_field_projection": False, "predictive_skill_staging": False})
+        with tempfile.TemporaryDirectory(prefix="switchyard-defaults-home-") as home, mock.patch.dict(
+            os.environ, {"HERMES_HOME": home}
+        ), mock.patch.object(hermes_switchyard, "_secret", return_value=""):
+            register(context)
+            self.assertEqual(context.hooks, ["pre_llm_call", "post_tool_call"])
+            hook = context.callbacks["pre_llm_call"][0]
+            for size, skipped in ((39, True), (40, False)):
+                catalog = tuple(
+                    {"name": f"synthetic-skill-{n:02d}", "description": f"Manage synthetic service {n} deployments."}
+                    for n in range(size)
+                )
+                with self.subTest(catalog_size=size), mock.patch(
+                    "hermes_switchyard.automatic.discover_available_skill_candidates", return_value=catalog
+                ):
+                    response = hook(
+                        user_message="Diagnose why the synthetic service deployment keeps restarting.",
+                        session_id=f"session-{size}", turn_id="turn-1",
+                    )
+                    reason = response["metadata"].get("routing_reason")
+                    if skipped:
+                        self.assertEqual(reason, "small_catalog_bypass")
+                        self.assertEqual(response["metadata"]["candidate_count"], size)
+                    else:
+                        self.assertNotEqual(reason, "small_catalog_bypass")
+            for callback in context.unload_callbacks:
+                callback()
 
 if __name__ == "__main__":
     unittest.main()
