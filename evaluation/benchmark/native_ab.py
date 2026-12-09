@@ -562,12 +562,13 @@ def _dig(value, *path):
 
 
 def wire_effort(request):
+    body = request.get("body") if isinstance(request, dict) and isinstance(request.get("body"), dict) else request
     for path in (("reasoning_effort",), ("reasoning", "effort"), ("extra_body", "reasoning_effort"),
                  ("extra_body", "reasoning", "effort"), ("output_config", "effort")):
-        value = _dig(request, *path)
+        value = _dig(body, *path)
         if isinstance(value, str) and value:
             return value
-    if _dig(request, "thinking", "type") == "disabled":
+    if _dig(body, "thinking", "type") == "disabled":
         return "none"
     return None
 
@@ -1198,9 +1199,16 @@ class NativeRunner:
             if not any("e2e_observer" in module or "e2e-observer" in module for module in modules):
                 raise HarnessInvalid("file-backed e2e-observer did not load")
             if home.arm.switchyard:
-                llm = [getattr(cb, "__module__", "") for cb in manager.iter_hook_callbacks("pre_llm_call")]
-                if not any("hermes_switchyard" in module for module in llm):
-                    raise HarnessInvalid("Switchyard pre_llm_call hook did not load")
+                loaded = [
+                    info for info in manager.list_plugins()
+                    if info.get("name") == SWITCHYARD_NAME and info.get("enabled") and not info.get("error")
+                ]
+                if not loaded:
+                    raise HarnessInvalid("Switchyard plugin did not load cleanly")
+                if home.arm.automatic_skill or home.arm.adaptive_effort:
+                    llm = [getattr(cb, "__module__", "") for cb in manager.iter_hook_callbacks("pre_llm_call")]
+                    if not any("hermes_switchyard" in module for module in llm):
+                        raise HarnessInvalid("Switchyard pre_llm_call hook did not load")
             db = SessionDB(home.home_dir / "state.db")
             stack.callback(db.close)
         except BaseException:

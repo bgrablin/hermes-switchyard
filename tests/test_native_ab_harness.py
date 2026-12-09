@@ -253,6 +253,8 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(observer.wire_effort({"extra_body": {"reasoning": {"effort": "medium"}}}), "medium")
         self.assertEqual(observer.wire_effort({"output_config": {"effort": "max"}}), "max")
         self.assertEqual(observer.wire_effort({"thinking": {"type": "disabled"}}), "none")
+        self.assertEqual(observer.wire_effort({"method": "POST", "body": {"reasoning": {"effort": "high"}}}), "high")
+        self.assertEqual(observer.wire_effort({"method": "POST", "body": {"thinking": {"type": "disabled"}}}), "none")
         self.assertIsNone(observer.wire_effort(None))
 
     def test_linked_file_view_is_not_a_refetch(self):
