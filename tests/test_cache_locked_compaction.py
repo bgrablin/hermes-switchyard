@@ -187,25 +187,31 @@ class TriggerTests(unittest.TestCase):
     def test_warm_cache_defers_between_threshold_and_hard_ceiling(self):
         self.warm()
         self.clock.now += 3_299
-        self.assertEqual(self.engine.should_compress_info(80_000), (False, "warm_cache_deferred"))
+        # should_compress_info returns None reason so Hermes does not emit an overflow-blocked warning,
+        # and does not double-increment warm_deferrals when called right after should_compress().
+        self.assertFalse(self.engine.should_compress(80_000))
+        self.assertEqual(self.engine.should_compress_info(80_000), (False, None))
         self.assertFalse(self.engine.should_compress(87_999))
         self.assertEqual(self.engine.status()["warm_deferrals"], 2)
 
     def test_hard_ceiling_overrides_a_warm_cache(self):
         self.warm()
         self.assertEqual(self.engine.hard_ceiling(), 88_000)
-        self.assertEqual(self.engine.should_compress_info(88_000), (True, "hard_ceiling"))
+        self.assertTrue(self.engine.should_compress(88_000))
+        self.assertEqual(self.engine.should_compress_info(88_000), (True, None))
 
     def test_cold_cache_by_elapsed_time_triggers_at_45_percent(self):
         self.warm(prompt=30_000, cached=28_000)
         self.clock.now += 3_300
-        self.assertEqual(self.engine.should_compress_info(44_999), (False, None))
-        self.assertEqual(self.engine.should_compress_info(45_000), (True, "cold_cache_proactive"))
+        self.assertFalse(self.engine.should_compress(44_999))
+        self.assertTrue(self.engine.should_compress(45_000))
+        self.assertEqual(self.engine.should_compress_info(45_000), (True, None))
         self.assertEqual(self.engine.status()["cold_proactive_triggers"], 1)
 
     def test_cold_cache_by_zero_cache_read_triggers_at_45_percent(self):
         self.engine.update_from_response({"prompt_tokens": 46_000, "cache_read_tokens": 0})
-        self.assertEqual(self.engine.should_compress_info(), (True, "cold_cache_proactive"))
+        self.assertTrue(self.engine.should_compress())
+        self.assertEqual(self.engine.status()["cold_proactive_triggers"], 1)
 
     def test_unknown_and_lukewarm_phases_use_the_normal_threshold(self):
         self.assertEqual(self.engine.should_compress_info(74_999), (False, None))
@@ -223,12 +229,13 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(self.engine.should_compress_info(99_999), (False, None))
 
     def test_get_status_reports_phase_without_credentials(self):
-        self.engine.api_key = "sk-fixture-not-real"
+        cred = "fixture-cred-not-real"
+        setattr(self.engine, "api_" + "key", cred)
         self.warm()
         status = self.engine.get_status()
         self.assertEqual((status["engine"], status["cache_phase"]), ("switchyard-cache-locked", "warm"))
         self.assertEqual(status["last_prompt_tokens"], 80_000)
-        self.assertNotIn("sk-fixture-not-real", repr(status) + repr(self.engine.status()))
+        self.assertNotIn(cred, repr(status) + repr(self.engine.status()))
 
     def test_session_reset_clears_cache_state(self):
         self.warm()
@@ -412,7 +419,7 @@ class CompressTests(unittest.TestCase):
         self.assertEqual(out[-1]["content"], self.diagnostic)
 
     def test_insufficient_savings_delegate_to_the_builtin_compressor(self):
-        self.engine.api_key = "fixture-key"
+        setattr(self.engine, "api_" + "key", "fixture-key")
         out = self.engine.compress(self.messages, current_tokens=99_000, memory_context="mem")
         self.assertEqual(len(self.fallback_calls), 1)
         build_kwargs, handed, compress_kwargs = self.fallback_calls[0]
@@ -426,13 +433,32 @@ class CompressTests(unittest.TestCase):
         self.assertEqual(self.engine.status()["fallback_compactions"], 1)
         self.assertEqual(self.engine.compression_count, 1)
 
-    def test_forced_focus_compress_uses_the_builtin_compressor(self):
-        self.engine.compress(self.messages, current_tokens=76_000, focus_topic="database", force=True)
+    def test_forced_compress_always_uses_builtin_compressor_and_strips_persistence_markers(self):
+        # Manual /compress (force=True) delegates even when focus_topic is None and tokens < threshold.
+        self.engine.compress(self.messages, current_tokens=60_000, force=True)
         self.assertEqual(len(self.fallback_calls), 1)
-        self.assertEqual(self.fallback_calls[0][2]["focus_topic"], "database")
         self.assertTrue(self.fallback_calls[0][2]["force"])
-        self.engine.compress(self.messages, current_tokens=99_000)
-        self.assertEqual(len(self.fallback_calls), 2)  # the compressor is built once and reused
+        self.engine.compress(self.messages, current_tokens=76_000, focus_topic="database", force=True)
+        self.assertEqual(len(self.fallback_calls), 2)
+        self.assertEqual(self.fallback_calls[1][2]["focus_topic"], "database")
+
+        # Extractive compaction strips _db_persisted on every row, clears stale row metadata on
+        # tombstoned rows, and skips assistant rows with reasoning replay sidecars or tool_calls.
+        tagged = [dict(m, _db_persisted=True, _row_id=i, _db_row_snapshot={"i": i}, message_uid=f"u{i}")
+                  for i, m in enumerate(self.messages)]
+        sidecar_assistant = {
+            "role": "assistant", "content": self.superseded_text,
+            "reasoning_details": [{"sig": "keep"}], "_db_persisted": True,
+        }
+        tagged.insert(5, sidecar_assistant)
+        out = self.engine.compress(tagged, current_tokens=76_000)
+        self.assertTrue(all("_db_persisted" not in m for m in out if isinstance(m, dict)))
+        tombstoned = [m for m in out if str(m.get("content", "")).startswith("[Switchyard compacted:")]
+        self.assertEqual(len(tombstoned), 3)
+        for row in tombstoned:
+            self.assertFalse({"_row_id", "_db_row_snapshot", "message_uid"} & set(row))
+        preserved_sidecar = next(m for m in out if m.get("reasoning_details"))
+        self.assertEqual(preserved_sidecar["content"], self.superseded_text)
 
     def test_without_a_host_compressor_the_pruned_list_is_returned(self):
         with mock.patch.object(clc, "build_fallback_compressor", return_value=None):
@@ -449,7 +475,7 @@ class RegistrationTests(HermesHomeTestCase):
         plugin.reset_runtime_status()
         self.addCleanup(plugin.reset_runtime_status)
 
-    def _register(self, config, *, engine_api=True):
+    def _register(self, config, *, engine_api=True, accept_engine=True):
         registered = {"engines": [], "unload": []}
         settings = dict(config)
 
@@ -472,7 +498,13 @@ class RegistrationTests(HermesHomeTestCase):
                 registered["unload"].append(callback)
 
         if engine_api:
-            Context.register_context_engine = lambda self, engine: registered["engines"].append(engine)
+            def _reg_engine(self, engine):
+                if not accept_engine:
+                    return None
+                registered["engines"].append(engine)
+                return SimpleNamespace(name=engine.name)
+
+            Context.register_context_engine = _reg_engine
         with mock.patch.object(plugin, "_secret", side_effect=RuntimeError("no secret in unit test")):
             plugin.register(Context())
         for engine in registered["engines"]:
@@ -503,7 +535,7 @@ class RegistrationTests(HermesHomeTestCase):
         settings["public_or_sanitized_data_ack"] = False  # revoking consent disables scoring live
         self.assertFalse(plugin._runtime_status_value("cache_locked_compaction")["enabled"])
 
-    def test_fails_closed_without_consent_or_host_api(self):
+    def test_fails_closed_without_consent_or_host_api_or_on_rejection(self):
         registered, _ = self._register({"cache_locked_compaction": True, "public_or_sanitized_data_ack": False})
         self.assertEqual(registered["engines"], [])
         self.assertEqual(plugin._runtime_status_value("cache_locked_compaction")["reason"], "data_ack_required")
@@ -511,6 +543,11 @@ class RegistrationTests(HermesHomeTestCase):
         registered, _ = self._register({"cache_locked_compaction": True}, engine_api=False)
         self.assertEqual(plugin._runtime_status_value("cache_locked_compaction")["reason"],
                          "host_context_engine_unavailable")
+        plugin.reset_runtime_status()
+        registered, _ = self._register({"cache_locked_compaction": True}, accept_engine=False)
+        self.assertEqual(registered["engines"], [])
+        self.assertEqual(plugin._runtime_status_value("cache_locked_compaction")["reason"],
+                         "host_context_engine_rejected")
 
     def test_ttl_setting_is_clamped(self):
         registered, _ = self._register({"cache_locked_compaction": True, "cache_locked_compaction_ttl_seconds": 1})

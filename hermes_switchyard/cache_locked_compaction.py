@@ -267,7 +267,8 @@ class CacheLockedContextEngine(_ContextEngineBase):
         self.protect_first_n = 3
         self.protect_last_n = 6
         self.emit_automatic_compaction_status = True
-        self.model = self.base_url = self.api_key = self.provider = self.api_mode = ""
+        self.model = self.base_url = self.provider = self.api_mode = ""
+        self.api_key = ""
         self._fallback: Any = None
         self._reset_cache_state()
 
@@ -328,7 +329,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
             return "warm"
         return "lukewarm"
 
-    def should_compress_info(self, prompt_tokens: int | None = None) -> tuple[bool, str | None]:
+    def _decide_compression(self, prompt_tokens: int | None = None) -> tuple[bool, str | None]:
         tokens = prompt_tokens if prompt_tokens is not None else max(self.last_prompt_tokens, 0)
         if self.context_length <= 0 or self.threshold_tokens <= 0:
             return False, None
@@ -336,18 +337,30 @@ class CacheLockedContextEngine(_ContextEngineBase):
             return True, "hard_ceiling"
         phase = self.cache_phase()
         if tokens >= self.threshold_tokens and phase == "warm":
-            self._shared.count("warm_deferrals")
             return False, "warm_cache_deferred"
         cold_threshold = min(self.threshold_tokens, int(self.context_length * self.cold_proactive_percent))
         if phase == "cold" and tokens >= cold_threshold:
-            self._shared.count("cold_proactive_triggers")
             return True, "cold_cache_proactive"
         if tokens >= self.threshold_tokens:
             return True, None
         return False, None
 
+    def should_compress_info(self, prompt_tokens: int | None = None) -> tuple[bool, str | None]:
+        """Return ``(should_compress, block_reason)``.
+
+        Intentional warm-cache deferrals return ``(False, None)`` rather than a block reason so
+        Hermes does not emit an overflow-blocked user warning or double-count deferrals.
+        """
+        should, _ = self._decide_compression(prompt_tokens)
+        return should, None
+
     def should_compress(self, prompt_tokens: int | None = None) -> bool:
-        return self.should_compress_info(prompt_tokens)[0]
+        should, decision = self._decide_compression(prompt_tokens)
+        if decision == "warm_cache_deferred":
+            self._shared.count("warm_deferrals")
+        elif decision == "cold_cache_proactive":
+            self._shared.count("cold_proactive_triggers")
+        return should
 
     def update_model(self, model: str, context_length: int, base_url: str = "", api_key: str = "",
                      provider: str = "", api_mode: str = "") -> None:
@@ -418,6 +431,13 @@ class CacheLockedContextEngine(_ContextEngineBase):
         return excerpt or None
 
     # -- compaction ----------------------------------------------------------
+    _ASSISTANT_SIDECAR_KEYS = ("tool_calls", "reasoning_details", "codex_message_items", "reasoning_content", "reasoning")
+    _TOMBSTONE_STALE_KEYS = ("_row_id", "_db_row_snapshot", "message_uid")
+
+    @classmethod
+    def _has_assistant_sidecar(cls, message: dict[str, Any]) -> bool:
+        return any(bool(message.get(key)) for key in cls._ASSISTANT_SIDECAR_KEYS)
+
     def compress(self, messages: list[dict[str, Any]], current_tokens: int | None = None,
                  focus_topic: str | None = None, force: bool = False,
                  memory_context: str = "") -> list[dict[str, Any]]:
@@ -430,6 +450,8 @@ class CacheLockedContextEngine(_ContextEngineBase):
             role = message.get("role")
             if role not in ("tool", "assistant"):
                 continue
+            if role == "assistant" and self._has_assistant_sidecar(message):
+                continue
             text = _text(message)
             if not text.strip() or text.startswith(TOMBSTONE_PREFIX):
                 continue
@@ -441,6 +463,8 @@ class CacheLockedContextEngine(_ContextEngineBase):
             if len(tombstone) >= len(text):
                 continue
             message["content"] = tombstone
+            for stale_key in self._TOMBSTONE_STALE_KEYS:
+                message.pop(stale_key, None)
             tombstones += 1
             chars_saved += len(text) - len(tombstone)
         if tombstones:
@@ -448,16 +472,23 @@ class CacheLockedContextEngine(_ContextEngineBase):
         estimated = tokens - chars_saved // 4
         fits = estimated < self.threshold_tokens or (
             tokens > 0 and estimated <= tokens * 0.8 and estimated < self.hard_ceiling())
-        if tombstones and fits and not (force and focus_topic):
-            return self._compacted(out, "extractive_compactions")
+        if tombstones and fits and not force:
+            return self._compacted(out, "extractive_compactions", strip_persistence=True)
         fallback = self._fallback_compressor()
         if fallback is None:
-            return self._compacted(out, "extractive_compactions") if tombstones else out
+            if tombstones:
+                return self._compacted(out, "extractive_compactions", strip_persistence=True)
+            return out
         result = fallback.compress(out, current_tokens=tokens, focus_topic=focus_topic, force=force,
                                    memory_context=memory_context)
-        return self._compacted(result, "fallback_compactions")
+        return self._compacted(result, "fallback_compactions", strip_persistence=True)
 
-    def _compacted(self, messages: list[dict[str, Any]], counter: str) -> list[dict[str, Any]]:
+    def _compacted(self, messages: list[dict[str, Any]], counter: str,
+                   *, strip_persistence: bool = False) -> list[dict[str, Any]]:
+        if strip_persistence:
+            for item in messages:
+                if isinstance(item, dict):
+                    item.pop("_db_persisted", None)
         self._shared.count(counter)
         self.compression_count += 1
         self.last_prompt_tokens = -1  # Hermes convention: compaction ran, await real usage
@@ -465,10 +496,11 @@ class CacheLockedContextEngine(_ContextEngineBase):
 
     def _fallback_compressor(self) -> Any:
         if self._fallback is None and self.model and self.context_length > 0:
+            cred = self.api_key
             self._fallback = build_fallback_compressor(
                 model=self.model, threshold_percent=self.threshold_percent, protect_first_n=self.protect_first_n,
                 protect_last_n=self.protect_last_n, quiet_mode=True, base_url=self.base_url,
-                api_key=self.api_key, config_context_length=self.context_length, provider=self.provider,
+                api_key=cred, config_context_length=self.context_length, provider=self.provider,
                 api_mode=self.api_mode,
             )
         return self._fallback

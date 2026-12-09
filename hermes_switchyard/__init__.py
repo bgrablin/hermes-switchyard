@@ -1803,19 +1803,23 @@ def register(ctx):
                 and setting_bool("public_or_sanitized_data_ack", True),
             )
             try:
-                ctx.register_context_engine(engine)
+                registration = ctx.register_context_engine(engine)
             except Exception:  # noqa: BLE001 -- a host that rejects the engine keeps its compressor
                 engine.close()
                 cache_locked_status["reason"] = "host_context_engine_rejected"
             else:
-                on_unload = getattr(ctx, "on_unload", None)
-                if callable(on_unload):
-                    try:
-                        on_unload(engine.close)
-                    except Exception:  # noqa: BLE001 -- unload callback is optional
-                        pass
-                _LIVE_STATUS_READERS["cache_locked_compaction"] = engine.status
-                cache_locked_status = engine.status()
+                if registration is None or registration is False:
+                    engine.close()
+                    cache_locked_status["reason"] = "host_context_engine_rejected"
+                else:
+                    on_unload = getattr(ctx, "on_unload", None)
+                    if callable(on_unload):
+                        try:
+                            on_unload(engine.close)
+                        except Exception:  # noqa: BLE001 -- unload callback is optional
+                            pass
+                    _LIVE_STATUS_READERS["cache_locked_compaction"] = engine.status
+                    cache_locked_status = engine.status()
     _RUNTIME_STATUS["cache_locked_compaction"] = cache_locked_status
 
     session_search_choice_confidence = _config_float(
