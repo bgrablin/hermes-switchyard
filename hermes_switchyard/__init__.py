@@ -1764,6 +1764,12 @@ def register(ctx):
                 )
                 ctx.register_hook("post_tool_call", verifier.post_tool_call)
                 ctx.register_middleware("tool_execution", verifier.tool_execution)
+                on_unload = getattr(ctx, "on_unload", None)
+                if callable(on_unload):
+                    try:
+                        on_unload(verifier.close)
+                    except Exception:  # noqa: BLE001 -- unload callback is optional
+                        pass
                 _LIVE_STATUS_READERS["speculative_verification"] = verifier.status
                 verification_status = verifier.status()
             else:

@@ -37,6 +37,7 @@ class _Context:
         self.tools: dict[str, dict] = {}
         self.prompt_sections: list[str] = []
         self.delegation_providers: list = []
+        self.unload_callbacks: list = []
 
     def get_config(self, key, default=None):
         return self.config.get(key, default)
@@ -62,6 +63,9 @@ class _Context:
 
     def register_delegation_provider(self, provider):
         self.delegation_providers.append(provider)
+
+    def on_unload(self, callback):
+        self.unload_callbacks.append(callback)
 
 
 def _register(config=None, platform="linux"):
@@ -202,6 +206,8 @@ class CleanInstallRegistrationTests(unittest.TestCase):
             self.assertEqual(status["cache_misses"], 1)
             ctx.config["public_or_sanitized_data_ack"] = False
             self.assertFalse(hermes_switchyard._runtime_status_value("speculative_verification")["enabled"])
+            self.assertEqual(len(ctx.unload_callbacks), 1)
+            ctx.unload_callbacks[0]()
 
     def test_skill_routing_opt_in_registers_its_hooks(self):
         context = _register({"automatic_skill_recommendation": True})

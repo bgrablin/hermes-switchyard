@@ -2,7 +2,6 @@
 
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -45,10 +44,10 @@ class VerificationTests(unittest.TestCase):
         self.enterContext(mock.patch.object(spec, "redact_for_jev", side_effect=lambda text: (text, None)))
         self.enterContext(mock.patch.dict(os.environ, {ENV_KEY: "normal", AMBIENT_KEY: "fixture"}))
 
-    def create(self, *raw, cwd=None):
+    def create(self, *raw):
         verifier = spec.SpeculativeVerifier(
             self.factory, root=self.root, recipes=spec.parse_recipes(list(raw) or [self.recipe], self.root),
-            enabled=lambda: self.allowed, cwd_provider=(lambda: cwd or self.root),
+            enabled=lambda: self.allowed,
         )
         self.addCleanup(verifier.close)
         return verifier
@@ -65,10 +64,10 @@ class VerificationTests(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "worker did not finish")
             threading.Event().wait(0.005)
 
-    def terminal(self, verifier, **kwargs):
-        args = {"command": "  python   check.py  ", **kwargs}
+    def terminal(self, verifier, session_id="s1", **kwargs):
+        args = {"command": f"  {COMMAND}  ", "workdir": str(self.root), **kwargs}
         downstream = mock.Mock(return_value="native")
-        result = verifier.tool_execution("terminal", args, downstream)
+        result = verifier.tool_execution("terminal", args, downstream, session_id=session_id)
         if result == "native":
             downstream.assert_called_once_with(args)
         else:
@@ -91,9 +90,19 @@ class VerificationTests(unittest.TestCase):
         ):
             with self.subTest(changes=changes):
                 self.assertEqual(spec.parse_recipes([{**self.recipe, **changes}], self.root), ())
-        duplicates = [self.recipe, {**self.recipe, "id": "other", "command": " python  check.py "},
+        duplicates = [self.recipe, {**self.recipe, "id": "other", "command": f" {COMMAND} "},
                       {**self.recipe, "command": "different"}]
         self.assertEqual(len(spec.parse_recipes(duplicates, self.root)), 1)
+        # Preserve inner whitespace (distinct quoted args do not collide).
+        spaced = [
+            {**self.recipe, "id": "one", "command": "python check.py 'a  b'"},
+            {**self.recipe, "id": "two", "command": "python check.py 'a b'"},
+        ]
+        self.assertEqual(len(spec.parse_recipes(spaced, self.root)), 2)
+        # Consecutive ** patterns are bounded and fail closed if traversal budget is exhausted.
+        self.assertEqual(len(spec.parse_recipes([{**self.recipe, "inputs": ["**/**/**/sample.txt"]}], self.root)), 1)
+        with mock.patch.object(spec, "MAX_TRAVERSAL_VISITS", 1):
+            self.assertEqual(spec.parse_recipes([{**self.recipe, "inputs": ["**/*.txt"]}], self.root), ())
         many = [{**self.recipe, "id": f"check-{i}", "command": f"check {i}", "timeout_seconds": 100}
                 for i in range(25)]
         recipes = spec.parse_recipes(many, self.root)
@@ -119,11 +128,10 @@ class VerificationTests(unittest.TestCase):
 
     def test_cached_result_binds_to_copied_bytes_and_environment(self):
         verifier = self.create()
-        real_run = subprocess.run
+        real_run = spec._run_bounded
 
         def run(argv, **kwargs):
             self.assertEqual(argv, tuple(self.recipe["argv"]))
-            self.assertIs(kwargs["shell"], False)
             self.assertNotIn(AMBIENT_KEY, kwargs["env"])
             self.assertTrue(kwargs["cwd"].parent.name.startswith("switchyard-spec-"))
             if os.name == "posix":
@@ -131,7 +139,7 @@ class VerificationTests(unittest.TestCase):
             self.input.write_text("two", encoding="utf-8")
             return real_run(argv, **kwargs)
 
-        with mock.patch.object(spec.subprocess, "run", side_effect=run) as runner:
+        with mock.patch.object(spec, "_run_bounded", side_effect=run) as runner:
             self.edit(verifier)
             self.wait(verifier)
             runner.assert_called_once()
@@ -145,14 +153,17 @@ class VerificationTests(unittest.TestCase):
         self.assertFalse((self.root / "run-marker").exists())
         self.assertEqual(self.terminal(verifier), "native")
         self.input.write_text("one", encoding="utf-8")
-        self.assertEqual(json.loads(self.terminal(verifier, workdir=str(self.root))),
-                         {"output": "one normal\n", "exit_code": 3})
+        self.assertEqual(json.loads(self.terminal(verifier)), {"output": "one normal\n", "exit_code": 3})
         with mock.patch.dict(os.environ, {ENV_KEY: "different"}):
             self.assertEqual(self.terminal(verifier), "native")
         with mock.patch.dict(os.environ, {AMBIENT_KEY: "different"}):
             self.assertNotEqual(self.terminal(verifier), "native")
-        for args in ({"background": True}, {"pty": True}, {"timeout": 1}, {"workdir": str(self.root.parent)}):
+        for args in (
+            {"background": True}, {"pty": True}, {"timeout": 1},
+            {"workdir": None}, {"workdir": "."}, {"workdir": str(self.root.parent)},
+        ):
             self.assertEqual(self.terminal(verifier, **args), "native")
+        self.assertEqual(self.terminal(verifier, session_id="s-other", command="python  check.py"), "native")
         with mock.patch.object(spec.time, "monotonic", return_value=time.monotonic() + 181):
             self.assertEqual(self.terminal(verifier), "native")
         self.assertEqual(verifier.status()["stale_misses"], 2)
@@ -167,9 +178,9 @@ class VerificationTests(unittest.TestCase):
             entered.set()
             if not release.wait(5):
                 raise TimeoutError("test did not release the worker")
-            return subprocess.CompletedProcess(args, 0, "done", "")
+            return 0, "done"
 
-        with mock.patch.object(spec.subprocess, "run", side_effect=run):
+        with mock.patch.object(spec, "_run_bounded", side_effect=run):
             self.edit(verifier)
             self.assertTrue(entered.wait(5))
             try:
@@ -244,20 +255,53 @@ class VerificationTests(unittest.TestCase):
             for i, (affected, score) in enumerate(candidates)
             for name, key, value in (("affected", "noul", affected), ("acceptance", "score", score))
         }}
-        with mock.patch.object(spec.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+        with mock.patch.object(spec, "_run_bounded", return_value=(0, "")) as run:
             self.edit(verifier, tool_name="patch", args={"file_path": "sample.txt"}, result="Patched sample.txt")
             self.wait(verifier)
         self.assertEqual([call.args[0][1] for call in run.call_args_list], ["2", "3"])
 
-    def test_unscreened_recipe_description_and_mismatched_default_cwd_fail_closed(self):
+    def test_screened_descriptions_mode_bits_output_cap_dirty_session_and_win311_junction(self):
         flagged = self.create({**self.recipe, "description": "Proprietary internal check"})
         self.edit(flagged)
         self.wait(flagged)
         self.factory.assert_not_called()
 
-        verifier = self.create(cwd=self.root.parent)
-        with mock.patch.object(spec.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", "")):
+        # Execute mode bits are preserved in snapshots and invalidate cache on chmod.
+        helper = self.root / "helper.py"
+        helper.write_text("print('exec-ok')\n", encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(helper, 0o755)
+            mode_recipe = {
+                **self.recipe,
+                "inputs": ["helper.py", "sample.txt"],
+                "argv": [sys.executable, "-c", "import os; print(os.access('helper.py', os.X_OK))"],
+            }
+            verifier = self.create(mode_recipe)
             self.edit(verifier)
             self.wait(verifier)
-        self.assertEqual(self.terminal(verifier), "native")
-        self.assertEqual(json.loads(self.terminal(verifier, workdir=str(self.root)))["output"], "ok")
+            self.assertEqual(json.loads(self.terminal(verifier))["output"].strip(), "True")
+            os.chmod(helper, 0o644)
+            self.assertEqual(self.terminal(verifier), "native")
+
+        # Non-recipe terminal call taints that session's persistent env without blocking other sessions.
+        verifier = self.create()
+        self.edit(verifier)
+        self.wait(verifier)
+        self.assertEqual(self.terminal(verifier, session_id="s-dirty", command="export SWITCHYARD_TEST_MODE=two"), "native")
+        self.assertEqual(self.terminal(verifier, session_id="s-dirty"), "native")
+        self.assertEqual(json.loads(self.terminal(verifier, session_id="s-clean"))["exit_code"], 3)
+
+        # Oversized subprocess output aborts without caching.
+        noisy = self.create({**self.recipe, "argv": [sys.executable, "-c", "print('x' * 4096)"]})
+        with mock.patch.object(spec, "MAX_OUTPUT_BYTES", 512):
+            self.edit(noisy)
+            self.wait(noisy)
+        self.assertEqual(noisy.status()["runs_failed"], 1)
+        self.assertEqual(self.terminal(noisy), "native")
+
+        # Python 3.11 Windows reparse-point fallback detects junctions when Path.is_junction is absent.
+        fake_path = mock.Mock(spec=["is_symlink"])
+        fake_path.is_symlink.return_value = False
+        fake_stat = mock.Mock(st_file_attributes=0x400)
+        with mock.patch.object(spec.os, "name", "nt"), mock.patch.object(spec.os, "lstat", return_value=fake_stat):
+            self.assertTrue(spec._is_link_or_junction(fake_path))

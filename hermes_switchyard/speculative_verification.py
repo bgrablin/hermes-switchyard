@@ -29,16 +29,40 @@ from .reasoning_effort_adapter import _effort_scan_reason
 
 MAX_RECIPES = 24
 MAX_INPUT_FILES = 512
+MAX_TRAVERSAL_VISITS = 4_096
 MAX_INPUT_BYTES = 16_000_000
 MAX_OUTPUT_CHARS = 100_000
+MAX_OUTPUT_BYTES = MAX_OUTPUT_CHARS * 4
 MAX_RUNS_PER_EDIT = 2
 MAX_ENTRIES = 32
+MAX_DIRTY_SESSIONS = 256
 TTL_SECONDS = 180.0
 _SKIP = {".git", "__pycache__"}
 _ERRORS = {"error", "failed", "blocked", "interrupted"}
 _PRIVATE_ENV = {"HOME", "TMPDIR", "TEMP", "TMP"}
 _PROVIDER_KEYS = {"OPENROUTER_API_KEY", "TYPESAFE_API_KEY"}
-_is_junction = getattr(Path, "is_junction", lambda _: False)
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if os.name != "nt":
+        return False
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        return bool(is_junction())
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    attrs = getattr(st, "st_file_attributes", None)
+    if attrs is not None:
+        return bool(attrs & reparse_attr)
+    reparse_tag = getattr(st, "st_reparse_tag", None)
+    if reparse_tag is not None:
+        return bool(reparse_tag)
+    return True
 
 
 @dataclass(frozen=True)
@@ -59,7 +83,7 @@ def _text(value: Any, limit: int = sys.maxsize) -> bool:
 
 def _paths_without_links(path: Path) -> bool:
     return ".." not in path.parts and not any(
-        p.is_symlink() or _is_junction(p) for p in (path, *path.parents)
+        _is_link_or_junction(p) for p in (path, *path.parents)
     )
 
 
@@ -89,8 +113,8 @@ def parse_recipes(raw: Any, root: str | Path) -> tuple[Recipe, ...]:
         if (not _text(key, 64) or re.fullmatch(r"[A-Za-z0-9._-]+", key) is None or key in ids
                 or not _text(version, 64) or not _text(description, 200) or not _text(command)):
             continue
-        command = " ".join(command.split())
-        if command in commands:
+        command = command.strip()
+        if "\n" in command or "\r" in command or command in commands:
             continue
         argv, inputs, env_keys = item.get("argv"), item.get("inputs"), item.get("env_keys", [])
         if not _strings(argv) or not argv or not _strings(inputs) or not inputs or not _strings(env_keys):
@@ -124,14 +148,26 @@ def parse_recipes(raw: Any, root: str | Path) -> tuple[Recipe, ...]:
     return tuple(recipes)
 
 
-def _matches(path: Path, parts: tuple[str, ...]) -> Iterator[Path]:
+def _matches(
+    path: Path,
+    parts: tuple[str, ...],
+    visited: set[tuple[Path, tuple[str, ...]]],
+    budget: list[int],
+) -> Iterator[Path]:
     if path.name in _SKIP:
         return
+    state = (path, parts)
+    if state in visited:
+        return
+    visited.add(state)
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ValueError("traversal budget exceeded")
     try:
         mode = path.lstat().st_mode
     except FileNotFoundError:
         return
-    if stat.S_ISLNK(mode) or (os.name == "nt" and _is_junction(path)):
+    if stat.S_ISLNK(mode) or _is_link_or_junction(path):
         raise ValueError("symlink input")
     if not parts:
         if stat.S_ISREG(mode):
@@ -139,22 +175,29 @@ def _matches(path: Path, parts: tuple[str, ...]) -> Iterator[Path]:
         return
     pattern, rest = parts[0], parts[1:]
     if pattern == "**":
-        yield from _matches(path, rest)
+        yield from _matches(path, rest, visited, budget)
     if not stat.S_ISDIR(mode):
         return
     if any(char in pattern for char in "*?["):
         tail = parts if pattern == "**" else rest
         for child in path.iterdir():
             if fnmatch(child.name, pattern):
-                yield from _matches(child, tail)
+                yield from _matches(child, tail, visited, budget)
     else:
-        yield from _matches(path / pattern, rest)
+        yield from _matches(path / pattern, rest, visited, budget)
+
+
+def _collapse_glob_parts(pattern: str) -> tuple[str, ...]:
+    raw = Path(pattern).parts
+    return tuple(part for i, part in enumerate(raw) if not (part == "**" and i > 0 and raw[i - 1] == "**"))
 
 
 def _input_paths(root: Path, patterns: list[str] | tuple[str, ...]) -> set[Path]:
-    paths = set()
+    paths: set[Path] = set()
+    visited: set[tuple[Path, tuple[str, ...]]] = set()
+    budget = [MAX_TRAVERSAL_VISITS]
     for pattern in patterns:
-        for path in _matches(root, Path(pattern).parts):
+        for path in _matches(root, _collapse_glob_parts(pattern), visited, budget):
             paths.add(path)
             if len(paths) > MAX_INPUT_FILES:
                 raise ValueError("too many verification inputs")
@@ -203,11 +246,14 @@ def _snapshot_inputs(root: Path, recipe: Recipe, destination: Path | None = None
                     or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
                 return None
             remaining -= len(data)
+            exec_bits = stat.S_IMODE(before.st_mode) & 0o111 if os.name == "posix" else 0
             if destination is not None:
                 target = destination / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
-            manifest.append((relative.as_posix(), hashlib.sha256(data).hexdigest()))
+                if os.name == "posix":
+                    os.chmod(target, 0o700 if exec_bits else 0o600)
+            manifest.append((relative.as_posix(), hashlib.sha256(data).hexdigest(), exec_bits))
         return _digest(manifest)
     except (OSError, ValueError, RecursionError):
         return None
@@ -243,14 +289,77 @@ def _clean_text(text: str) -> bool:
     return _effort_scan_reason(text) is None and redact_for_jev(text) == (text, None)
 
 
+def _run_bounded(
+    argv: tuple[str, ...],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+) -> tuple[int, str] | None:
+    """Execute ``argv`` with ``shell=False`` and a hard memory cap on combined output."""
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        shell=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    chunks: list[bytes] = []
+    overflow = False
+
+    def _drain() -> None:
+        nonlocal overflow
+        total = 0
+        pipe = proc.stdout
+        if pipe is None:
+            return
+        try:
+            while chunk := pipe.read(8192):
+                total += len(chunk)
+                if total > MAX_OUTPUT_BYTES:
+                    overflow = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    return
+                chunks.append(chunk)
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        reader.join(timeout=1.0)
+        return None
+    reader.join(timeout=1.0)
+    if overflow or reader.is_alive():
+        return None
+    return returncode, b"".join(chunks).decode("utf-8", errors="replace")[:MAX_OUTPUT_CHARS]
+
+
+def _session_key(kwargs: Mapping[str, Any]) -> str:
+    for key in ("session_id", "task_id"):
+        value = kwargs.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 class SpeculativeVerifier:
     def __init__(self, client_factory: Callable[[], Any], *, root: Path, recipes: tuple[Recipe, ...],
-                 enabled: Callable[[], bool], deadline_seconds: float = 0.8,
-                 cwd_provider: Callable[[], Path] = Path.cwd) -> None:
+                 enabled: Callable[[], bool], deadline_seconds: float = 0.8) -> None:
         self._client = client_factory
         self._enabled = enabled
         self._root = root
-        self._cwd = cwd_provider
         self._recipes = {recipe.command: recipe for recipe in recipes}
         self._deadline = min(2.0, max(0.1, deadline_seconds))
         self._service = AsyncDecisionService(max_workers=1, max_pending=4, max_entries=MAX_ENTRIES,
@@ -258,6 +367,7 @@ class SpeculativeVerifier:
         self._lock = threading.Lock()
         self._closed = False
         self._cache: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
+        self._dirty_sessions: OrderedDict[str, None] = OrderedDict()
         self._counts = dict.fromkeys((
             "edits_seen", "jev_calls", "jev_errors", "runs_completed", "runs_failed",
             "cache_hits", "cache_misses", "stale_misses",
@@ -359,10 +469,11 @@ class SpeculativeVerifier:
                     raise ValueError("verification inputs unavailable")
                 if not self.enabled():
                     return
-                run = subprocess.run(recipe.argv, cwd=snapshot, env=env, shell=False, capture_output=True,
-                                     text=True, timeout=recipe.timeout_seconds, check=False)
-                output = (run.stdout + run.stderr)[:MAX_OUTPUT_CHARS]
-            result = json.dumps({"output": output, "exit_code": run.returncode}, ensure_ascii=False)
+                outcome = _run_bounded(recipe.argv, cwd=snapshot, env=env, timeout=recipe.timeout_seconds)
+                if outcome is None:
+                    raise ValueError("verification exceeded timeout or output cap")
+                returncode, output = outcome
+            result = json.dumps({"output": output, "exit_code": returncode}, ensure_ascii=False)
             if self.enabled():
                 with self._lock:
                     if not self._closed:
@@ -375,33 +486,45 @@ class SpeculativeVerifier:
         except Exception:  # noqa: BLE001 -- failed speculation leaves normal tool dispatch intact
             self._count("runs_failed")
 
-    def tool_execution(self, tool_name="", args=None, next_call=None, **_kwargs) -> Any:
-        try:
-            if tool_name == "terminal" and self.enabled() and isinstance(args, Mapping):
-                if (result := self._lookup(args)) is not None:
-                    return result
-        except Exception:  # noqa: BLE001 -- fail open without catching downstream exceptions
-            pass
+    def _mark_dirty(self, session: str) -> None:
+        with self._lock:
+            self._dirty_sessions[session] = None
+            self._dirty_sessions.move_to_end(session)
+            while len(self._dirty_sessions) > MAX_DIRTY_SESSIONS:
+                self._dirty_sessions.popitem(last=False)
+
+    def tool_execution(self, tool_name="", args=None, next_call=None, **kwargs) -> Any:
+        if tool_name == "terminal":
+            session = _session_key(kwargs)
+            raw_command = args.get("command") if isinstance(args, Mapping) else None
+            command = raw_command.strip() if isinstance(raw_command, str) else ""
+            try:
+                if self.enabled() and isinstance(args, Mapping):
+                    if (result := self._lookup(args, command, session)) is not None:
+                        return result
+            except Exception:  # noqa: BLE001 -- fail open without catching downstream exceptions
+                pass
+            if command not in self._recipes:
+                self._mark_dirty(session)
         return next_call(args)
 
-    def _lookup(self, args: Mapping) -> str | None:
+    def _lookup(self, args: Mapping, command: str, session: str) -> str | None:
         if args.get("timeout") is not None or any(
             args.get(key) for key in ("background", "pty", "notify", "notify_on_complete")
         ):
             return None
         workdir = args.get("workdir")
-        if workdir in (None, ""):
-            if self._cwd().resolve(strict=True) != self._root:
-                return None
-        else:
-            if not isinstance(workdir, str):
-                return None
-            target = self._root / Path(workdir)
-            if not _paths_without_links(target) or target.resolve(strict=True) != self._root:
-                return None
-        recipe = self._recipes.get(" ".join(str(args.get("command") or "").split()))
+        if not isinstance(workdir, str) or not workdir.strip():
+            return None
+        target = Path(workdir)
+        if not target.is_absolute() or not _paths_without_links(target) or target.resolve(strict=True) != self._root:
+            return None
+        recipe = self._recipes.get(command)
         if recipe is None:
             return None
+        with self._lock:
+            if session in self._dirty_sessions:
+                return None
         identity = _workspace_digest(self._root, recipe, *_execution_env(recipe))
         if not self.enabled():
             return None
@@ -411,7 +534,7 @@ class SpeculativeVerifier:
             if result is not None and result[0] > now:
                 self._counts["cache_hits"] += 1
                 return result[1]
-            stale = any(command == recipe.command and expires > now
-                        for (command, _), (expires, _) in self._cache.items())
+            stale = any(cmd == recipe.command and expires > now
+                        for (cmd, _), (expires, _) in self._cache.items())
             self._counts["stale_misses" if stale else "cache_misses"] += 1
         return None
