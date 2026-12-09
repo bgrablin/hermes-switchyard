@@ -197,7 +197,7 @@ python3 evaluation/benchmark/phase4_ab.py --suite speculative --live --public-sy
 
 ## Phase 5 & real-Hermes v1.0.0 contract live A/B results
 
-On December 9, 2026, Switchyard ran **152 additional live whole-turn Hermes Agent v1.0.0 turns** across `evaluation/benchmark/phase5_ab.py`, `evaluation/benchmark/phase4_ab.py`, and `evaluation/benchmark/native_ab.py` (`0` turn errors, `100%` complete token/cache usage, provider `nous` / model `openai/gpt-6.2-sol`, `reasoning_effort: high`, Jev via OpenRouter `typesafe/jev-1.13`). These measurements tested the hardened real-Hermes `v1.0.0` contracts (double-underscore `mcp__<server>__<tool>` names, native `data.web` search envelopes, V4A `patch` edits, omitted `workdir` resolution, Hermes `finalize_foreground_result`, `expose_operations_skill: false`, heterogeneous `delegate_task` tiers, post-turn predictive skill staging, and cache-phase-locked compaction) and established which features earn **on by default** promotion.
+On December 9, 2026, Switchyard ran **215 additional live whole-turn Hermes Agent v1.0.0 turns** — **91 Phase 5 turns** across `evaluation/benchmark/phase5_ab.py` (`27` `skill-staging`, `20` `cache-compaction`, `32` `projection-real` across two `16`-turn runs, and `12` `speculative-v4a`) plus **124 `fcb5145` re-measurement turns** across `evaluation/benchmark/native_ab.py` and `evaluation/benchmark/phase4_ab.py` (`44` `scaled-247`, `38` `large-72`, `6` heterogeneous 4B parent turns + `18` subagents, `24` hardened 4A projection, and `12` hardened 4C speculative) — with `0` turn errors and `100%` complete token/cache usage (provider `nous` / model `openai/gpt-6.2-sol`, `reasoning_effort: high`, Jev via OpenRouter `typesafe/jev-1.13`). These measurements tested the hardened real-Hermes `v1.0.0` contracts (double-underscore `mcp__<server>__<tool>` names, native `data.web` search envelopes, V4A `patch` edits, omitted `workdir` resolution, Hermes `finalize_foreground_result`, `expose_operations_skill: false`, heterogeneous `delegate_task` tiers, post-turn predictive skill staging, and cache-phase-locked compaction) and established which features earn **on by default** promotion.
 
 ### Phase 5A: Predictive skill staging (`skill-staging`, 27 turns across 9 multi-turn `large-72` sessions)
 
@@ -233,7 +233,7 @@ Four 2-turn sessions per arm called benchmark-registered Hermes `v1.0.0` MCP-nam
 | Run 2 — `stock` | 12/13 (92.3%) | 162,321 / 18,579.5 | 57.6 s / 6,097.5 ms | 0 / 0 B / 0 | 0 / 0 |
 | Run 2 — **`switchyard-projection`** | **13/13 (100%)** | **81,936 (−49.5%) / 9,349.0 (−49.7%)** | **49.7 s (−13.6%) / 5,620.0 ms (−7.8%)** | **4/5 (`3/3` GitHub, `1/2` Docs) / 122,180 B / 4** | **4 / 0** |
 
-In Run 2, `mcp__github__list_issues` projected `3/3` calls (`122,409 → 13,699` chars, **−88.8%** payload bytes), `mcp__docs__search_docs` projected `1/2` calls (`12,426` bytes saved), `4` Jev calls covered `5` eligible tool calls (`0` errors, verifying P2 single-flight memoization on `gh-multi`), `4/4` private local full-result archives were verified on disk, and `0` bytes of tool arguments or tool results left the host. *(Hardened Phase 4A `github_list_issues` re-verification at `fcb5145` similarly cut tokens **−42.2%**, `141,762 → 81,892`, with tied `10/10` recall.)*
+In Run 2, `mcp__github__list_issues` projected `3/3` calls (`122,409 → 13,699` chars, **−88.8%** payload bytes), `mcp__docs__search_docs` projected `1/2` calls (`12,426` bytes saved), `4` Jev calls covered `5` eligible tool calls (`0` errors, verifying P2 single-flight memoization on `gh-multi`), `4/4` private local full-result archives were verified on disk, and `0` bytes of tool arguments or tool results left the host. *(Hardened Phase 4A `github_list_issues` re-verification at `fcb5145`, 24 turns across 3 arms, similarly cut tokens **−42.2%**, `141,762 → 81,892`, with tied `10/10` recall.)*
 
 ### Phase 5C: Speculative verification with V4A `patch`, omitted `workdir`, and Hermes finalizer (`speculative-v4a`, 12 turns)
 
@@ -247,7 +247,7 @@ Three isolated 2-turn sessions per arm fixed `calc.py` with V4A `patch`, also ed
 | Total tokens (sum / median) | 102,798 / 16,399.0 | **98,301 (−4.4%) / 16,381.0** | −4.4% |
 | `calc_pass_rate` / fact recall | 100% / 3/3 | **100% / 3/3** | Tied |
 
-*(Hardened Phase 4C `speculative` re-verification at `fcb5145` also achieved `3/3 (100%)` hits, cutting `terminal` median `2,596 → 8.0 ms` (−99.7%), all-turn median wall time `8,168 → 5,973 ms` (−26.9%), and total wall time `47.5 → 41.2 s` (−13.3%).)*
+*(Hardened Phase 4C `speculative` re-verification at `fcb5145`, 12 turns across 2 arms, also achieved `3/3 (100%)` hits, cutting `terminal` median `2,596 → 8.0 ms` (−99.7%), all-turn median wall time `8,168 → 5,973 ms` (−26.9%), and total wall time `47.5 → 41.2 s` (−13.3%).)*
 
 ### Post-`expose_operations_skill: false` & heterogeneous Phase 4B re-measurements (`fcb5145`)
 

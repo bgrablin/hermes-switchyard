@@ -253,7 +253,7 @@ For text fields, `jev_computer_use` uses only values the caller supplies in `tex
 
 ## Privacy requirements
 
-`public_or_sanitized_data_ack` and `automatic_skill_public_or_sanitized_data_ack` are on after install, so default-on features and explicit tools work without extra flags. To refuse a single explicit tool call, the caller passes `false`. To stop all hosted Jev calls globally, set both `public_or_sanitized_data_ack` and `automatic_skill_public_or_sanitized_data_ack` to `false` (or switch `automatic_skill_routing_mode` to `local_only` and disable `predictive_field_projection`).
+`public_or_sanitized_data_ack` and `automatic_skill_public_or_sanitized_data_ack` are on after install, so default-on features and explicit tools work without extra flags. To refuse a single explicit tool call, the caller passes `false`. To stop all hosted Jev calls globally, set both `public_or_sanitized_data_ack` and `automatic_skill_public_or_sanitized_data_ack` to `false`.
 
 This flag is your attestation, not a scanner. It doesn't redact anything, doesn't act as DLP, and doesn't override any other control. Hermes owns data classification.
 
