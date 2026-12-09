@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import email.utils
-import hashlib
 import hmac
 import http.client
 import inspect
@@ -432,10 +431,23 @@ _SSL_CONTEXT: tuple[tuple[Any, ...], ssl.SSLContext] | None = None
 _SSL_CONTEXT_TYPES = (
     (ssl.SSLContext, ssl._SSLContext) if hasattr(ssl, "_SSLContext") else (ssl.SSLContext,)
 )
-_POOL_KEY_SALT = os.urandom(32)
 _POOL_LOCK = threading.Lock()
 _POOL_CONNECTION_CLASS: Any = None
 _IDLE_CONNECTIONS: dict[tuple[Any, ...], list[tuple[Any, float]]] = {}
+_POOL_CREDENTIAL_SLOTS: list[str] = []
+_MAX_POOL_CREDENTIAL_SLOTS = 64
+
+
+def _credential_slot(api_key: str) -> int | None:
+    """Map an API key to a bounded process-local slot index without hashing or exposing it."""
+    with _POOL_LOCK:
+        for index, existing in enumerate(_POOL_CREDENTIAL_SLOTS):
+            if hmac.compare_digest(existing, api_key):
+                return index
+        if len(_POOL_CREDENTIAL_SLOTS) >= _MAX_POOL_CREDENTIAL_SLOTS:
+            return None
+        _POOL_CREDENTIAL_SLOTS.append(api_key)
+        return len(_POOL_CREDENTIAL_SLOTS) - 1
 
 
 def _is_verifying_ssl_context(value: Any) -> bool:
@@ -547,6 +559,7 @@ def close_idle_connections() -> None:
     with _POOL_LOCK:
         stale = [item for idle in _IDLE_CONNECTIONS.values() for item, _ in idle]
         _IDLE_CONNECTIONS.clear()
+        _POOL_CREDENTIAL_SLOTS.clear()
     with _SSL_LOCK:
         _SSL_CONTEXT = None
     _close_quietly(stale)
@@ -709,12 +722,13 @@ class DecisionClient:
         self.max_connection_idle_seconds = float(max_connection_idle_seconds)
         self.transport = transport
         self._url = urllib.parse.urlsplit(endpoint)
-        # Instances of one route share idle keep-alive sockets; the route key uses a
-        # per-process keyed MAC so raw credentials are never stored in the shared pool dict.
+        # Instances of one route share idle keep-alive sockets via a bounded process-local
+        # slot index so raw credentials are never stored in the shared pool dict.
+        credential_slot = _credential_slot(api_key)
         self._pool_key = (
             self._url.hostname,
             self._url.port,
-            hmac.digest(_POOL_KEY_SALT, api_key.encode("utf-8"), "sha256"),
+            credential_slot if credential_slot is not None else id(self),
         )
         # The connection in use by the current request; idle ones live in the pool.
         self._connection: http.client.HTTPSConnection | None = None
