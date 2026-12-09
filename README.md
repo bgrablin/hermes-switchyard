@@ -223,7 +223,7 @@ speculative_verification_recipes:
     inputs: ["src/**/*.py", "tests/**/*.py"]
 ```
 
-Use the configured root as the terminal working directory. Jev receives the edited relative path and the recipe IDs and descriptions. Use public or sanitized names and descriptions because the local path checks are not DLP. A terminal cache miss uses normal Hermes dispatch immediately without waiting for background work.
+A matching foreground terminal call reuses a completed result only when its `workdir` (or the process working directory when `workdir` is omitted) resolves to the configured root and the declared inputs and execution identity still match byte-for-byte. Jev receives the edited relative path and screened recipe IDs and descriptions; use public or sanitized names and descriptions because local screening is not DLP. A terminal cache miss uses normal Hermes dispatch immediately without waiting for background work.
 
 ## Automatic skill recommendations
 

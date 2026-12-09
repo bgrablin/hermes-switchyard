@@ -45,10 +45,10 @@ class VerificationTests(unittest.TestCase):
         self.enterContext(mock.patch.object(spec, "redact_for_jev", side_effect=lambda text: (text, None)))
         self.enterContext(mock.patch.dict(os.environ, {ENV_KEY: "normal", AMBIENT_KEY: "fixture"}))
 
-    def create(self, *raw):
+    def create(self, *raw, cwd=None):
         verifier = spec.SpeculativeVerifier(
             self.factory, root=self.root, recipes=spec.parse_recipes(list(raw) or [self.recipe], self.root),
-            enabled=lambda: self.allowed,
+            enabled=lambda: self.allowed, cwd_provider=(lambda: cwd or self.root),
         )
         self.addCleanup(verifier.close)
         return verifier
@@ -245,6 +245,19 @@ class VerificationTests(unittest.TestCase):
             for name, key, value in (("affected", "noul", affected), ("acceptance", "score", score))
         }}
         with mock.patch.object(spec.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
-            self.edit(verifier, tool_name="patch", args={"file_path": "sample.txt"})
+            self.edit(verifier, tool_name="patch", args={"file_path": "sample.txt"}, result="Patched sample.txt")
             self.wait(verifier)
         self.assertEqual([call.args[0][1] for call in run.call_args_list], ["2", "3"])
+
+    def test_unscreened_recipe_description_and_mismatched_default_cwd_fail_closed(self):
+        flagged = self.create({**self.recipe, "description": "Proprietary internal check"})
+        self.edit(flagged)
+        self.wait(flagged)
+        self.factory.assert_not_called()
+
+        verifier = self.create(cwd=self.root.parent)
+        with mock.patch.object(spec.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", "")):
+            self.edit(verifier)
+            self.wait(verifier)
+        self.assertEqual(self.terminal(verifier), "native")
+        self.assertEqual(json.loads(self.terminal(verifier, workdir=str(self.root)))["output"], "ok")

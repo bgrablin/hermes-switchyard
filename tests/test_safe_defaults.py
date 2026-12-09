@@ -193,7 +193,10 @@ class CleanInstallRegistrationTests(unittest.TestCase):
             self.assertEqual(ctx.hooks, ["post_tool_call"])
             self.assertEqual(ctx.middleware, ["tool_execution"])
             callback = ctx.middleware_callbacks["tool_execution"]
-            self.assertEqual(callback("terminal", {"command": "python check.py"}, lambda _: "native"), "native")
+            self.assertEqual(
+                callback("terminal", {"command": "python check.py", "workdir": str(root)}, lambda _: "native"),
+                "native",
+            )
             status = hermes_switchyard._runtime_status_value("speculative_verification")
             self.assertTrue(status["enabled"])
             self.assertEqual(status["cache_misses"], 1)

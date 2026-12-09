@@ -239,12 +239,18 @@ def _workspace_digest(root: Path, recipe: Recipe, env: dict[str, str], env_diges
     return _digest((recipe.id, recipe.version, recipe.argv, env_digest, interpreter, inputs))
 
 
+def _clean_text(text: str) -> bool:
+    return _effort_scan_reason(text) is None and redact_for_jev(text) == (text, None)
+
+
 class SpeculativeVerifier:
     def __init__(self, client_factory: Callable[[], Any], *, root: Path, recipes: tuple[Recipe, ...],
-                 enabled: Callable[[], bool], deadline_seconds: float = 0.8) -> None:
+                 enabled: Callable[[], bool], deadline_seconds: float = 0.8,
+                 cwd_provider: Callable[[], Path] = Path.cwd) -> None:
         self._client = client_factory
         self._enabled = enabled
         self._root = root
+        self._cwd = cwd_provider
         self._recipes = {recipe.command: recipe for recipe in recipes}
         self._deadline = min(2.0, max(0.1, deadline_seconds))
         self._service = AsyncDecisionService(max_workers=1, max_pending=4, max_entries=MAX_ENTRIES,
@@ -281,7 +287,10 @@ class SpeculativeVerifier:
                     or str(status).lower() in _ERRORS or not isinstance(args, Mapping)):
                 return
             if isinstance(result, str):
-                result = json.loads(result)
+                try:
+                    result = json.loads(result)
+                except ValueError:
+                    result = None
             if isinstance(result, Mapping) and (
                 any(result.get(key) for key in ("error", "errors", "error_type", "error_message", "isError"))
                 or result.get("ok") is False or result.get("success") is False
@@ -292,16 +301,18 @@ class SpeculativeVerifier:
             relative = path.relative_to(self._root).as_posix()
             if relative == "." or not _paths_without_links(path):
                 return
-            if _effort_scan_reason(relative) is None and redact_for_jev(relative) == (relative, None):
+            if _clean_text(relative):
                 self._count("edits_seen")
-                self._service.submit(object(), lambda: self._verify(relative))
+                self._service.submit(relative, lambda: self._verify(relative))
         except Exception:  # noqa: BLE001 -- observing an edit cannot affect its result
             return
 
     def _verify(self, relative: str) -> None:
         if not self.enabled():
             return
-        recipes = list(self._recipes.values())
+        recipes = [r for r in self._recipes.values() if _clean_text(r.id) and _clean_text(r.description)]
+        if not recipes:
+            return
         state = {"edited_paths": [relative], "recipes": [{"id": r.id, "description": r.description} for r in recipes]}
         questions = {}
         for i, recipe in enumerate(recipes):
@@ -379,8 +390,15 @@ class SpeculativeVerifier:
         ):
             return None
         workdir = args.get("workdir")
-        if workdir and (self._root / Path(workdir)).resolve(strict=True) != self._root:
-            return None
+        if workdir in (None, ""):
+            if self._cwd().resolve(strict=True) != self._root:
+                return None
+        else:
+            if not isinstance(workdir, str):
+                return None
+            target = self._root / Path(workdir)
+            if not _paths_without_links(target) or target.resolve(strict=True) != self._root:
+                return None
         recipe = self._recipes.get(" ".join(str(args.get("command") or "").split()))
         if recipe is None:
             return None
