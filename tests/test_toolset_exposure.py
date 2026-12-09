@@ -665,6 +665,8 @@ def _hermes_environment(home: Path) -> dict[str, str]:
         HERMES_HOME=str(home),
         HERMES_BUNDLED_PLUGINS=str(home / "bundled-plugins"),
         HERMES_ENABLE_PROJECT_PLUGINS="0",
+        HERMES_DISABLE_LAZY_INSTALLS="1",
+        HERMES_SKIP_UPDATE_CHECK="1",
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONUTF8="1",
         PYTHONIOENCODING="utf-8",

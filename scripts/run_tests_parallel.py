@@ -45,8 +45,11 @@ MODULE_WEIGHTS = {
     "test_two_stage_wiring": 40.0,
     "test_live_effort_replay": 30.0,
     "test_native_ab_harness": 30.0,
+    "test_reasoning_effort_hermes_integration": 25.0,
     "test_reasoning_effort_task_isolation": 25.0,
     "test_windows_installed_archive": 25.0,
+    "test_browser_use": 15.0,
+    "test_native_tool_invocation": 15.0,
     "test_release": 12.0,
 }
 
@@ -178,15 +181,23 @@ class Outcome:
         return self.returncode == 0 and not self.problems
 
 
-def collect(python: str, root: Path, scratch: Path) -> list[TestRef]:
+DEFAULT_SHARD_TIMEOUT_SECONDS = 900.0
+COLLECT_TIMEOUT_SECONDS = 120.0
+
+
+def collect(python: str, root: Path, scratch: Path, *, timeout: float = COLLECT_TIMEOUT_SECONDS) -> list[TestRef]:
     """Collect the suite in a child exactly as ``unittest discover -s tests`` would."""
     output = scratch / "collected.json"
     try:
         environment = _child_environment(os.environ, scratch / "collect")
-        completed = subprocess.run(
-            [python, "-c", COLLECT_CODE, START_DIR, str(output)],
-            cwd=root, env=environment, capture_output=True, encoding="utf-8", errors="replace",
-        )
+        try:
+            completed = subprocess.run(
+                [python, "-c", COLLECT_CODE, START_DIR, str(output)],
+                cwd=root, env=environment, capture_output=True, encoding="utf-8", errors="replace",
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RunnerError(f"test collection timed out after {timeout:.0f}s") from exc
     finally:
         shutil.rmtree(scratch / "collect", ignore_errors=True)
     if completed.returncode != 0 or not output.is_file():
@@ -347,6 +358,8 @@ def _child_environment(base: os._Environ | dict[str, str], temp: Path) -> dict[s
     environment = dict(base)
     for name in TEMP_VARIABLES:
         environment[name] = str(temp)
+    environment["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
+    environment["HERMES_SKIP_UPDATE_CHECK"] = "1"
     home = base.get("HERMES_HOME")
     if home:
         private = temp / "hermes-home"
@@ -471,7 +484,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="child processes to pack the suite into (default: one per worker)")
     parser.add_argument("-v", "--verbose", action="store_true", help="print every child's full output")
     parser.add_argument("--top-slow", type=int, default=10, metavar="N")
-    parser.add_argument("--timeout", type=float, default=1800.0, help="seconds allowed per shard")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_SHARD_TIMEOUT_SECONDS,
+                        help="seconds allowed per shard (default: 900)")
     parser.add_argument("--run-shard", type=Path, metavar="MANIFEST", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.run_shard is not None:
@@ -496,10 +510,14 @@ def main(argv: list[str] | None = None) -> int:
               f"packed {len(targets)} items into {len(shards)} shards on {args.workers} workers", flush=True)
         outcomes: list[Outcome] = []
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = [pool.submit(run_shard_process, shard, python, ROOT, scratch, args.timeout, args.workers)
-                       for shard in shards]
+            futures = {pool.submit(run_shard_process, shard, python, ROOT, scratch, args.timeout, args.workers): shard
+                       for shard in shards}
             for future in as_completed(futures):
-                outcome = future.result()
+                try:
+                    outcome = future.result()
+                except Exception as exc:  # noqa: BLE001 -- report as a failed shard, keep the summary
+                    outcome = Outcome(futures[future], None, "", f"[runner] {type(exc).__name__}: {exc}\n", 0.0)
+                    outcome.problems.append(f"runner error: {type(exc).__name__}: {exc}")
                 outcomes.append(outcome)
                 print(shard_line(len(outcomes), len(shards), outcome), flush=True)
                 if args.verbose or not outcome.ok:

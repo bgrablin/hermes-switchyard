@@ -236,6 +236,8 @@ class ScheduleTests(unittest.TestCase):
                 self.assertFalse((private / name).exists(), name)
             self.assertFalse((private / "skills" / "devops" / "__pycache__").exists())
             self.assertEqual(environment["TMPDIR"], str(Path(tmp) / "child"))
+            self.assertEqual(environment["HERMES_DISABLE_LAZY_INSTALLS"], "1")
+            self.assertEqual(environment["HERMES_SKIP_UPDATE_CHECK"], "1")
 
             missing = runner._child_environment({"HERMES_HOME": str(Path(tmp) / "absent")}, Path(tmp) / "other")
             self.assertTrue(Path(missing["HERMES_HOME"]).is_dir())
@@ -395,6 +397,43 @@ class EndToEndTests(unittest.TestCase):
         with self.assertRaises(runner.RunnerError) as caught:
             runner.collect(sys.executable, self.root, self.scratch)
         self.assertIn("not_a_real_module_xyz", str(caught.exception))
+
+    def test_collection_timeout_fails_closed(self):
+        with mock.patch.object(runner.subprocess, "run",
+                               side_effect=runner.subprocess.TimeoutExpired(["python"], 5.0)):
+            with self.assertRaisesRegex(runner.RunnerError, "timed out after 5s"):
+                runner.collect(sys.executable, self.root, self.scratch, timeout=5.0)
+
+    def test_shard_runner_exception_still_prints_aggregate_failed_summary(self):
+        refs = _refs("test_mod", "A", "test_one", "test_two")
+        shards = [
+            _shard([refs[0]]),
+            runner.Shard("shard-2", (), (refs[1],), 1.0),
+        ]
+        ok_outcome = runner.account(
+            shards[0], 0, "", "test_one (test_mod.A.test_one) ... ok\n\nRan 1 test in 0.01s\n\nOK\n", 0.1
+        )
+        seen_timeouts = []
+
+        def fake_run(shard, _python, _root, _scratch, timeout, _workers):
+            seen_timeouts.append(timeout)
+            if shard.name == "shard-2":
+                raise OSError("vanished HERMES_HOME entry")
+            return ok_outcome
+
+        stdout = io.StringIO()
+        with mock.patch.object(runner, "collect", return_value=refs), \
+             mock.patch.object(runner, "build_targets", return_value=[]), \
+             mock.patch.object(runner, "build_shards", return_value=shards), \
+             mock.patch.object(runner, "run_shard_process", side_effect=fake_run), \
+             redirect_stdout(stdout):
+            code = runner.main(["-v", "--workers", "1", "--shards", "2"])
+        self.assertEqual(code, 1)
+        self.assertEqual(seen_timeouts, [900.0, 900.0])
+        text = stdout.getvalue()
+        self.assertIn("runner error: OSError: vanished HERMES_HOME entry", text)
+        self.assertIn("Failed shards: shard-2", text)
+        self.assertTrue(text.rstrip().endswith("FAILED"), text[-200:])
 
 
 if __name__ == "__main__":
