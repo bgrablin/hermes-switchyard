@@ -10,7 +10,7 @@ Switchyard can summarize **retained local records** without calling Jev or a pro
 hermes switchyard wow
 hermes switchyard wow --days 14 --json
 /switchyard wow
-/switchyard wow --days 14 --json
+/hermes-switchyard wow --days 14 --json
 ```
 
 ## Options and output

@@ -81,7 +81,7 @@ def run_installed(plugin: Path, source_sha: str, tree: str, provider: str, secre
     import httpx
     import openai
     from agent.secret_scope import build_profile_secret_scope, get_secret, reset_secret_scope, set_multiplex_active, set_secret_scope
-    from agent.transports.codex import _reasoning_fields
+    from hermes_switchyard.host_compat import codex_reasoning_fields
     from hermes_cli.env_loader import hydrate_profile_secret_sources
     from hermes_cli.middleware import apply_llm_request_middleware
     from hermes_cli.plugins import get_plugin_manager, invoke_hook
@@ -123,8 +123,6 @@ def run_installed(plugin: Path, source_sha: str, tree: str, provider: str, secre
         command = manager._plugin_commands["switchyard"]["handler"]
         from gateway.session_context import scoped_current_session_id
 
-        import inspect
-        reasoning_params = set(inspect.signature(_reasoning_fields).parameters)
         routes = (
             ("codex", "openai-codex", "gpt-6-astra-900k", "codex_responses"),
             ("anthropic", "anthropic", "claude-opus-5-5", "anthropic_messages"),
@@ -133,17 +131,10 @@ def run_installed(plugin: Path, source_sha: str, tree: str, provider: str, secre
         for label, route, model, api_mode in routes:
             def request_for(effort: str) -> dict:
                 if label == "codex":
-                    kwargs = {
-                        "effort": effort,
-                        "enabled": True,
-                        "replay_encrypted_reasoning": False,
-                        "is_xai_responses": False,
-                    }
-                    if "is_github_responses" in reasoning_params:
-                        kwargs["is_github_responses"] = False
-                    if "profile_reasoning" in reasoning_params:
-                        kwargs["profile_reasoning"] = False
-                    fields = _reasoning_fields(model, {}, **kwargs)
+                    fields = codex_reasoning_fields(
+                        model, {}, effort=effort, enabled=True, replay_encrypted_reasoning=False,
+                        is_xai_responses=False, is_github_responses=False, profile_reasoning=False,
+                    )
                     return {"model": model, "input": "Synthetic public status.", **fields}
                 return {"model": model, "messages": [{"role": "user", "content": "Synthetic public status."}],
                     "max_tokens": 32, "thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}

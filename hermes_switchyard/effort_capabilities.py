@@ -34,6 +34,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .host_compat import require_host_attr
+
 # Canonical low -> high ordering matching agent.reasoning_effort.EFFORT_LADDER.
 HERMES_REASONING_EFFORTS: tuple[str, ...] = (
     "none",
@@ -131,8 +133,7 @@ def _host_declared_route_efforts(
     provider: str | None, model: str | None, base_url: str | None
 ) -> tuple[str, ...]:
     try:
-        from agent.reasoning_effort import declared_route_efforts
-
+        declared_route_efforts = require_host_attr("agent.reasoning_effort", "declared_route_efforts")
         result = declared_route_efforts(provider, model, base_url)
     except (ImportError, AttributeError, TypeError, ValueError, OSError):
         return ()
@@ -143,8 +144,7 @@ def _host_explicit_route_efforts(
     provider: str | None, model: str | None, base_url: str | None
 ) -> tuple[str, ...]:
     try:
-        from agent.reasoning_effort import explicit_route_efforts
-
+        explicit_route_efforts = require_host_attr("agent.reasoning_effort", "explicit_route_efforts")
         result = explicit_route_efforts(provider, model, base_url)
     except (ImportError, AttributeError, TypeError, ValueError, OSError):
         return ()
@@ -224,8 +224,7 @@ def _host_openrouter_model_caps(model: str | None) -> Mapping[str, Any] | None:
 
 def _host_codex_supported_efforts(model: str | None) -> tuple[str, ...]:
     try:
-        from agent.reasoning_effort import codex_supported_efforts
-
+        codex_supported_efforts = require_host_attr("agent.reasoning_effort", "codex_supported_efforts")
         result = codex_supported_efforts(model)
     except (ImportError, AttributeError, TypeError, ValueError, OSError):
         return ()
@@ -239,8 +238,7 @@ def _host_route_supported_efforts(
     base_url: str | None,
 ) -> tuple[str, ...]:
     try:
-        from agent.reasoning_effort import route_supported_efforts
-
+        route_supported_efforts = require_host_attr("agent.reasoning_effort", "route_supported_efforts")
         result = route_supported_efforts(provider, model, api_mode, base_url)
     except (ImportError, AttributeError, TypeError, ValueError, OSError):
         return ()
@@ -249,8 +247,7 @@ def _host_route_supported_efforts(
 
 def _host_clamp_effort(level: str, supported: Sequence[str]) -> str | None:
     try:
-        from agent.reasoning_effort import clamp_effort
-
+        clamp_effort = require_host_attr("agent.reasoning_effort", "clamp_effort")
         result = clamp_effort(level, supported)
     except (ImportError, AttributeError, TypeError, ValueError):
         return None
@@ -377,9 +374,9 @@ def _host_transport_fallback_efforts(
     if provider_s in _XAI_PROVIDERS:
         is_modern = _is_grok_46_or_newer(model_s)
         try:
-            from agent.reasoning_effort import XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS
-
-            raw = XAI_GROK46_EFFORTS if is_modern else XAI_LEGACY_EFFORTS
+            raw = require_host_attr(
+                "agent.reasoning_effort", "XAI_GROK46_EFFORTS" if is_modern else "XAI_LEGACY_EFFORTS"
+            )
             source = "host_route"
         except (ImportError, AttributeError):
             raw = _XAI_GROK46_FALLBACK if is_modern else _XAI_LEGACY_FALLBACK

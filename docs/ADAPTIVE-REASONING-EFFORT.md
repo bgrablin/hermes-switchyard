@@ -150,7 +150,7 @@ The scrubber is conservative, so some public text that looks like an assignment 
 
 ### Metadata-only mode (older Hermes)
 
-If Hermes has no egress redactor (`agent.redact.redact_for_egress` is missing, raises an error, or returns its "unavailable" marker), Switchyard sends **no message text at all**. Jev still gets one question per turn, using simple facts computed locally:
+If Hermes has no egress redactor (`ctx.redact_text(force=True)` on Hermes 1.0+ and `agent.redact.redact_for_egress` on older Hermes are missing, raise an error, or return the unavailable marker), Switchyard sends **no message text at all**. When available, Switchyard also applies its bearer-token, secret-assignment/flag, and Luhn-card masks before cutting and sending. Otherwise, Jev still gets one question per turn, using simple facts computed locally:
 
 - **`request_shape`:**
   - `chars`, one of `1-16`, `17-64`, `65-256`, `257-1024`, or `1025+`
@@ -291,7 +291,7 @@ To find the level actually sent, use `/switchyard effort status`, `/switchyard e
 
 ## Hermes integration point
 
-This feature requires Hermes 0.21.4 or later: `PluginContext.register_middleware("llm_request", ...)` plus `hermes_cli.middleware.apply_llm_request_middleware`. Hosts without that API record `noop_seam_unavailable` and change nothing. The `/switchyard` command is registered only when the host provides `register_command`.
+This feature requires Hermes 0.21.4 or later: `PluginContext.register_middleware("llm_request", ...)` plus `hermes_cli.middleware.apply_llm_request_middleware`. Hosts without that API record `noop_seam_unavailable` and change nothing. The `/switchyard` command and its collision-safe `/hermes-switchyard` alias are registered only when the host provides `register_command`.
 
 Model routing (`jev_model_route`) stays advisory (`applied: false`). This feature is the one that actually changes a request.
 

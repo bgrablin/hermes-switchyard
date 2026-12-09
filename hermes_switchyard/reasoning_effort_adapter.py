@@ -2510,7 +2510,7 @@ class ReasoningEffortController:
             if self.allow_raise else "never above your level"
         )
         usage = (
-            "Usage: /switchyard wow [--days N] [--json] | effort status | summary | pin | auto | receipt always|auto|off\n"
+            "Usage: /switchyard (or /hermes-switchyard) wow [--days N] [--json] | effort status | summary | pin | auto | receipt always|auto|off\n"
             "  status          show cap, last sent, mode, why, recent decisions, and summary\n"
             "  summary         show the session summary: turns, lowered/kept/raised, cloud, tokens\n"
             "  pin             send your selected /reasoning level unchanged\n"
@@ -2545,7 +2545,7 @@ class ReasoningEffortController:
                 no_append_note = (
                     " Saved for compatibility; Switchyard does not append receipt lines to assistant "
                     "replies (transform_llm_output is not registered). Use /switchyard effort status "
-                    "or /switchyard effort summary to view session decisions."
+                    "or /switchyard effort summary (or /hermes-switchyard) to view session decisions."
                 )
                 if mode == "always":
                     return "Reasoning receipt: always." + no_append_note + persist_note
@@ -3624,11 +3624,29 @@ def effort_stats(*, since: Any = None, data_dir: Any = None, now: Any = None) ->
 # Registration
 # ---------------------------------------------------------------------------
 
-def _register_report_only_command(ctx: Any, reason: str) -> bool:
-    """Keep /switchyard wow available when effort middleware is inactive."""
+def _register_slash_commands(
+    ctx: Any,
+    handler: Callable[[str], str],
+    *,
+    description: str,
+    args_hint: str,
+) -> bool:
+    """Register ``/switchyard`` and its collision-safe ``/hermes-switchyard`` alias."""
     register_command = getattr(ctx, "register_command", None)
     if not callable(register_command):
         return False
+    registered = False
+    for name in ("switchyard", "hermes-switchyard"):
+        try:
+            register_command(name, handler, description=description, args_hint=args_hint)
+            registered = True
+        except Exception:  # noqa: BLE001 -- optional slash registration; collision on one keeps the other
+            pass
+    return registered
+
+
+def _register_report_only_command(ctx: Any, reason: str) -> bool:
+    """Keep /switchyard wow available when effort middleware is inactive."""
 
     def handle(raw_args: str = "") -> str:
         if str(raw_args or "").strip().split()[:1] == ["wow"]:
@@ -3638,14 +3656,17 @@ def _register_report_only_command(ctx: Any, reason: str) -> bool:
                 return handle_slash(str(raw_args))
             except Exception:  # noqa: BLE001 -- a report must not crash Hermes
                 return "Switchyard wow: report unavailable."
-        return f"Adaptive reasoning effort is {reason}. Use /switchyard wow for retained observations."
+        return (
+            f"Adaptive reasoning effort is {reason}. "
+            "Use /switchyard wow (or /hermes-switchyard wow) for retained observations."
+        )
 
-    try:
-        register_command("switchyard", handle, description="Switchyard retained observations",
-                         args_hint="wow [--days N] [--json]")
-        return True
-    except Exception:  # noqa: BLE001 -- optional slash registration
-        return False
+    return _register_slash_commands(
+        ctx,
+        handle,
+        description="Switchyard retained observations",
+        args_hint="wow [--days N] [--json]",
+    )
 
 
 def register_reasoning_effort_adapter(
@@ -3798,19 +3819,12 @@ def register_reasoning_effort_adapter(
         except Exception:  # noqa: BLE001 -- the unload hook is optional
             pool_close_registered = False
 
-    command_registered = False
-    register_command = getattr(ctx, "register_command", None)
-    if callable(register_command):
-        try:
-            register_command(
-                "switchyard",
-                controller.handle_command,
-                description="Switchyard: wow report or effort controls",
-                args_hint="wow [--days N] [--json] | effort auto|pin|status|summary|receipt always|auto|off",
-            )
-            command_registered = True
-        except Exception:  # noqa: BLE001 -- the command is optional
-            command_registered = False
+    command_registered = _register_slash_commands(
+        ctx,
+        controller.handle_command,
+        description="Switchyard: wow report or effort controls",
+        args_hint="wow [--days N] [--json] | effort auto|pin|status|summary|receipt always|auto|off",
+    )
 
     receipt = {
         "registered": True,

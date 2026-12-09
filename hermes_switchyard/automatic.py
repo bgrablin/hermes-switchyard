@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from . import egress_redaction, receipt_history, receipt_state
+from .host_compat import host_attr, require_host_attr
 from .client import (
     DEFAULT_AUTOMATIC_ROUTING_DEADLINE_SECONDS,
     DeadlineExceeded,
@@ -123,7 +124,7 @@ _CATALOG_FEATURE_LOCK = threading.Lock()
 # uncached discovery aside from avoiding repeat registry scans.
 _DISCOVERY_CACHE_LOCK = threading.Lock()
 _DISCOVERY_CACHE: tuple[str, float, tuple[dict[str, str], ...]] | None = None
-_DISCOVERY_CACHE_MAX_AGE_SECONDS = 30.0
+_DISCOVERY_CACHE_MAX_AGE_SECONDS = 300.0
 
 # Stable, privacy-safe terminal states for the routing-receipt surface. These
 # names identify every automatic-routing outcome without carrying task text,
@@ -373,10 +374,7 @@ def _active_hermes_home() -> Path | None:
     profile overrides are honored. Fall back to ``HERMES_HOME`` only when the
     helper is unavailable. Never logs or serializes the path into receipts.
     """
-    try:
-        from hermes_constants import get_hermes_home
-    except (ImportError, AttributeError):
-        get_hermes_home = None  # type: ignore[assignment]
+    get_hermes_home = host_attr("hermes_constants", "get_hermes_home")
     if callable(get_hermes_home):
         try:
             resolved = get_hermes_home()
@@ -430,12 +428,9 @@ def _skills_registry_roots() -> tuple[Path, ...]:
             _add(base / "profiles" / profile.strip() / "skills")
     # Extra registry inputs Hermes skills_list() merges in (fail-open).
     try:
-        from agent.skill_utils import (  # type: ignore[import-not-found]
-            get_external_skills_dirs,
-            get_project_skills_dirs,
-            get_skill_create_dir,
-        )
-
+        get_external_skills_dirs = require_host_attr("agent.skill_utils", "get_external_skills_dirs")
+        get_project_skills_dirs = require_host_attr("agent.skill_utils", "get_project_skills_dirs")
+        get_skill_create_dir = require_host_attr("agent.skill_utils", "get_skill_create_dir")
         for getter in (get_project_skills_dirs, get_external_skills_dirs):
             try:
                 for entry in getter() or ():
@@ -482,8 +477,7 @@ def _discovery_policy_parts() -> list[str]:
     except OSError:
         parts.append("cwd:unknown")
     try:
-        from agent.skill_utils import get_disabled_skill_names  # type: ignore[import-not-found]
-
+        get_disabled_skill_names = require_host_attr("agent.skill_utils", "get_disabled_skill_names")
         disabled = sorted(str(name) for name in (get_disabled_skill_names() or set()) if name)
         parts.append("disabled:" + ",".join(disabled))
     except Exception:  # noqa: BLE001
@@ -491,8 +485,7 @@ def _discovery_policy_parts() -> list[str]:
     # Plugin skills are merged by skills_list outside Hermes' filesystem cache.
     # Registration/removal need not touch any skill root or config file.
     try:
-        from hermes_cli.plugins import get_plugin_manager
-
+        get_plugin_manager = require_host_attr("hermes_cli.plugins", "get_plugin_manager")
         metadata = get_plugin_manager().list_plugin_skill_metadata()
         encoded = json.dumps(metadata, sort_keys=True, default=str).encode("utf-8")
         parts.append("plugins:" + hashlib.sha256(encoded).hexdigest())
@@ -500,8 +493,7 @@ def _discovery_policy_parts() -> list[str]:
         parts.append("plugins:unavailable")
     # Config mtime so disabled / external_dirs edits without skills-dir churn refresh.
     try:
-        from hermes_cli.config import get_config_path  # type: ignore[import-not-found]
-
+        get_config_path = require_host_attr("hermes_cli.config", "get_config_path")
         cfg_path = get_config_path()
         if cfg_path is not None:
             try:
@@ -594,8 +586,7 @@ def discover_available_skill_candidates(
         ):
             return tuple(dict(candidate) for candidate in cached[2])
     try:
-        from tools.skills_tool import skills_list
-
+        skills_list = require_host_attr("tools.skills_tool", "skills_list")
         response = skills_list()
         payload = json.loads(response) if isinstance(response, str) else response
         rows = payload.get("skills") if isinstance(payload, Mapping) else None
@@ -1941,10 +1932,9 @@ def hook_context_max_chars() -> int | None:
     applies on the next turn. Any failure assumes the shipped default.
     """
     try:
-        try:
-            from agent.hook_output_spill import get_spill_config
-        except ImportError:  # Hermes before the 2026-12-01 move from tools/ to agent/
-            from tools.hook_output_spill import get_spill_config
+        get_spill_config = host_attr("agent.hook_output_spill", "get_spill_config")
+        if get_spill_config is None:  # Hermes before the 2026-12-01 move from tools/ to agent/
+            get_spill_config = require_host_attr("tools.hook_output_spill", "get_spill_config")
 
         config = get_spill_config()
         if not config.get("enabled", True):
@@ -2110,8 +2100,7 @@ def discover_mandatory_skills(configured: Any = None) -> tuple[str, ...]:
     if configured is not None:
         return ()
     try:
-        from hermes_cli.config import load_config
-        cfg = load_config()
+        cfg = require_host_attr("hermes_cli.config", "load_config")()
     except Exception:
         return ()
     skills = cfg.get("skills") if isinstance(cfg, dict) else None

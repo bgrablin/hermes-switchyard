@@ -13,7 +13,9 @@ thresholds, return the first FTS candidate (input order) with an explicit
 provider call.
 
 Full session transcripts are never sent by default — only redacted,
-length-capped card text within an aggregate UTF-8 request budget.
+length-capped card text within an aggregate UTF-8 request budget. The recall
+question goes through the Hermes egress scrubber first; without one, the
+call fails open with no provider request.
 """
 from __future__ import annotations
 
@@ -21,7 +23,7 @@ import math
 import re
 from typing import Any, Mapping, Sequence
 
-from . import receipt_state
+from . import egress_redaction, receipt_state
 from .retrieved_screen import anchor_preview, card_anchors, screen_shortlist
 from .client import (
     DEFAULT_OPERATION_DEADLINE_SECONDS,
@@ -43,11 +45,12 @@ WORKFLOW_ID = "session_search_rerank.v1"
 
 DEFAULT_CHOICE_CONFIDENCE_THRESHOLD = DEFAULT_SKILL_CHOICE_CONFIDENCE_THRESHOLD
 DEFAULT_WINNING_PROBABILITY_THRESHOLD = DEFAULT_SKILL_WINNING_PROBABILITY_THRESHOLD
-# Keep defaults well under MAX_REQUEST_BYTES even with duplicated previews.
+# Keep defaults well under MAX_REQUEST_BYTES.
 DEFAULT_MAX_CARD_CHARS = 360
 MAX_CANDIDATES = 32
 MAX_CARD_CHARS = 720
 MAX_QUERY_CHARS = 1_200
+MAX_QUERY_SCAN_CHARS = 8_192
 MAX_SESSION_ID_CHARS = 128
 MAX_MESSAGE_ID_CHARS = 128
 MAX_MESSAGE_ANCHORS = 8
@@ -74,6 +77,7 @@ _FAIL_OPEN_REASONS = frozenset({
     "partial_accounting_failed",
     "jev_unavailable",
     "request_too_large",
+    egress_redaction.REDACTION_UNAVAILABLE_REASON,
 })
 
 
@@ -254,7 +258,7 @@ def fail_open_to_fts(
     """
     if retrieved_screen_enabled:
         candidates, _screen = screen_shortlist(candidates)
-    query_text = (query or "").strip()[:MAX_QUERY_CHARS]
+    query_text = (query or "").strip()
     if not candidates:
         return _empty_result(query=query_text, max_card_chars=max_card_chars)
     normalized = _normalize_candidates(candidates, max_card_chars=max_card_chars)
@@ -339,9 +343,8 @@ def _session_criteria(candidates: list[dict[str, Any]]) -> dict[str, str]:
     return criteria
 
 
-def _session_state(query: str, candidates: list[dict[str, Any]], criteria: dict[str, str]) -> dict[str, Any]:
-    # Avoid duplicating the full preview twice: criteria carries the preview;
-    # state only carries session_id + fts_rank for ordering context.
+def _session_state(query: str, candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    # The Choice criteria carry each preview; state carries only FTS order.
     return {
         "recall_question": query,
         "fts_shortlist": [
@@ -351,7 +354,6 @@ def _session_state(query: str, candidates: list[dict[str, Any]], criteria: dict[
             }
             for item in candidates
         ],
-        "session_previews": criteria,
     }
 
 
@@ -389,14 +391,12 @@ def _pick_match_message_id(
         a["message_id"]: a["preview"] or f"(anchor {index + 1})"
         for index, a in enumerate(with_preview)
     }
+    # The Choice criteria carry each anchor preview; state names only the anchors.
     state = {
         "recall_question": query,
         "selected_session_id": session_id,
-        "message_anchors": [
-            {"message_id": mid, "preview": preview} for mid, preview in criteria.items()
-        ],
+        "message_anchors": list(criteria),
     }
-    # State already carries previews once; criteria is required by Choice.
     questions = {
         "match_message": {
             "type": "choice",
@@ -464,7 +464,7 @@ def _rerank_session_search(
     _require_public_data_ack(public_or_sanitized_data_ack)
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query must be a non-empty string")
-    query_text = query.strip()[:MAX_QUERY_CHARS]
+    query_text = query.strip()
     if type(max_card_chars) is not int or not 64 <= max_card_chars <= MAX_CARD_CHARS:
         raise ValueError(f"max_card_chars must be an integer between 64 and {MAX_CARD_CHARS}")
     thresholds = {
@@ -489,11 +489,33 @@ def _rerank_session_search(
             pick_match_message=pick_match_message,
         )
 
+    if len(query_text) > MAX_QUERY_SCAN_CHARS:
+        return fail_open_to_fts(
+            candidates=normalized,
+            query=query_text,
+            reason="request_too_large",
+            thresholds=thresholds,
+            max_card_chars=max_card_chars,
+            pick_match_message=pick_match_message,
+        )
+
+    wire_query, redaction_failure = egress_redaction.redact_for_jev(query_text)
+    if wire_query is None:
+        return fail_open_to_fts(
+            candidates=normalized,
+            query=query_text,
+            reason=redaction_failure,
+            thresholds=thresholds,
+            max_card_chars=max_card_chars,
+            pick_match_message=pick_match_message,
+        )
+    wire_query = redact_card_text(wire_query)[:MAX_QUERY_CHARS]
+
     with request_budget_scope(
         client, MAX_DECISION_REQUESTS, deadline_seconds=deadline_seconds
     ):
         criteria = _session_criteria(normalized)
-        state = _session_state(query_text, normalized, criteria)
+        state = _session_state(wire_query, normalized)
         questions = {
             "session": {
                 "type": "choice",
@@ -608,7 +630,7 @@ def _rerank_session_search(
             extra_meta: list[dict[str, Any]] = []
             match_message_id = _pick_match_message_id(
                 client=client,
-                query=query_text,
+                query=wire_query,
                 session_id=selected_id,
                 anchors=winner["match_anchors"],
                 public_or_sanitized_data_ack=True,

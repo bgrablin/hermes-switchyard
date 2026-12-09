@@ -15,7 +15,7 @@
 
 - **Clean install defaults:** 6 explicit Jev decision tools are ready when `hermes_switchyard` is selected (`jev_model_route*` only recommends). Zero hooks, zero `llm_request` middleware, and no computer-use prompt text run by default.
 - **Opt-in features (default off):** `adaptive_reasoning_effort` (can bust warm prompt caches), `automatic_skill_recommendation` (adds pre-LLM latency), and `computer_use_enabled` (exposes `jev_computer_use` + prompt guidance). Turn them on only if you want their trade-offs, then start a fresh session.
-- **What goes to Jev:** Explicit `jev_*` tools run no local scan and send caller inputs (`jev_session_search_rerank` redacts search cards). When opted in, adaptive effort sends up to 1,200 scrubbed chars of your **current message**, and automatic routing (`hosted_sanitized` + `load`) sends up to 4,000 scrubbed chars plus skill names (or a host allow-envelope payload). Public or sanitized inputs only; Hermes owns data classification.
+- **What goes to Jev:** Explicit `jev_*` tools run no local scan and send caller inputs (`jev_session_search_rerank` redacts search cards and the recall question). When opted in, adaptive effort sends up to 1,200 scrubbed chars of your **current message**, and automatic routing (`hosted_sanitized` + `load`) sends up to 4,000 scrubbed chars plus skill names (or a host allow-envelope payload). Public or sanitized inputs only; Hermes owns data classification.
 - **Privacy controls:**
 
   ```text

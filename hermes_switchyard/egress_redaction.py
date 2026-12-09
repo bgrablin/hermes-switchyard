@@ -1,9 +1,10 @@
 """Redact user text before it goes to Jev.
 
-Switchyard does not keep its own secret-pattern list. It uses the Hermes egress
-scrubber (``agent.redact.redact_for_egress``), which masks known secret shapes
-and fails closed. When that scrubber is not importable (older Hermes), callers
-get ``None`` and send only non-text metadata.
+Switchyard does not keep its own secret-pattern list. It uses the Hermes
+scrubber: the public ``ctx.redact_text(text, force=True)`` on Hermes 1.0+, set
+by ``register()`` through :func:`use_host_redactor`, else the egress scrubber
+``agent.redact.redact_for_egress``. Both fail closed. When neither is available
+(older Hermes), callers get ``None`` and send only non-text metadata.
 
 The Hermes scrubber targets credentials. Switchyard adds masks for shapes
 it does not cover: lowercase secret assignments/flags (including numeric
@@ -18,27 +19,45 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
+from .host_compat import host_attr
+
 REDACTION_UNAVAILABLE_REASON = "redaction_unavailable"
 _HERMES_UNAVAILABLE_MARKER = "[redaction-unavailable]"
 
 _redactor: Callable[[str], str] | None = None
 _redactor_loaded = False
+_host_redactor: Callable[[str], str] | None = None
 
 
 def _load_redactor() -> Callable[[str], str] | None:
     global _redactor, _redactor_loaded
+    if _host_redactor is not None:
+        return _host_redactor
     if not _redactor_loaded:
-        try:
-            from agent.redact import redact_for_egress  # type: ignore[import-not-found]
-        except Exception:  # noqa: BLE001 -- any import failure means no redactor
-            redact_for_egress = None
+        redact_for_egress = host_attr("agent.redact", "redact_for_egress")
         _redactor = redact_for_egress if callable(redact_for_egress) else None
         _redactor_loaded = True
     return _redactor
 
 
+def use_host_redactor(redactor: Callable[[str], str] | None) -> None:
+    """Prefer the plugin context's public redactor over the ``agent.redact`` fallback.
+
+    Passing ``None`` clears any previously registered host redactor so subsequent
+    registrations or tests fall back cleanly instead of keeping a stale context.
+    """
+    global _host_redactor
+    _host_redactor = redactor if callable(redactor) else None
+
+
 # Bounded: 13-19 digits with optional single space/dash separators. Linear time.
 _CARD_RE = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
+# Mirrors Hermes' egress bearer sweep, which ``ctx.redact_text`` does not run.
+_BEARER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(bearer\s+)[A-Za-z0-9._~+/-]{20,}=*")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(authorization[ \t]*[:=][ \t]*(?:(?:bearer|basic|token)[ \t]+)?)"
+    r"(?![<$%{*\[])([^\s\"'`,;()\[\]{}]+)"
+)
 
 
 _PIN_OTP_SUFFIXES: frozenset[str] = frozenset(
@@ -268,8 +287,17 @@ def _mask_card(match: re.Match[str]) -> str:
     return "[card]" if _luhn_ok(digits) else match.group(0)
 
 
+def _mask_auth_header(match: re.Match[str]) -> str:
+    value = match.group(2)
+    if value == "***" or value.lower() in {"true", "false", "none", "null"}:
+        return match.group(0)
+    return match.group(1) + "[redacted]"
+
+
 def mask_personal_data(text: str) -> str:
-    """Mask secret assignments and flags Hermes misses, and Luhn-valid card numbers."""
+    """Mask secret assignments and flags Hermes misses, card numbers, and bearer values."""
+    text = _AUTH_HEADER_RE.sub(_mask_auth_header, text)
+    text = _BEARER_RE.sub(r"\1[redacted]", text)
     text = _ASSIGN_RE.sub(_mask_value, text)
     text = _FLAG_RE.sub(_mask_value, text)
     return _CARD_RE.sub(_mask_card, text)
@@ -294,6 +322,7 @@ def redact_for_jev(text: str) -> tuple[str | None, str | None]:
 
 
 def _reset_for_tests(redactor: Callable[[str], str] | None = None, *, loaded: bool = False) -> None:
-    global _redactor, _redactor_loaded
+    global _redactor, _redactor_loaded, _host_redactor
     _redactor = redactor
     _redactor_loaded = loaded
+    _host_redactor = None

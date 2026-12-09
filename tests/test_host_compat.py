@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+import ast
 import sys
 import unittest
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
-from hermes_switchyard import host_compat
+from hermes_switchyard import egress_redaction, host_compat
 import hermes_switchyard as plugin
+
+HOST_PACKAGES = frozenset({
+    "agent",
+    "approval",
+    "tools",
+    "hermes_cli",
+    "gateway",
+    "model_tools",
+    "providers",
+    "toolsets",
+    "tui_gateway",
+    "hermes_constants",
+})
 
 
 def _install_fake_hermes_cli(fake_cfg: dict):
@@ -155,6 +170,9 @@ class RegisterWithoutGetConfigTests(unittest.TestCase):
             def register_cli_command(self, **kwargs):
                 registered["cli"].append(kwargs["name"])
 
+            def register_command(self, name, handler, **kwargs):
+                registered.setdefault("slash", {})[name] = handler
+
             def register_auxiliary_task(self, *args, **kwargs):
                 registered["aux"] = args[0] if args else True
 
@@ -167,6 +185,7 @@ class RegisterWithoutGetConfigTests(unittest.TestCase):
             plugin.register(Context())
 
         self.assertIn("switchyard", registered["cli"])
+        self.assertIs(registered["slash"]["hermes-switchyard"], registered["slash"]["switchyard"])
         self.assertGreaterEqual(len(registered["tools"]), 5)
         for name in (
             "jev_assess",
@@ -197,6 +216,185 @@ class RegisterAuxiliaryTaskTests(unittest.TestCase):
         )
         self.assertTrue(ok)
         self.assertEqual(calls, [("hermes_switchyard_writer", {"display_name": "x"})])
+
+
+class HostSeamTests(unittest.TestCase):
+    def test_missing_module_or_name_degrades_to_none(self):
+        self.assertIsNone(host_compat.host_attr("switchyard_absent_host_module", "anything"))
+        self.assertIsNone(host_compat.host_attr("json", "switchyard_absent_name"))
+        with self.assertRaises(ImportError):
+            host_compat.require_host_attr("json", "switchyard_absent_name")
+
+    def test_private_helpers_absorb_signature_drift(self):
+        module = ModuleType("hermes_cli.tools_config")
+        module._get_platform_tools = lambda config: {"web"}  # drifted: no platform argument
+        codex = ModuleType("agent.transports.codex")
+        codex._reasoning_fields = lambda model, params, *, effort: {"reasoning": {"effort": effort}}
+        approval = ModuleType("tools.approval")
+        approval.detect_hardline_command = lambda command: (command == "rm -rf /", None)
+        approval.hardline_scan_incomplete = lambda command: command == "budget-exhausted"
+        with mock.patch.dict(sys.modules, {
+            "hermes_cli.tools_config": module,
+            "agent.transports.codex": codex,
+            "tools.approval": approval,
+        }):
+            self.assertIsNone(host_compat.platform_tools({}, "cli"))
+            fields = host_compat.codex_reasoning_fields("m", {}, effort="low", profile_reasoning=False)
+            self.assertEqual(fields, {"reasoning": {"effort": "low"}})
+            self.assertIs(host_compat.detect_hardline_command("rm -rf /"), True)
+            self.assertIs(host_compat.detect_hardline_command("ls"), False)
+            self.assertIsNone(host_compat.detect_hardline_command("budget-exhausted"))
+            from hermes_switchyard import approval_review
+
+            self.assertEqual(approval_review.local_command_policy("ls"), (None, None))
+            self.assertEqual(
+                approval_review.local_command_policy("budget-exhausted"),
+                ("ESCALATE", "native_policy_unavailable"),
+            )
+        with mock.patch.dict(sys.modules, {"tools.approval": None}):
+            self.assertIsNone(host_compat.detect_hardline_command("ls"))
+
+    def test_private_host_symbols_are_imported_only_through_host_compat(self):
+        root = Path(__file__).resolve().parents[1]
+        offenders = []
+        for path in [*root.glob("hermes_switchyard/*.py"), *root.glob("scripts/**/*.py")]:
+            if path.name == "host_compat.py":
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            host_bindings: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        parts = alias.name.split(".")
+                        if parts[0] in HOST_PACKAGES:
+                            host_bindings.add(alias.asname or parts[0])
+                            if any(part.startswith("_") for part in parts):
+                                offenders.append(f"{path.relative_to(root)}:{node.lineno}")
+                elif (isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
+                        and node.module.split(".")[0] in HOST_PACKAGES):
+                    for alias in node.names:
+                        host_bindings.add(alias.asname or alias.name)
+                    if (any(part.startswith("_") for part in node.module.split("."))
+                            or any(alias.name.startswith("_") for alias in node.names)):
+                        offenders.append(f"{path.relative_to(root)}:{node.lineno}")
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and node.attr.startswith("_")
+                    and not (node.attr.startswith("__") and node.attr.endswith("__"))
+                ):
+                    base = node.value
+                    while isinstance(base, ast.Attribute):
+                        base = base.value
+                    if isinstance(base, ast.Name) and base.id in host_bindings:
+                        offenders.append(f"{path.relative_to(root)}:{node.lineno}")
+        self.assertEqual(offenders, [])
+
+
+class HostRedactorTests(unittest.TestCase):
+    def setUp(self):
+        egress_redaction._reset_for_tests()
+        self.addCleanup(egress_redaction._reset_for_tests)
+
+    def test_register_adopts_ctx_redact_text_forced_for_egress(self):
+        calls = []
+
+        class Context:
+            def redact_text(self, text, *, force=False):
+                calls.append(force)
+                return text.replace("hunter2", "[host]")
+
+        egress_redaction.use_host_redactor(host_compat.host_redactor(Context()))
+        bearer = "Bearer " + "a1B2c3D4" * 4
+        spaced = "Bearer         " + "z9Y8x7W6" * 4
+        long_jwt = "a1B2c3D4e5" * 30  # 300 chars (> 256)
+        text, reason = egress_redaction.redact_for_jev(
+            f"pw hunter2 header {bearer} wide {spaced} "
+            f"Authorization: Bearer short99 Authorization: Bearer         {long_jwt}"
+        )
+        self.assertIsNone(reason)
+        self.assertEqual(
+            text,
+            "pw [host] header Bearer [redacted] wide Bearer         [redacted] "
+            "Authorization: Bearer [redacted] Authorization: Bearer         [redacted]",
+        )
+        self.assertNotIn(long_jwt[-20:], text)
+        self.assertTrue(calls and all(calls))
+
+    def test_session_search_rerank_redacts_before_truncation_and_caps_scan_size(self):
+        from hermes_switchyard import session_search_rerank
+
+        egress_redaction._reset_for_tests(lambda text: text, loaded=True)
+        seen_states = []
+
+        class StubClient:
+            def decide(self, state, _questions, **_kwargs):
+                seen_states.append(state)
+                return {
+                    "answers": {
+                        "session": {
+                            "choice": "s1",
+                            "confidence": 0.95,
+                            "probabilities": {"s1": 0.95, "s2": 0.05},
+                        }
+                    }
+                }
+
+        candidates = [{"session_id": "s1", "title": "alpha"}, {"session_id": "s2", "title": "beta"}]
+        opaque = "fixture-" + "a1B2c3D4" * 3
+        straddling = "x" * 1180 + " Bearer " + opaque
+        selected = session_search_rerank.rerank_session_search(
+            query=straddling, candidates=candidates, client=StubClient()
+        )
+        self.assertEqual(selected["query_chars"], len(straddling))
+        self.assertEqual(len(seen_states), 1)
+        self.assertNotIn(opaque[:8], seen_states[0]["recall_question"])
+        self.assertIn("Bearer [redacted]", seen_states[0]["recall_question"])
+
+        oversized = "x" * (session_search_rerank.MAX_QUERY_SCAN_CHARS + 1)
+        out = session_search_rerank.rerank_session_search(
+            query=oversized, candidates=candidates, client=StubClient()
+        )
+        self.assertEqual(out["fail_open_reason"], "request_too_large")
+        self.assertEqual(out["query_chars"], len(oversized))
+        self.assertEqual(len(seen_states), 1)
+
+    def test_context_without_usable_redact_text_keeps_fallback(self):
+        class OldContext:
+            def redact_text(self, text):
+                return text
+
+        self.assertIsNone(host_compat.host_redactor(OldContext()))
+        self.assertIsNone(host_compat.host_redactor(mock.MagicMock()))
+        self.assertIsNone(host_compat.host_redactor(SimpleNamespace()))
+
+    def test_reset_and_reregister_clear_previous_host_redactor(self):
+        egress_redaction._reset_for_tests(lambda text: f"fallback:{text}", loaded=True)
+        egress_redaction.use_host_redactor(lambda text: f"host:{text}")
+        self.assertEqual(egress_redaction.redact_for_jev("hi"), ("host:hi", None))
+        plugin.reset_runtime_status()
+        self.assertEqual(egress_redaction.redact_for_jev("hi"), ("fallback:hi", None))
+        egress_redaction.use_host_redactor(lambda text: f"host:{text}")
+        egress_redaction.use_host_redactor(None)
+        self.assertEqual(egress_redaction.redact_for_jev("hi"), ("fallback:hi", None))
+
+    def test_slash_alias_registers_even_when_switchyard_name_collides(self):
+        from hermes_switchyard.reasoning_effort_adapter import register_reasoning_effort_adapter
+
+        registered = {}
+
+        class CollidingCtx:
+            def register_command(self, name, handler, **_kwargs):
+                if name == "switchyard":
+                    raise ValueError("already registered")
+                registered[name] = handler
+
+        receipt = register_reasoning_effort_adapter(CollidingCtx(), enabled=False)
+        self.assertTrue(receipt["command_registered"])
+        self.assertIn("hermes-switchyard", registered)
+        reply = registered["hermes-switchyard"]("effort status")
+        self.assertIn("Adaptive reasoning effort is disabled", reply)
+        self.assertIn("/hermes-switchyard wow", reply)
 
 
 if __name__ == "__main__":

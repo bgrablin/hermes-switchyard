@@ -13,7 +13,13 @@ from typing import Any
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
-PINNED_HERMES_SHA = "d3fc37d081d254498a46226bdd2670f04fd082ad"
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from hermes_switchyard.host_compat import doctor_runtime  # noqa: E402
+
+PINNED_HERMES_SHA = "2e0157dd930767521e3f9ed1a7f61a7b59a0576d"
 PINNED_HERMES_PYTHON = ">=3.11,<3.15"
 EXPECTED_PLUGIN = "hermes-switchyard"
 EXPECTED_MANIFEST_VERSION = 1
@@ -129,7 +135,6 @@ def inspect_native_plugin(
     python_range, python_in_declared_range = _supported_python_range(upstream_root, actual_upstream_sha)
 
     try:
-        from hermes_cli.plugin_dev import _doctor_runtime
         from hermes_cli.plugins_manifest import parse_manifest_file
         from tools.registry import registry
     except Exception as exc:
@@ -145,7 +150,7 @@ def inspect_native_plugin(
         raise NativeCompatibilityError("Hermes' manifest parser returned an unexpected plugin identity")
 
     try:
-        with _doctor_runtime(plugin_root) as host:
+        with doctor_runtime(plugin_root) as host:
             manifest = host.manifest
             if manifest.name != EXPECTED_PLUGIN or manifest.manifest_version != EXPECTED_MANIFEST_VERSION:
                 raise NativeCompatibilityError("Hermes loader changed the candidate manifest identity")
