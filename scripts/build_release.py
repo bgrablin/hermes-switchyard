@@ -73,6 +73,7 @@ RELEASE_FILES = (
     "hermes_switchyard/retrieved_screen.py",
     "hermes_switchyard/stuck_detection.py",
     "hermes_switchyard/async_decisions.py",
+    "hermes_switchyard/cache_locked_compaction.py",
     "hermes_switchyard/predictive_projection.py",
     "hermes_switchyard/predictive_skill_stager.py",
     "hermes_switchyard/speculative_verification.py",

@@ -71,6 +71,7 @@ _UNREGISTERED_RUNTIME_STATUS = {
     "cohort_delegation_routing": None,
     "speculative_verification": None,
     "predictive_skill_staging": None,
+    "cache_locked_compaction": None,
 }
 _RUNTIME_STATUS = dict(_UNREGISTERED_RUNTIME_STATUS)
 
@@ -151,6 +152,7 @@ def _publish_runtime_status(
             "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
             "speculative_verification": _runtime_status_value("speculative_verification"),
             "predictive_skill_staging": _runtime_status_value("predictive_skill_staging"),
+            "cache_locked_compaction": _runtime_status_value("cache_locked_compaction"),
         }
     )
 
@@ -1081,6 +1083,7 @@ def _cli_handler(args):
             "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
             "speculative_verification": _runtime_status_value("speculative_verification"),
             "predictive_skill_staging": _runtime_status_value("predictive_skill_staging"),
+            "cache_locked_compaction": _runtime_status_value("cache_locked_compaction"),
             "tool_exposure": exposure,
             "toolset_composition": _toolset_composition(),
         }
@@ -1779,6 +1782,41 @@ def register(ctx):
             else:
                 verification_status["reason"] = "valid_root_and_recipes_required"
     _RUNTIME_STATUS["speculative_verification"] = verification_status
+
+    cache_locked_status: dict[str, Any] = {"enabled": False}
+    _LIVE_STATUS_READERS.pop("cache_locked_compaction", None)
+    if setting_bool("cache_locked_compaction", False):
+        if not standing_ack:
+            cache_locked_status["reason"] = "data_ack_required"
+        elif not callable(getattr(ctx, "register_context_engine", None)):
+            cache_locked_status["reason"] = "host_context_engine_unavailable"
+        else:
+            from .cache_locked_compaction import DEFAULT_CACHE_TTL_SECONDS, CacheLockedContextEngine
+
+            ttl = _config_float(
+                ctx_get_config(ctx, "cache_locked_compaction_ttl_seconds", default=DEFAULT_CACHE_TTL_SECONDS),
+                default=DEFAULT_CACHE_TTL_SECONDS, minimum=30.0, maximum=86_400.0,
+            )
+            engine = CacheLockedContextEngine(
+                client, cache_ttl_seconds=ttl,
+                enabled=lambda: setting_bool("cache_locked_compaction", False)
+                and setting_bool("public_or_sanitized_data_ack", True),
+            )
+            try:
+                ctx.register_context_engine(engine)
+            except Exception:  # noqa: BLE001 -- a host that rejects the engine keeps its compressor
+                engine.close()
+                cache_locked_status["reason"] = "host_context_engine_rejected"
+            else:
+                on_unload = getattr(ctx, "on_unload", None)
+                if callable(on_unload):
+                    try:
+                        on_unload(engine.close)
+                    except Exception:  # noqa: BLE001 -- unload callback is optional
+                        pass
+                _LIVE_STATUS_READERS["cache_locked_compaction"] = engine.status
+                cache_locked_status = engine.status()
+    _RUNTIME_STATUS["cache_locked_compaction"] = cache_locked_status
 
     session_search_choice_confidence = _config_float(
         ctx_get_config(ctx, "session_search_rerank_choice_confidence_threshold", default=0.8),

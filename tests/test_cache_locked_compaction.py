@@ -1,0 +1,574 @@
+"""Cache-phase-locked extractive context engine (switchyard-cache-locked).
+
+Synthetic fixtures only: no live provider, no network, no desktop.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import hermes_switchyard as plugin
+from hermes_switchyard import cache_locked_compaction as clc
+from hermes_switchyard import egress_redaction, host_compat
+from hermes_switchyard.async_decisions import AsyncDecisionService
+
+try:
+    from test_support import HermesHomeTestCase
+except ImportError:  # run as ``python -m unittest tests/test_cache_locked_compaction.py``
+    from tests.test_support import HermesHomeTestCase
+
+
+def _hermes_available() -> bool:
+    try:
+        return importlib.util.find_spec("agent.context_engine") is not None
+    except ImportError:
+        return False
+
+
+HERMES_AVAILABLE = _hermes_available()
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class InlineService:
+    """Runs submitted work at once (or holds it) so scoring is deterministic."""
+
+    def __init__(self, hold: bool = False) -> None:
+        self.hold = hold
+        self.held: list = []
+        self.keys: list = []
+        self.closed = False
+
+    def submit(self, key, fn, *, metadata=None):
+        self.keys.append(key)
+        if self.hold:
+            self.held.append(fn)
+        else:
+            fn()
+        return True
+
+    def shutdown(self):
+        self.closed = True
+
+
+class StubClient:
+    def __init__(self, answers=None, error: Exception | None = None, gate: threading.Event | None = None):
+        self.answers = answers
+        self.error = error
+        self.gate = gate
+        self.calls: list = []
+        self.closed = False
+
+    def decide(self, state, questions, **kwargs):
+        if self.gate is not None:
+            self.gate.wait(5)
+        self.calls.append((state, questions, kwargs))
+        if self.error is not None:
+            raise self.error
+        if self.answers is not None:
+            return {"answers": self.answers}
+        answers = {}
+        for block in state["blocks"]:
+            i = block["block"]
+            answers[f"b{i}_kind"] = {"choice": "superseded_diagnostic"}
+            answers[f"b{i}_retention"] = {"score": 0}
+        return {"answers": answers}
+
+    def close(self):
+        self.closed = True
+
+
+def make_engine(client=None, *, enabled=lambda: True, service=None, clock=None, ttl=3300.0):
+    clients: list[StubClient] = []
+
+    def factory():
+        built = client if client is not None else StubClient()
+        clients.append(built)
+        return built
+
+    engine = clc.CacheLockedContextEngine(
+        factory, enabled=enabled, service=service or InlineService(), clock=clock or Clock(), cache_ttl_seconds=ttl,
+    )
+    engine.context_length = 100_000
+    engine.threshold_tokens = 75_000
+    engine.clients = clients
+    return engine
+
+
+def transcript(middle):
+    """system + 3 protected head messages + ``middle`` + 6 protected tail messages."""
+    head = [
+        {"role": "system", "content": "You are a helpful agent."},
+        {"role": "user", "content": "Head user request."},
+        {"role": "assistant", "content": "Head assistant reply."},
+        {"role": "user", "content": "Head follow-up."},
+    ]
+    tail = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"Tail message {i}."} for i in range(6)]
+    return head + middle + tail
+
+
+def tool_pair(call_id, tool, result):
+    return [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": call_id, "type": "function", "function": {"name": tool, "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": call_id, "content": result},
+    ]
+
+
+class RedactorMixin:
+    def setUp(self):
+        egress_redaction._reset_for_tests(lambda text: text.replace("hunter2", "[host]"), loaded=True)
+        self.addCleanup(egress_redaction._reset_for_tests)
+
+
+class CloneTests(unittest.TestCase):
+    def test_clone_shares_scorer_and_counters_but_not_token_state(self):
+        service = AsyncDecisionService(max_workers=1, max_pending=4, ttl_seconds=3600.0)
+        gate = threading.Event()
+        service.submit("busy", lambda: gate.wait(5))  # a live worker thread and held locks
+        engine = make_engine(service=service)
+        self.addCleanup(engine.close)
+        self.addCleanup(gate.set)
+        engine.update_from_response({"prompt_tokens": 50_000, "cache_read_tokens": 40_000})
+        engine.protect_last_n = 4
+
+        clone = engine.clone_for_agent()
+        deep = copy.deepcopy(engine)
+
+        for other in (clone, deep):
+            self.assertIsNot(other, engine)
+            self.assertIs(other._shared, engine._shared)
+            self.assertEqual(other.name, "switchyard-cache-locked")
+            self.assertEqual(other.last_prompt_tokens, 0)
+            self.assertEqual(other.responses_seen, 0)
+            self.assertEqual((other.context_length, other.threshold_tokens, other.protect_last_n), (100_000, 75_000, 4))
+            self.assertIsNone(other._fallback)
+        clone.update_from_response({"prompt_tokens": 9_000, "cache_read_tokens": 0})
+        clone.context_length = 32_000
+        self.assertEqual(engine.last_prompt_tokens, 50_000)
+        self.assertEqual(engine.last_cache_read_tokens, 40_000)
+        self.assertEqual(engine.context_length, 100_000)
+        clone.should_compress_info(80_000)  # shared counters see every clone
+        engine._shared.count("jev_calls")
+        self.assertEqual(clone.status()["jev_calls"], 1)
+
+
+class TriggerTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.engine = make_engine(clock=self.clock, ttl=3300.0)
+
+    def warm(self, prompt=80_000, cached=70_000):
+        self.engine.update_from_response({"prompt_tokens": prompt, "completion_tokens": 10, "cache_read_tokens": cached})
+
+    def test_usage_tracking_and_cache_telemetry(self):
+        self.engine.update_from_response({"prompt_tokens": 10_000, "completion_tokens": 50, "total_tokens": 10_050,
+                                          "cache_read_input_tokens": 8_000})
+        self.assertEqual((self.engine.last_prompt_tokens, self.engine.last_completion_tokens,
+                          self.engine.last_total_tokens), (10_000, 50, 10_050))
+        self.assertEqual(self.engine.last_cache_read_tokens, 8_000)
+        self.assertAlmostEqual(self.engine.last_cache_hit_ratio, 0.8)
+        self.assertEqual((self.engine.responses_seen, self.engine.last_response_ts), (1, 1_000.0))
+        self.engine.update_from_response({})  # an empty reading leaves cache telemetry alone
+        self.assertEqual((self.engine.responses_seen, self.engine.last_cache_read_tokens), (1, 8_000))
+
+    def test_warm_cache_defers_between_threshold_and_hard_ceiling(self):
+        self.warm()
+        self.clock.now += 3_299
+        self.assertEqual(self.engine.should_compress_info(80_000), (False, "warm_cache_deferred"))
+        self.assertFalse(self.engine.should_compress(87_999))
+        self.assertEqual(self.engine.status()["warm_deferrals"], 2)
+
+    def test_hard_ceiling_overrides_a_warm_cache(self):
+        self.warm()
+        self.assertEqual(self.engine.hard_ceiling(), 88_000)
+        self.assertEqual(self.engine.should_compress_info(88_000), (True, "hard_ceiling"))
+
+    def test_cold_cache_by_elapsed_time_triggers_at_45_percent(self):
+        self.warm(prompt=30_000, cached=28_000)
+        self.clock.now += 3_300
+        self.assertEqual(self.engine.should_compress_info(44_999), (False, None))
+        self.assertEqual(self.engine.should_compress_info(45_000), (True, "cold_cache_proactive"))
+        self.assertEqual(self.engine.status()["cold_proactive_triggers"], 1)
+
+    def test_cold_cache_by_zero_cache_read_triggers_at_45_percent(self):
+        self.engine.update_from_response({"prompt_tokens": 46_000, "cache_read_tokens": 0})
+        self.assertEqual(self.engine.should_compress_info(), (True, "cold_cache_proactive"))
+
+    def test_unknown_and_lukewarm_phases_use_the_normal_threshold(self):
+        self.assertEqual(self.engine.should_compress_info(74_999), (False, None))
+        self.assertEqual(self.engine.should_compress_info(75_000), (True, None))
+        self.warm(prompt=80_000, cached=30_000)  # ratio 0.375: not warm, not cold
+        self.assertEqual(self.engine.should_compress_info(60_000), (False, None))
+        self.assertEqual(self.engine.should_compress_info(80_000), (True, None))
+        self.warm(prompt=5_000, cached=3_999)  # high ratio but below the warm token floor
+        self.assertEqual(self.engine.should_compress_info(80_000), (True, None))
+
+    def test_unsized_engine_and_post_compaction_sentinel_never_fire(self):
+        self.engine.last_prompt_tokens = -1
+        self.assertEqual(self.engine.should_compress_info(), (False, None))
+        self.engine.context_length = 0
+        self.assertEqual(self.engine.should_compress_info(99_999), (False, None))
+
+    def test_get_status_reports_phase_without_credentials(self):
+        self.engine.api_key = "sk-fixture-not-real"
+        self.warm()
+        status = self.engine.get_status()
+        self.assertEqual((status["engine"], status["cache_phase"]), ("switchyard-cache-locked", "warm"))
+        self.assertEqual(status["last_prompt_tokens"], 80_000)
+        self.assertNotIn("sk-fixture-not-real", repr(status) + repr(self.engine.status()))
+
+    def test_session_reset_clears_cache_state(self):
+        self.warm()
+        self.engine.on_session_reset()
+        self.assertEqual((self.engine.responses_seen, self.engine.last_prompt_tokens), (0, 0))
+        self.assertEqual(self.engine.cache_phase(), "unknown")
+
+
+class TurnScoringTests(RedactorMixin, unittest.TestCase):
+    def test_background_batch_redacts_skips_restricted_and_closes_client(self):
+        middle = [
+            *tool_pair("c1", "terminal", "pytest output password=hunter2 FAILED test_a " + "x " * 600),
+            {"role": "assistant", "content": "CONFIDENTIAL\nInternal roadmap notes."},
+            {"role": "user", "content": "Never touch the migrations folder."},
+        ]
+        messages = transcript(middle)
+        service = InlineService()
+        engine = make_engine(service=service)
+        engine.on_turn_complete(messages, usage={"prompt_tokens": 1})
+
+        self.assertEqual(len(engine.clients), 1)
+        client = engine.clients[0]
+        self.assertTrue(client.closed)
+        state, questions, kwargs = client.calls[0]
+        self.assertTrue(kwargs["public_or_sanitized_data_ack"])
+        sent = repr(state)
+        self.assertNotIn("hunter2", sent)
+        self.assertNotIn("Internal roadmap", sent)
+        self.assertNotIn("Head user request", sent)
+        self.assertNotIn("Tail message", sent)
+        self.assertNotIn("helpful agent", sent)
+        roles = [block["role"] for block in state["blocks"]]
+        self.assertEqual(roles, ["tool", "user"])
+        self.assertEqual(state["blocks"][0]["tool"], "terminal")
+        self.assertTrue(all(len(block["excerpt"]) <= 800 for block in state["blocks"]))
+        self.assertEqual(set(questions), {"b0_kind", "b0_retention", "b1_kind", "b1_retention"})
+        self.assertEqual(questions["b0_kind"]["type"], "choice")
+        self.assertEqual(set(questions["b0_kind"]["criteria"]), set(clc.KINDS))
+        self.assertEqual(questions["b0_retention"]["type"], "score")
+        self.assertEqual(len(questions["b0_retention"]["criteria"]), 4)
+        status = engine.status()
+        self.assertEqual((status["jev_calls"], status["blocks_scored"]), (1, 2))
+
+        engine.on_turn_complete(messages)  # scored and restricted blocks are never resent
+        self.assertEqual(len(engine.clients), 1)
+
+    def test_batch_is_capped_at_16_blocks_and_32_questions(self):
+        middle = []
+        for i in range(20):
+            middle += tool_pair(f"c{i}", "read_file", f"result body {i} " * 20)
+        engine = make_engine()
+        engine.on_turn_complete(transcript(middle))
+        state, questions, _ = engine.clients[0].calls[0]
+        self.assertEqual((len(state["blocks"]), len(questions)), (16, 32))
+        engine.on_turn_complete(transcript(middle))  # the remaining four go next turn
+        self.assertEqual(len(engine.clients[1].calls[0][0]["blocks"]), 4)
+
+    def test_unredactable_text_never_builds_a_client(self):
+        egress_redaction._reset_for_tests(None, loaded=True)
+        engine = make_engine()
+        engine.on_turn_complete(transcript(tool_pair("c1", "terminal", "plain diagnostic output " * 10)))
+        self.assertEqual(engine.clients, [])
+
+    def test_revoked_consent_is_rechecked_before_the_client_is_built(self):
+        consent = {"on": True}
+        service = InlineService(hold=True)
+        engine = make_engine(service=service, enabled=lambda: consent["on"])
+        engine.on_turn_complete(transcript(tool_pair("c1", "terminal", "diagnostic output " * 10)))
+        self.assertEqual(len(service.held), 1)
+        consent["on"] = False
+        service.held[0]()
+        self.assertEqual(engine.clients, [])
+        self.assertEqual(engine._shared.in_flight, set())
+        engine.on_turn_complete(transcript(tool_pair("c2", "terminal", "more output " * 10)))
+        self.assertEqual(len(service.held), 1)  # disabled: nothing queued
+
+    def test_jev_error_leaves_blocks_unscored_and_closes_client(self):
+        engine = make_engine(StubClient(error=TimeoutError("deadline")))
+        engine.on_turn_complete(transcript(tool_pair("c1", "terminal", "diagnostic output " * 10)))
+        self.assertTrue(engine.clients[0].closed)
+        self.assertEqual((engine.status()["jev_errors"], engine.status()["blocks_scored"]), (1, 0))
+        self.assertEqual(engine._shared.in_flight, set())
+
+    def test_malformed_answers_are_dropped(self):
+        answers = {"b0_kind": {"choice": "delete_everything"}, "b0_retention": {"score": 9}}
+        engine = make_engine(StubClient(answers=answers))
+        engine.on_turn_complete(transcript(tool_pair("c1", "terminal", "diagnostic output " * 10)))
+        self.assertEqual(engine.status()["blocks_scored"], 0)
+
+    def test_turn_end_never_waits_for_jev(self):
+        gate = threading.Event()
+        client = StubClient(gate=gate)
+        service = AsyncDecisionService(max_workers=1, max_pending=4, ttl_seconds=3600.0)
+        engine = make_engine(client, service=service)
+        self.addCleanup(engine.close)
+        self.addCleanup(gate.set)
+        started = time.perf_counter()
+        engine.on_turn_complete(transcript(tool_pair("c1", "terminal", "diagnostic output " * 10)))
+        self.assertLess(time.perf_counter() - started, 0.5)
+        self.assertEqual(client.calls, [])
+        gate.set()
+        deadline = time.monotonic() + 5
+        while engine.status()["blocks_scored"] == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(engine.status()["blocks_scored"], 1)
+        self.assertTrue(client.closed)
+
+
+class CompressTests(unittest.TestCase):
+    def setUp(self):
+        self.diagnostic = "DEBUG trace line\n" * 200
+        self.dead_end = "Running migration...\nERROR: relation users does not exist\n" + "stack frame\n" * 150
+        self.superseded_text = "Let me look at the logs first. " * 40
+        self.keep_tool = "def fix():\n    return 42\n" * 60
+        self.middle = [
+            *tool_pair("c1", "terminal", self.diagnostic),
+            *tool_pair("c2", "terminal", self.dead_end),
+            {"role": "assistant", "content": self.superseded_text},
+            {"role": "user", "content": "Do not change the public API. " * 20},
+            *tool_pair("c3", "read_file", self.keep_tool),
+            *tool_pair("c4", "terminal", "moderately useful output\n" * 80),
+        ]
+        self.messages = transcript(self.middle)
+        self.engine = make_engine()
+        self.engine.model = "fixture/model"
+        remember = self.engine._shared.remember
+        remember(clc._block_id("tool", self.diagnostic), ("superseded_diagnostic", 0))
+        remember(clc._block_id("tool", self.dead_end), ("failed_dead_end", 1))
+        remember(clc._block_id("assistant", self.superseded_text), ("superseded_diagnostic", 1))
+        remember(clc._block_id("user", "Do not change the public API. " * 20), ("superseded_diagnostic", 0))
+        remember(clc._block_id("tool", self.keep_tool), ("active_artifact_or_fix", 0))
+        remember(clc._block_id("tool", "moderately useful output\n" * 80), ("superseded_diagnostic", 2))
+        self.fallback_calls: list = []
+        patcher = mock.patch.object(clc, "build_fallback_compressor", side_effect=self._build_fallback)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _build_fallback(self, **kwargs):
+        calls = self.fallback_calls
+
+        class FakeCompressor:
+            def compress(self, messages, **compress_kwargs):
+                calls.append((kwargs, messages, compress_kwargs))
+                return [messages[0], {"role": "user", "content": "[summary]"}, messages[-1]]
+
+        return FakeCompressor()
+
+    def test_extractive_tombstones_keep_pairing_and_skip_the_llm(self):
+        before = copy.deepcopy(self.messages)
+        started = time.perf_counter()
+        out = self.engine.compress(self.messages, current_tokens=76_000)
+        elapsed = time.perf_counter() - started
+
+        self.assertLess(elapsed, 0.05)
+        self.assertEqual(self.fallback_calls, [])
+        self.assertEqual(self.messages, before)  # caller's list and dicts untouched
+        self.assertEqual(len(out), len(self.messages))
+        by_call = {m.get("tool_call_id"): m for m in out if m.get("role") == "tool"}
+        self.assertEqual(by_call["c1"]["content"],
+                         "[Switchyard compacted: terminal (superseded_diagnostic) — DEBUG trace line]")
+        self.assertEqual(by_call["c2"]["content"],
+                         "[Switchyard compacted: terminal (failed_dead_end) — ERROR: relation users does not exist]")
+        self.assertEqual(by_call["c3"]["content"], self.keep_tool)
+        self.assertEqual(by_call["c4"]["content"], "moderately useful output\n" * 80)
+        call_ids = [call["id"] for m in out if m.get("role") == "assistant" for call in m.get("tool_calls") or []]
+        self.assertEqual(call_ids, ["c1", "c2", "c3", "c4"])
+        self.assertTrue(set(by_call) <= set(call_ids))
+        assistant = next(m for m in out if m.get("content", "").startswith("[Switchyard compacted: assistant"))
+        self.assertIn("(superseded_diagnostic)", assistant["content"])
+        self.assertIn("Do not change the public API. " * 20, [m["content"] for m in out])  # user never tombstoned
+        self.assertEqual(out[:4], self.messages[:4])
+        self.assertEqual(out[-6:], self.messages[-6:])
+        status = self.engine.status()
+        self.assertEqual((status["extractive_compactions"], status["tombstones_written"]), (1, 3))
+        self.assertEqual((self.engine.compression_count, self.engine.last_prompt_tokens), (1, -1))
+
+    def test_protected_head_and_tail_are_never_tombstoned(self):
+        messages = transcript([])
+        messages[-1] = {"role": "tool", "tool_call_id": "t", "content": self.diagnostic}
+        out = self.engine.compress(messages, current_tokens=50_000)
+        self.assertEqual(out[-1]["content"], self.diagnostic)
+
+    def test_insufficient_savings_delegate_to_the_builtin_compressor(self):
+        self.engine.api_key = "fixture-key"
+        out = self.engine.compress(self.messages, current_tokens=99_000, memory_context="mem")
+        self.assertEqual(len(self.fallback_calls), 1)
+        build_kwargs, handed, compress_kwargs = self.fallback_calls[0]
+        self.assertEqual(build_kwargs["model"], "fixture/model")
+        self.assertEqual(build_kwargs["config_context_length"], 100_000)
+        self.assertEqual(build_kwargs["api_key"], "fixture-key")
+        self.assertEqual(compress_kwargs, {"current_tokens": 99_000, "focus_topic": None, "force": False,
+                                           "memory_context": "mem"})
+        self.assertIsNot(handed, self.messages)
+        self.assertEqual(out[1]["content"], "[summary]")
+        self.assertEqual(self.engine.status()["fallback_compactions"], 1)
+        self.assertEqual(self.engine.compression_count, 1)
+
+    def test_forced_focus_compress_uses_the_builtin_compressor(self):
+        self.engine.compress(self.messages, current_tokens=76_000, focus_topic="database", force=True)
+        self.assertEqual(len(self.fallback_calls), 1)
+        self.assertEqual(self.fallback_calls[0][2]["focus_topic"], "database")
+        self.assertTrue(self.fallback_calls[0][2]["force"])
+        self.engine.compress(self.messages, current_tokens=99_000)
+        self.assertEqual(len(self.fallback_calls), 2)  # the compressor is built once and reused
+
+    def test_without_a_host_compressor_the_pruned_list_is_returned(self):
+        with mock.patch.object(clc, "build_fallback_compressor", return_value=None):
+            out = self.engine.compress(self.messages, current_tokens=99_000)
+            self.assertEqual(sum(str(m.get("content")).startswith("[Switchyard compacted:") for m in out), 3)
+            plain = transcript([{"role": "user", "content": "hello"}])
+            self.assertEqual(self.engine.compress(plain, current_tokens=99_000), plain)
+        self.assertEqual(self.engine.status()["extractive_compactions"], 1)
+
+
+class RegistrationTests(HermesHomeTestCase):
+    def setUp(self):
+        super().setUp()
+        plugin.reset_runtime_status()
+        self.addCleanup(plugin.reset_runtime_status)
+
+    def _register(self, config, *, engine_api=True):
+        registered = {"engines": [], "unload": []}
+        settings = dict(config)
+
+        class Context:
+            manifest = SimpleNamespace(key="hermes-switchyard", name="hermes-switchyard")
+
+            def get_config(self, key, default=None):
+                return settings.get(key, default)
+
+            def register_tool(self, **kwargs):
+                pass
+
+            def register_hook(self, name, callback):
+                pass
+
+            def register_command(self, name, handler, **kwargs):
+                pass
+
+            def on_unload(self, callback):
+                registered["unload"].append(callback)
+
+        if engine_api:
+            Context.register_context_engine = lambda self, engine: registered["engines"].append(engine)
+        with mock.patch.object(plugin, "_secret", side_effect=RuntimeError("no secret in unit test")):
+            plugin.register(Context())
+        for engine in registered["engines"]:
+            self.addCleanup(engine.close)
+        return registered, settings
+
+    def test_default_off_registers_no_engine(self):
+        registered, _ = self._register({})
+        self.assertEqual(registered["engines"], [])
+        self.assertEqual(plugin._runtime_status_value("cache_locked_compaction"), {"enabled": False})
+
+    def test_opt_in_registers_engine_unload_and_live_status(self):
+        registered, settings = self._register(
+            {"cache_locked_compaction": True, "cache_locked_compaction_ttl_seconds": 270.0})
+        (engine,) = registered["engines"]
+        self.assertIsInstance(engine, clc.CacheLockedContextEngine)
+        self.assertIsInstance(engine, host_compat.context_engine_base())
+        self.assertEqual(engine.cache_ttl_seconds, 270.0)
+        self.assertIn(engine.close, registered["unload"])
+        status = plugin._runtime_status_value("cache_locked_compaction")
+        self.assertEqual(set(status), {
+            "enabled", "registered", "engine_name", "cache_ttl_seconds", "warm_deferrals",
+            "cold_proactive_triggers", "extractive_compactions", "fallback_compactions", "blocks_scored",
+            "tombstones_written", "jev_calls", "jev_errors", "batches_dropped",
+        })
+        self.assertTrue(status["enabled"] and status["registered"])
+        self.assertEqual(status["engine_name"], "switchyard-cache-locked")
+        settings["public_or_sanitized_data_ack"] = False  # revoking consent disables scoring live
+        self.assertFalse(plugin._runtime_status_value("cache_locked_compaction")["enabled"])
+
+    def test_fails_closed_without_consent_or_host_api(self):
+        registered, _ = self._register({"cache_locked_compaction": True, "public_or_sanitized_data_ack": False})
+        self.assertEqual(registered["engines"], [])
+        self.assertEqual(plugin._runtime_status_value("cache_locked_compaction")["reason"], "data_ack_required")
+        plugin.reset_runtime_status()
+        registered, _ = self._register({"cache_locked_compaction": True}, engine_api=False)
+        self.assertEqual(plugin._runtime_status_value("cache_locked_compaction")["reason"],
+                         "host_context_engine_unavailable")
+
+    def test_ttl_setting_is_clamped(self):
+        registered, _ = self._register({"cache_locked_compaction": True, "cache_locked_compaction_ttl_seconds": 1})
+        self.assertEqual(registered["engines"][0].cache_ttl_seconds, 30.0)
+
+
+@unittest.skipUnless(HERMES_AVAILABLE, "Hermes runtime not importable")
+class LiveHermesContractTests(HermesHomeTestCase):
+    def test_engine_is_a_hermes_context_engine(self):
+        from agent.context_engine import ContextEngine
+
+        engine = make_engine()
+        self.assertIsInstance(engine, ContextEngine)
+        clone = engine.clone_for_agent()
+        clone.update_model("fixture/model", 200_000, provider="fixture")
+        self.assertEqual((clone.context_length, clone.threshold_tokens), (200_000, 150_000))
+        self.assertEqual(engine.context_length, 100_000)
+        self.assertIn("usage_percent", clone.get_status())
+
+    def test_real_plugin_context_accepts_and_clones_the_engine(self):
+        try:
+            from hermes_cli.plugins import PluginManager
+            from hermes_cli.plugins_context import PluginContext
+            from hermes_cli.plugins_manifest import PluginManifest
+            manager = PluginManager()
+        except Exception as exc:  # noqa: BLE001 -- host internals drift; contract test above still runs
+            self.skipTest(f"Hermes PluginManager unavailable: {exc}")
+        ctx = PluginContext(PluginManifest(name="hermes-switchyard"), manager)
+        engine = make_engine()
+        ctx.register_context_engine(engine)
+        self.assertIs(manager._context_engine, engine)
+        per_agent = manager._context_engine.clone_for_agent()
+        self.assertIsNot(per_agent, engine)
+        self.assertIs(per_agent._shared, engine._shared)
+
+    def test_builtin_compressor_seam_builds(self):
+        from agent.context_compressor import ContextCompressor
+
+        built = host_compat.build_fallback_compressor(
+            model="fixture/model", threshold_percent=0.75, protect_first_n=3, protect_last_n=6, quiet_mode=True,
+            config_context_length=100_000, provider="", base_url="", api_key="", api_mode="",
+        )
+        self.assertIsInstance(built, ContextCompressor)
+
+
+class OfflineSeamTests(unittest.TestCase):
+    def test_offline_base_and_missing_compressor(self):
+        with mock.patch.object(host_compat, "host_attr", return_value=None):
+            self.assertIs(host_compat.context_engine_base(), host_compat.FallbackContextEngine)
+            self.assertIsNone(host_compat.build_fallback_compressor(model="m"))
+
+    def test_compressor_constructor_errors_return_none(self):
+        def broken(**kwargs):
+            raise RuntimeError("drift")
+
+        with mock.patch.object(host_compat, "host_attr", return_value=broken):
+            self.assertIsNone(host_compat.build_fallback_compressor(model="m"))
+
+
+if __name__ == "__main__":
+    unittest.main()
