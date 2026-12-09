@@ -2,95 +2,119 @@
 
 Version: 0.6.2
 
-**Switchyard routes small turn decisions in [Hermes Agent](https://github.com/NousResearch/hermes-agent) through Jev, acts only within local limits you set, and writes a local receipt for each one.**
+**Switchyard gives [Hermes Agent](https://github.com/NousResearch/hermes-agent) a fast helper model ([Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev)) for small multiple-choice and yes/no decisions, enforces limits you control on your own machine, and keeps a local receipt of every call.**
 
-Every turn, an AI agent makes small calls: *Which skill fits this request? Does "thanks!" really need maximum reasoning effort? Which button on this page should I click?* Switchyard hands those questions to [Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev), a fast decision model that answers in a few hundred milliseconds. Code in the plugin then acts on the answer within limits you set, and writes a local receipt of what happened.
+During a conversation, an AI agent faces small logistical choices: *Which installed skill fits this task? Does "thanks!" really need maximum thinking effort? Which link on this public documentation page should I click next?* Asking a large frontier model to stop and deliberate over every small routing step wastes tokens and time. Switchyard hands those bounded questions to **Jev** — a fast decision model that answers in a few hundred milliseconds — then checks the answer against local rules before acting.
 
 ![Rail-yard map of Hermes Switchyard: bounded decisions pass local policy before Hermes acts](docs/assets/hermes-switchyard-overview.png)
 
-## New here?
+## New to Hermes? Start here
 
-If these terms are unfamiliar, here is the 30-second version. The [Concepts primer](docs/CONCEPTS.md) has more.
+If any of these terms are new, here is everything you need to read the rest of this page (the [Concepts primer](docs/CONCEPTS.md) goes deeper):
 
-- **Hermes Agent** is an open-source AI agent you chat with in your terminal. It uses a main language model of your choice and can run tools.
-- **A plugin** is an add-on Hermes loads at startup. Switchyard is one.
-- **Jev** is a separate, fast model from TypeSafe for small multiple-choice, scoring, and yes/no questions. You call it through **TypeSafe** or **OpenRouter** with your own API key. It is billed separately from any ChatGPT or Codex subscription.
-- **A skill** is a packaged set of instructions (a `SKILL.md`) that teaches Hermes one kind of task.
+- **Hermes Agent** is an open-source AI assistant you run in your terminal (`hermes chat`), desktop app, or messaging gateway. You pick the **main model** that writes your answers and runs tools.
+- **A plugin** is an add-on Hermes loads when a session starts. Switchyard is a standalone plugin — it never modifies Hermes itself.
+- **A skill** is a folder with a `SKILL.md` instruction guide that teaches Hermes how to handle a specific job (for example, managing Docker containers or triaging GitHub issues).
+- **A toolset** is a named group of tools a Hermes session is allowed to call. Switchyard puts all of its tools in one toolset named `hermes_switchyard`.
+- **Reasoning effort** (`/reasoning` in Hermes) controls how much extra "thinking" budget your main model spends (`low`, `medium`, `high`, `xhigh`, `max`). Switchyard treats your `/reasoning` setting as a **ceiling (cap)**: when you turn on adaptive effort, it can use less effort on easy turns, never more (unless you explicitly opt into post-error raises).
+- **Jev** is a specialized decision model from TypeSafe built for multiple-choice (`Choice`), rating (`Score`), and yes/no (`Noul`) questions — not chat essays. You connect to Jev with your own **TypeSafe** or **OpenRouter** API key. Those small calls are billed by TypeSafe or OpenRouter separately from any ChatGPT, Claude, or Codex subscription.
+- **A receipt** is a small local JSON record saved in your Hermes profile (`plugin-data/hermes-switchyard/`) showing what Switchyard decided, why, how long it took, and whether Jev was called.
 
-## What Switchyard does for you
+## How Switchyard behaves out of the box
 
-| Feature | What you'll notice | On by default? |
+**A fresh install is quiet and zero-overhead.** Out of the box, Switchyard runs **no background hooks, no request middleware, and no automatic Jev calls**, and it never appends status text under Hermes' replies.
+
+- **Ready immediately:** Six explicit Jev decision tools that Hermes (or you) can call on demand when the `hermes_switchyard` toolset is active.
+- **Turn on only what you want:** Background features — adaptive reasoning effort, automatic skill routing, browser/desktop computer use, source prefetch, and tool-output helpers — all default to **off** so nothing adds latency, changes provider prompt caching, or sends message text to Jev until you opt in.
+
+| Feature | Plain-language summary | Default after install |
 | --- | --- | --- |
-| **Decision tools** | Six explicit tools for typed multiple-choice checks, single/multi-skill picks, model recommendations, and re-ranking past-session search. | Available as tools |
-| **Adaptive reasoning effort** | Easy turns like "hi" or "thanks" go out at lower effort while `/reasoning` stays the cap. Inspect decisions with `/switchyard effort status` or `summary` (no reply line appended). **Performance note:** registers `llm_request` middleware and changing effort can invalidate warm provider prompt caches. | No (opt-in) |
-| **Automatic skill routing** | Picks and loads a matching skill from your catalog at turn start. **Performance note:** adds a blocking pre-LLM Jev call before first token on non-light turns. | No (opt-in) |
-| **Computer use** | Exposes `jev_computer_use` under `hermes_switchyard` and adds its system-prompt guidance to drive a public web page or desktop app. | No (opt-in) |
-| **Source prefetch** | Ask "In notes.md, find the retry limit" and the exact passage is ready before Hermes answers. | No (opt-in pilot) |
+| **Decision tools (6)** | On-demand tools for multiple-choice/yes-no checks, picking one or several skills, recommending a model from an approved list, and re-ranking past-session search results. | **Available as tools** (runs only when called) |
+| **Adaptive reasoning effort** | Lowers effort on routine turns (greetings, quick questions) while keeping `/reasoning` as your ceiling. Holds effort steady once a `>= 16k`-token prompt cache is warm so it doesn't break provider caching. | **Off** (opt in with `adaptive_reasoning_effort: true`) |
+| **Automatic skill routing** | Picks and pre-loads a matching skill at the start of a turn so Hermes saves a `skill_view` round-trip. *(Trade-off: adds a pre-reply Jev check on non-trivial turns; pair with `automatic_skill_hosted_detail: descriptions` for best accuracy.)* | **Off** (opt in with `automatic_skill_recommendation: true`) |
+| **Computer use (`jev_computer_use`)** | Drives public `https://` web pages in a clean, throwaway Chromium profile or desktop apps through Hermes' desktop driver, one Jev step at a time. | **Off** (opt in with `computer_use_enabled: true`) |
+| **Source prefetch & tool helpers** | Pre-fetches exact passages from named local files (`evidence_finder_enabled`), trims bulky unused JSON fields in the background (`predictive_field_projection`), or adds extra tool-approval checks. | **Off** (opt-in pilots/experiments) |
 
-Some things Switchyard deliberately does **not** do: it never switches your main model, never logs into websites for you, and never treats "Jev said done" as proof a task is finished.
+**What Switchyard never does:** It never silently switches your main conversation model, never logs into websites or touches your personal browser cookies, and never treats "Jev said done" as proof that a real-world task succeeded.
 
 ## Quickstart
 
-**You need:** Hermes Agent **0.21.3+** (0.21.4+ for adaptive effort; 0.21.6+ for UI/config-command setup), one **TypeSafe** or **OpenRouter** API key, and to be comfortable sending **public or sanitized** task text to that provider. See [Privacy at a glance](#privacy-at-a-glance).
+**Requirements:**
+- **Hermes Agent v1.0+** (or **0.21.3+**; `0.21.4+` for adaptive effort; `0.21.6+` for Desktop Settings and `hermes plugins config`).
+- One API key from **TypeSafe** (lowest latency, direct) or **OpenRouter**.
+- Comfort sending **public or sanitized** text to that provider when you call Jev tools or opt into hosted features (see [Privacy at a glance](#privacy-at-a-glance)).
 
-1. **Install and enable** from the reviewed Hermes catalog:
+### 1. Install and enable the plugin
 
-   ```text
-   hermes plugins install hermes-switchyard --enable
-   ```
+Install the latest reviewed release from the official Hermes plugin catalog:
 
-   Or use the Desktop one-click link: `hermes://plugin/install?catalog=hermes-switchyard` (installs the latest reviewed catalog release). To inspect before enabling, run `hermes plugins install hermes-switchyard --no-enable` and then `hermes plugins enable hermes-switchyard --no-allow-tool-override`.
+```text
+hermes plugins install hermes-switchyard --enable
+```
 
-   To install directly from the public GitHub repository instead (for example to pin an exact reviewed commit, or if a catalog release predates `0.6.1` and you need the `hermes hermes-switchyard` CLI alias):
+Or open the Desktop one-click link: `hermes://plugin/install?catalog=hermes-switchyard`.
 
-   ```text
-   hermes plugins install bgrablin/hermes-switchyard --no-enable
-   hermes plugins enable hermes-switchyard --no-allow-tool-override
-   # or pin a reviewed commit SHA: hermes plugins install bgrablin/hermes-switchyard --ref <SHA> --enable
-   ```
+*(Want to inspect the code before enabling, or install a specific commit directly from GitHub?)*
 
-   Hermes security-scans GitHub source installs first.
+```text
+# Catalog install, inspect first:
+hermes plugins install hermes-switchyard --no-enable
+hermes plugins enable hermes-switchyard --no-allow-tool-override
 
-2. **Add your key.** You type it into a masked prompt, so never paste it into a command, chat, URL, or file:
+# Or install directly from GitHub (Hermes runs a local security scan first):
+hermes plugins install bgrablin/hermes-switchyard --no-enable
+hermes plugins enable hermes-switchyard --no-allow-tool-override
+# Pin an exact reviewed commit SHA:
+hermes plugins install bgrablin/hermes-switchyard --ref <SHA> --enable
+```
 
-   ```text
-   hermes switchyard setup --provider typesafe
-   # or: hermes switchyard setup --provider openrouter
-   ```
+### 2. Save your Jev API key
 
-   On Hermes 0.21.6+, you can also save `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` in Desktop **Settings → Plugins** or `hermes plugins config hermes-switchyard` (stored in `.env`, never `config.yaml`), then run `hermes switchyard ensure-toolsets`.
+Run `setup` to enter your key at a masked prompt (never paste API keys into chat messages, plain CLI arguments, URLs, or `config.yaml`):
 
-3. **Start a fresh Hermes session**, then check that everything is wired up:
+```text
+hermes switchyard setup --provider typesafe
+# or:
+hermes switchyard setup --provider openrouter
+```
 
-   ```text
-   hermes switchyard status --json
-   hermes plugins doctor hermes-switchyard --ci
-   ```
+`setup` saves your key in your Hermes profile's private `.env` store and runs `hermes switchyard ensure-toolsets` so CLI sessions include `hermes_switchyard`.
 
-   `status` should say `ready`. That means your key is present and the six default decision tools are callable (`jev_computer_use` stays `opt_in_disabled` until `computer_use_enabled: true`). It does not make a Jev call.
+> **Desktop & interactive config (Hermes 0.21.6+ / v1.0+):** You can also save `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` in Desktop **Settings → Plugins** or via `hermes plugins config hermes-switchyard`, then run `hermes switchyard ensure-toolsets`.
 
-4. **Optional: make one real (billed) test call** with public sample data:
+### 3. Start a fresh Hermes session and verify readiness
 
-   ```text
-   hermes switchyard test --live --public-or-sanitized-data-ack
-   ```
+Hermes loads plugins when a session starts, so open a **new** terminal session (and run `hermes gateway restart` if you use the messaging gateway), then check status:
 
-   This reports `passed` only after Jev actually answers.
+```text
+hermes switchyard status --json
+hermes plugins doctor hermes-switchyard --ci
+```
 
-**If something looks off:**
+Look for `"status": "ready"`. That confirms your key is saved and the six default decision tools are callable in a fresh session (`jev_computer_use` will show `"reason": "opt_in_disabled"` until you turn on `computer_use_enabled`). `status` is 100% local and makes no network call.
 
-- **The install was blocked by a security scan.** Read the findings before you approve anything. A blocked install is not a success, and adding `--force` just to get past it defeats the point.
-- **A running session doesn't see the plugin.** Sessions load plugins at startup. Start a new session, and run `hermes gateway restart` if you use the gateway.
-- **Doctor passes but something still fails.** Plugin Doctor checks that the plugin is registered. It does not check your account, your key, or answer quality.
-- **For anything else,** see [Troubleshooting](#troubleshooting) or the full [setup guide](docs/SETUP.md).
+### 4. Optional: run one real connectivity check
 
-In an earlier 0.5.4 source-install baseline ([first-run check](docs/FIRST-RUN.md)), the local install steps took about 9 seconds; catalog installs, key entry, and a first live answer were not timed.
+To send a single synthetic yes/no test question to Jev (billed at a tiny fraction of a cent) and confirm your key works end-to-end:
+
+```text
+hermes switchyard test --live --public-or-sanitized-data-ack
+```
+
+It prints `"status": "passed"` only after Jev responds.
+
+**Quick fixes if setup hits a snag:**
+- **Security scan blocked a GitHub install:** Read the reported findings carefully — never blindly add `--force` to bypass a scan warning.
+- **Tools don't show up in an already-open chat:** Start a fresh `hermes chat` session (and `hermes gateway restart` for gateway sessions).
+- **`hermes plugins doctor` prints hook warnings or passes while a call fails:** On a clean default install, `doctor` may warn that Switchyard's opt-in hooks aren't registered while disabled — that is expected when background hooks are off. Conversely, `doctor` only checks local registration, not your API key balance or session toolsets; use `hermes switchyard status --json` for session readiness.
+- **Command name collision with another plugin:** If you also install `nvidia-switchyard`, use `hermes hermes-switchyard <subcommand>` in your terminal and `/hermes-switchyard <subcommand>` inside chat.
+- More help: [Troubleshooting](#troubleshooting) · [Full setup guide](docs/SETUP.md) · [Historical first-run timing](docs/FIRST-RUN.md).
 
 ## What you'll see
 
-On a clean install, Switchyard adds **zero hooks, zero `llm_request` middleware, and no text under assistant replies** — it only registers the six explicit Jev decision tools until you opt into background features.
+Assistant replies stay completely clean — Switchyard never tacks `Reasoning: …` footer lines onto Hermes' answers.
 
-When you opt into adaptive reasoning effort (`adaptive_reasoning_effort: true`) or automatic skill routing (`automatic_skill_recommendation: true`), Switchyard records every decision locally instead of appending `Reasoning: …` lines to assistant replies (`transform_llm_output` is not registered). Use the session commands and local CLI to see what happened:
+Instead, whenever you use Switchyard or opt into adaptive effort / skill routing, you can inspect every decision locally from inside chat or your terminal:
 
 ```text
 /switchyard effort status
@@ -100,241 +124,204 @@ When you opt into adaptive reasoning effort (`adaptive_reasoning_effort: true`) 
     high -> high, consequential request, 218 ms
 ```
 
-Your status bar keeps showing your `/reasoning` level, which is the **cap**. `/switchyard effort status` and `summary` show what was actually **sent** on each turn. (An older historical rendering of appended receipt lines is kept in [docs/assets/effort-receipts-recorded.png](docs/assets/effort-receipts-recorded.png); current releases keep assistant replies clean, and while adaptive-effort middleware is enabled they still strip legacy persisted receipt lines from older histories before replay to the model.)
+Notice how your Hermes status bar still displays your `/reasoning` setting (`high` above): that setting is your **cap (ceiling)**. `/switchyard effort status` and `summary` show what Switchyard actually **sent** on each request. *(Older releases appended a receipt line like [docs/assets/effort-receipts-recorded.png](docs/assets/effort-receipts-recorded.png); current releases keep replies clean and automatically strip legacy receipt lines from older session transcripts before replaying messages when adaptive-effort middleware is active.)*
 
-Useful commands:
+### Everyday commands
 
-| Command | Shows |
-| --- | --- |
-| `/switchyard effort status` | The last effort decision and why |
-| `/switchyard effort summary` | Effort choices this session, with local and cloud counts |
-| `/switchyard effort pin` / `auto` | Always send your level / let Switchyard lower it again |
-| `hermes switchyard wow` / `/switchyard wow` | 7-day read-only local summary, including `recorded_cost` (routing receipts only) and `skills_refetched` |
-| `hermes switchyard receipt` | The latest skill-routing receipt as formatted JSON |
-| `hermes switchyard receipt --human` | A readable summary of the decision, selected skill, verified load result, and (when present) `hosted_gate` reasons, `top_candidate`, and shortlist size |
-| `hermes switchyard receipt --json` | The latest skill-routing receipt as compact JSON |
-| `hermes switchyard stats` | Totals across recent turns, including `hosted_gate_reasons` and `skill_refetched` counts/rates |
+| Command | Where to run it | What it does |
+| --- | --- | --- |
+| `/switchyard effort status` | Inside `hermes chat` | Shows your current cap, the last effort level sent, and why |
+| `/switchyard effort summary` | Inside `hermes chat` | Counts lowered, kept, local, cached, and cloud effort decisions this session |
+| `/switchyard effort pin` / `auto` | Inside `hermes chat` | Pins effort to your exact `/reasoning` level, or returns to automatic lowering |
+| `hermes switchyard wow` (or `/switchyard wow`) | Terminal or chat | Read-only 7-day local summary of turns, pre-loaded skills, re-fetches (`skills_refetched`), and provider-reported `recorded_cost` from retained receipts |
+| `hermes switchyard receipt --human` | Terminal | Plain-English breakdown of the latest skill-routing decision, load status, shortlist size, and any `hosted_gate` reasons (also works with `--last N` or `--session ID`) |
+| `hermes switchyard receipt` / `--json` | Terminal | Latest skill-routing receipt as formatted JSON (default) or compact single-line JSON (`--json`) |
+| `hermes switchyard stats [--since 24h]` | Terminal | Aggregated routing and adaptive-effort counts, latencies, `hosted_gate_reasons`, `skill_refetched` rates, and known vs. unknown Jev costs |
+| `hermes switchyard guide` | Terminal | Prints the local post-install cheat sheet without network access |
 
-`--human` also formats receipt history selected with `--session` or `--last`. JSON remains the default. A receipt records a decision. It does not prove the answer was correct or a browser task finished. More: [adaptive effort](docs/ADAPTIVE-REASONING-EFFORT.md) · [skill routing](docs/AUTOMATIC-INTEGRATION.md).
+*(Remember: a receipt proves what Switchyard decided locally — not that Hermes' final answer was right or that a browser task completed.)* Guides: [Adaptive effort](docs/ADAPTIVE-REASONING-EFFORT.md) · [Automatic skill routing](docs/AUTOMATIC-INTEGRATION.md).
 
 ## Privacy at a glance
 
-Jev is an external service. Here is what each feature sends to it:
+Jev runs on an external service (TypeSafe or OpenRouter). **On a default install, nothing is sent to Jev in the background** — data only leaves your machine when a `jev_*` tool is explicitly called or after you opt into a hosted feature.
 
-| Feature | What goes to Jev | What never goes | How to keep it local |
+| Feature | What goes to Jev (when used or enabled) | What never goes | How to keep it 100% local / off |
 | --- | --- | --- | --- |
-| **Adaptive effort** (off by default) | When opted in: up to 1,200 characters of your **current message**, after secret scrubbing, plus simple status flags | Earlier messages, memory, tool output, files | Leave `adaptive_reasoning_effort` → `false` |
-| **Skill routing** (off by default) | When opted in: up to 4,000 characters of your **current message**, after secret scrubbing, plus your skill **names**. When Hermes supplies no policy for the turn, a local scan runs first; text Hermes explicitly authorizes skips that scan. If you also opt in with `automatic_skill_hosted_detail`, `descriptions` / `excerpt` send bounded detail for stage-two finalists, and `compact_descriptions` sends one scanned, redacted ≤120-character snippet per offered skill in stage one (failing snippets fall back to bare names) | Full skill bodies, history | Leave `automatic_skill_recommendation` → `false`, or set `automatic_skill_routing_mode` → `local_only` |
-| **Decision tools** | What the model passes to the tool. Only `jev_session_search_rerank` redacts anything (both its result cards/previews and the recall question, failing open with `redaction_unavailable` and no provider call when Hermes egress redaction is unavailable) | — | `public_or_sanitized_data_ack` → `false` |
-| **Computer use: browser** (off by default) | When opted in (`computer_use_enabled: true`) and called: the goal and a bounded view of the page (labels, visible text, recent steps). Values you ask it to type are masked out where they echo back (best-effort: a value copied into a host name or transformed by the page can slip through) | Your logins, cookies, files | Leave `computer_use_enabled` → `false` |
-| **Computer use: desktop** (off by default) | When opted in (`computer_use_enabled: true`) and called: the goal, app and window title, control labels, visible context, and recent actions on every step. This is **not** masked, so typed values or signed-in app content can reappear | — | Leave off, or use only on public/sanitized apps and values |
-| **Source prefetch** (off by default) | Your lookup question, plus text from 1–8 files you name (80,000 bytes max in total). If the scrubber would change anything, nothing is sent and Hermes handles the request normally | Anything outside the folder you approve | Leave it off |
-| **Stuck advice** (off, `cross_tool_stuck_detection`) | After three consecutive errors across 2+ tools: up to three redacted error excerpts (≤500 chars each) and generic tool categories, once per scoped turn within a 0.8 s budget ([details](docs/FEATURE-EXPANSION.md)) | Scoped IDs and concrete custom/MCP tool names as metadata | Leave it off |
-| **Smart approval provider** (off, `smart_approval_provider`; also needs `auxiliary.approval.provider: switchyard-approvals`) | Command and operator policy (up to 4,000 chars each) only after local checks pass and scrubbing leaves both unchanged; routes by `auxiliary.approval.model` (defaulting to TypeSafe `jev-latest` when `TYPESAFE_API_KEY` is present, else OpenRouter `typesafe/jev-1.13`) and never sends one provider's key to the other ([details](docs/FEATURE-EXPANSION.md)) | Commands matching known credential/irreversible patterns; inputs over the limits or changed by scrubbing are not sent | Leave it off |
+| **Decision tools** (callable on demand) | The inputs passed to that tool call. Only `jev_session_search_rerank` runs automatic scrubbing (redacting search cards/previews and your recall question, and failing open to local search order if Hermes' scrubber is unavailable). | Unpassed files or full transcripts | Set `public_or_sanitized_data_ack` → `false` to block all tool and effort calls |
+| **Adaptive effort** *(default: off)* | Up to **1,200 characters** of your **current message** (after secret scrubbing) plus basic turn status flags. | Earlier chat history, memory, tool outputs, or files | Leave `adaptive_reasoning_effort` → `false` |
+| **Automatic skill routing** *(default: off)* | Up to **4,000 characters** of your **current message** (after secret scrubbing) plus your skill **names**. If you also opt into `automatic_skill_hosted_detail`, `descriptions` sends bounded ≤400-char descriptions for top finalists, `excerpt` adds ≤1,200-char `SKILL.md` excerpts for top finalists, and `compact_descriptions` sends one scanned, redacted ≤120-char snippet per skill in stage 1 (any snippet failing the local scan falls back to its bare name). | Full `SKILL.md` bodies, conversation history | Leave `automatic_skill_recommendation` → `false`, or set `automatic_skill_routing_mode` → `local_only` |
+| **Computer use: browser** *(default: off)* | The goal and a bounded snapshot of visible page controls, text, and recent steps. Values in `text_inputs` are never sent to Jev directly and are masked on a best-effort basis if the page echoes them back. | Your personal browser profile, logins, cookies, or local files | Leave `computer_use_enabled` → `false` |
+| **Computer use: desktop** *(default: off)* | The goal, app/window title, visible control labels, context text, and recent steps on each action. **Not masked** — anything visible in that app window can appear in control labels. | Other apps not captured | Leave `computer_use_enabled` → `false`, or run only on public/sanitized apps |
+| **Source prefetch** *(default: off)* | Your lookup question plus text from 1–8 files you explicitly name (up to 80,000 bytes total) inside your approved `evidence_finder_root`. If secret scrubbing would alter anything, nothing is sent. | Files outside `evidence_finder_root` | Leave `evidence_finder_enabled` → `false` |
+| **Predictive field projection** *(default: off)* | Up to **800 characters** of your scrubbed **current message** plus fixed field-group labels while an eligible read-only GitHub, web-search, or MCP list tool runs. | Tool arguments, tool results, history, or files | Leave `predictive_field_projection` → `false` |
+| **Cross-tool stuck advice** *(default: off)* | After 3 consecutive errors across 2+ tools: up to three scrubbed error excerpts (≤500 chars each) and generic tool categories (`terminal`, `file`, `other`), once per turn within 0.8 s ([details](docs/FEATURE-EXPANSION.md)). | Session IDs or custom/MCP tool names | Leave `cross_tool_stuck_detection` → `false` |
+| **Smart approval provider** *(default: off; also requires `auxiliary.approval.provider: switchyard-approvals`)* | Command and operator policy (≤4,000 chars each) only after local checks pass and scrubbing changes neither string; routes strictly to TypeSafe or OpenRouter by model slug and never sends one provider's key to the other ([details](docs/FEATURE-EXPANSION.md)). | Commands hitting local credential/irreversible triggers or altered by scrubbing | Leave `smart_approval_provider` → `false` |
 
-Some turns never reach Jev:
+### Built-in local safeguards (and their honest limits)
 
-- Obvious greetings, thanks, unmistakable coding/debugging turns (tracebacks, diffs, multi-file refactors), and warm `>= 16k`-token prompt-cache holds are decided on your machine without calling Jev.
-- When Hermes supplies no policy for the turn, messages with document markings such as `proprietary`, `company confidential`, or a standalone `Confidential` banner stay local.
-- If your Hermes version lacks its secret scrubber, skill routing falls back to local matching and adaptive effort sends only message *shape* (length buckets and flags), no text.
+- **Smart local skips:** Simple greetings/thanks, unmistakable coding or debugging prompts (tracebacks, unified diffs, multi-file refactors), explicit skill names you mention yourself, and warm `>= 16k`-token prompt-cache holds are decided right on your machine with **zero** Jev calls.
+- **Confidentiality banner check:** When Hermes supplies no per-turn egress policy, Switchyard runs a local check first and keeps messages marked `proprietary`, `company/employer/client confidential`, or carrying a standalone `Confidential` banner on your machine. (If Hermes explicitly supplies an allow envelope for the turn, Hermes' policy governs.)
+- **Missing-scrubber fallback:** If an older host lacks Hermes' secret scrubber, skill routing stays local and adaptive effort sends only message *shape* (length buckets and simple flags — zero text).
+- **Local-only helpers:** `consequential_tool_gate`, `repeated_output_compaction`, `retrieved_screen_enabled`, `browser_plan_cache`, `lint-skills`, and `scan-catalog` run strictly on your machine and never call Jev.
+- **Plain-words warning — scrubbing is not magic DLP:** Pattern scrubbing catches recognizable tokens, API keys, URL passwords, auth headers, numeric PIN/OTP assignments, and payment-card numbers, but it cannot recognize novel secret formats or sensitive business prose (and ordinary words like `"password"`, emails, or phone numbers in prompts are not blocked as secrets). `public_or_sanitized_data_ack` records **your** confirmation that inputs are public or sanitized — **never send real credentials, secrets, regulated data, or private employer material through hosted features.**
 
-**The fine print, in plain words:**
-
-- Scrubbing catches *recognizable* secrets such as API keys, passwords in URLs, and auth headers. It is pattern-based and can miss new formats.
-- Ordinary words like "password," and email addresses or phone numbers, are not treated as sensitive.
-- The acknowledgement settings (`public_or_sanitized_data_ack`, `automatic_skill_public_or_sanitized_data_ack`) record *your* promise that inputs are public or sanitized. They are not a data-loss-prevention system.
-- **Don't send secrets, credentials, payment data, or private or employer content** through Switchyard.
-
-On a clean install, **no background feature sends data to Jev automatically** — only explicit `jev_*` tool calls you invoke talk to Jev. If you opt into automatic skill routing or adaptive effort later, you can still keep them local or disable them anytime:
+To force local-only routing or turn off hosted effort at any time (then start a fresh session):
 
 ```text
 hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_routing_mode local_only
 hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort false
 ```
 
-Source prefetch (`evidence_finder_enabled`), stuck advice (`cross_tool_stuck_detection`), and the smart approval provider (`smart_approval_provider`) are off by default and can send data only when you enable them, so leave them off.
-
-The consequential-tool gate (`consequential_tool_gate`), repeated-line compaction, retrieved-text screening, and browser plan cache run only on your machine and send nothing to Jev themselves.
-
-Start a fresh session after changing settings. The full rules are in [setup](docs/SETUP.md) and [automatic routing](docs/AUTOMATIC-INTEGRATION.md).
-
 ## Supported features
 
-The complete list of what Switchyard adds to Hermes:
+Here is the complete inventory of surfaces Switchyard registers with Hermes:
 
 | Surface | Available now | Default |
 | --- | --- | --- |
-| Tools (7) | `jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, `jev_session_search_rerank`, `jev_computer_use` | Callable when the `hermes_switchyard` toolset is selected (see [Toolsets](#toolsets-and-session-exposure)); `jev_computer_use` also needs `computer_use_enabled: true` |
-| Hooks (9) | `pre_llm_call` (skill routing and effort capture), `post_llm_call` (clears capture), `post_tool_call` (effort, skill re-fetches, and speculative verification), `post_api_request` (token counts), `pre_tool_call` (requests approval), `on_tool_start` (experimental field projection), `transform_tool_result` (output handling, stuck advice, and experimental field projection), and `subagent_start` / `subagent_stop` (cohort route observations) | All opt-in |
-| Middleware (2) | `llm_request` adapts effort or defers tool schemas. `tool_execution` plans cohort routes and can reuse a completed verification for a matching foreground terminal call | Opt-in through the corresponding feature settings |
-| Cohort subagent routing | The `switchyard-cohort` delegation backend: for eligible 2–16 task `delegate_task` spawns (otherwise falling back to the default route without calling Jev when tasks fail scanning/redaction, consent is off, or Jev errs), one bounded Jev call informs a local optimizer that picks a configured route per task for join time, cost, and repair risk | Experimental opt-in, unmeasured live: `cohort_delegation_routing: true`, `delegation.backend: switchyard-cohort`, and two or more entries under `delegation.backends.switchyard-cohort.routes` |
-| Speculative verification | After an eligible edit, Jev ranks approved recipes for local execution. Matching foreground terminal calls can reuse a completed result for the declared inputs and execution identity | Experimental opt-in, unmeasured live |
-| CLI | `hermes switchyard setup`, `status`, `test`, `receipt`, `stats`, `guide`, `ensure-toolsets`, `cleanup` (alias: `hermes hermes-switchyard ...` in 0.6.1+ if another plugin claims `switchyard`) | Run when you want |
-| CLI (offline) | `hermes switchyard lint-skills [--json]` flags ambiguous descriptions ([guide](docs/LINT-SKILLS.md)); `hermes switchyard scan-catalog PATH` reviews package/MCP content with hashes and coverage gaps ([guide](docs/FEATURE-EXPANSION.md)) | Explicit only; no network, no edits |
-| Local report | `hermes switchyard wow` and `/switchyard wow` summarize what Switchyard recorded locally, including `recorded_cost` (routing receipts only) and `skills_refetched` ([guide](docs/WOW-LOCAL-REPORT.md)) | Last 7 days; read-only |
+| Tools (7) | `jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, `jev_session_search_rerank`, `jev_computer_use` | Callable when the `hermes_switchyard` toolset is selected (see [Toolsets and session exposure](#toolsets-and-session-exposure)); `jev_computer_use` also requires `computer_use_enabled: true` |
+| Hooks (7) | `pre_llm_call` (skill routing, effort/output/projection capture), `post_llm_call` (clears capture and flushes records), `post_tool_call` (tracks tool outcomes and skill re-fetches), `post_api_request` (prompt-cache token counts); optional `pre_tool_call` (approval escalation), `on_tool_start` (async field-projection kickoff), and `transform_tool_result` (output compaction, stuck advice, and field projection) | All opt-in (`default: false`) |
+| Middleware (1) | `llm_request` applies per-request reasoning effort (and optional decision-tool schema deferral) | Opt-in: registered only when `adaptive_reasoning_effort` or `defer_switchyard_tool_schemas` is `true` (Hermes 0.21.4+ / v1.0+) |
+| CLI | `hermes switchyard setup`, `status`, `test`, `receipt`, `stats`, `guide`, `ensure-toolsets`, `cleanup` (collision-safe alias: `hermes hermes-switchyard ...`) | On demand |
+| CLI (offline) | `hermes switchyard lint-skills [--json]` flags overlapping or empty skill descriptions ([guide](docs/LINT-SKILLS.md)); `hermes switchyard scan-catalog PATH` inspects a local package/MCP folder with hashes and coverage gaps ([guide](docs/FEATURE-EXPANSION.md)) | Explicit only; zero network calls, zero file edits |
+| Local report | `hermes switchyard wow` and `/switchyard wow` summarize 7-day local receipts, including `recorded_cost` and `skills_refetched` ([guide](docs/WOW-LOCAL-REPORT.md)) | Read-only; last 7 days by default (`--days N`) |
 
-What each tool is for:
+### What each of the 7 tools does
 
-- **`jev_skill_select`** picks one skill from a catalog. **`jev_skill_select_many`** picks several for a multi-part task. Neither loads skills; only the automatic hook does that, one skill per turn.
-- **`jev_assess`** asks Jev typed questions (multiple-choice, score, or yes/no) and validates the answers.
-- **`jev_model_route`** and **`jev_model_route_approved`** *recommend* a model. They never switch it.
-- **`jev_session_search_rerank`** reorders Hermes' past-session search results for recall questions.
-- **`jev_computer_use`** drives a public web page or a desktop app, one Jev decision per step.
+- **`jev_assess`** — Asks Jev structured multiple-choice (`choice`), rating (`score`), or yes/no (`noul`) questions over data the model supplies, and validates the response schema.
+- **`jev_skill_select`** — Picks the single best matching skill from a candidate list (or abstains if none clearly fits). Does not auto-load the skill itself.
+- **`jev_skill_select_many`** — Picks multiple skills needed together for a multi-part task. Does not auto-load them.
+- **`jev_model_route`** & **`jev_model_route_approved`** — *Recommend* the most cost-effective capable model from an explicit candidate list or your profile's versioned, unexpired approved model registry ([guide](docs/MODEL-ROUTING.md)). Advisory only (`applied: false`) — they never switch your active model.
+- **`jev_session_search_rerank`** — Re-orders past-session search shortlists from Hermes' lexical `session_search` so recall questions find the right conversation first ([guide](docs/SESSION-SEARCH-RERANK.md)).
+- **`jev_computer_use`** — Runs a step-by-step action loop on a public `https://` web page or a desktop app when `computer_use_enabled: true` ([guide](docs/DOM-BROWSER-BACKEND.md)).
 
-`hermes plugins doctor` reports zero hook registrations by default, or one with source prefetch enabled. With the opt-in features on, several handlers share `pre_llm_call`, `post_tool_call`, and `transform_tool_result`. The manifest lists nine distinct hook kinds, including three optional tool hooks (`pre_tool_call`, `on_tool_start`, and `transform_tool_result`) and two optional subagent observers (`subagent_start` and `subagent_stop`).
+`hermes plugins doctor` reports zero hook registrations by default, or one with source prefetch enabled. When opt-in features are enabled, multiple features share `pre_llm_call`, `post_tool_call`, and `transform_tool_result` across the seven hook types declared in `plugin.yaml`.
 
 ### Automatic source prefetch (opt-in pilot)
 
-Ask Hermes normally: "In notes.md, find the retry limit." With `evidence_finder_enabled` set to `true` and `evidence_finder_root` pointing at an approved folder, Switchyard finds the exact passage before Hermes' first model call. There's no slash command or tool to learn. If the request doesn't fit the pattern, or the evidence is uncertain, Hermes searches and reads files as usual. See [setup and limits](docs/SOURCE-FINDER.md).
-
-### Cohort subagent routing (experimental opt-in, unmeasured live)
-
-Set `cohort_delegation_routing: true` in Switchyard settings and configure `delegation.backend: switchyard-cohort` with two or more candidate entries under `delegation.backends.switchyard-cohort.routes` in Hermes `config.yaml`:
-
-```yaml
-delegation:
-  backend: switchyard-cohort
-  backends:
-    switchyard-cohort:
-      routes:
-        - tier: fast
-          model: fast-model
-        - tier: deep
-          profile: deep-profile
-          label: Deep
-```
-
-Single-task or >16-task calls, control actions (`list`/`steer`/`stop`/`continue`), tasks whose goal or context is flagged by the local scan or altered by redaction, revoked consent, and Jev timeouts or errors all fall back to Hermes' default route without changing `delegate_task` arguments.
-
-### Speculative verification
-
-Enable this only for a workspace you operate with trusted, deterministic checks. Each recipe declares its foreground terminal command, equivalent argument list, and all workspace inputs. Commands run with a reduced environment in a private temporary copy of those inputs. They run with the host process's permissions, so the snapshot provides no OS sandbox.
-
-```yaml
-speculative_verification: true
-public_or_sanitized_data_ack: true
-speculative_verification_root: /path/to/workspace
-speculative_verification_recipes:
-  - id: unit
-    version: "1"
-    description: Run the workspace unit tests
-    command: python -m unittest discover -s tests
-    argv: [python, -m, unittest, discover, -s, tests]
-    inputs: ["src/**/*.py", "tests/**/*.py"]
-```
-
-A matching foreground terminal call reuses a completed result only when it passes an explicit absolute `workdir` resolving to the configured root, the command matches the recipe verbatim (ignoring outer whitespace), no non-recipe `terminal` command has mutated that session's shell environment, and the declared inputs (contents and execute bits) and execution identity still match. Jev receives the edited relative path and screened recipe IDs and descriptions; use public or sanitized names and descriptions because local screening is not DLP. A terminal cache miss uses normal Hermes dispatch immediately without waiting for background work.
+When you set `evidence_finder_enabled: true` and point `evidence_finder_root` at an approved local folder, you can ask naturally — *"In notes.md, what is the retry limit?"* — and Switchyard locates the exact passage before Hermes' first main-model call. If a prompt doesn't match that simple file-lookup shape or confidence is low, Hermes falls back to its normal file tools seamlessly. Details: [Source prefetch guide](docs/SOURCE-FINDER.md).
 
 ## Automatic skill recommendations
 
-**Opt-in (default off).** Enable with `automatic_skill_recommendation: true` (and start a fresh session). At the start of an eligible turn, Switchyard looks at your active profile's skills and works out which one fits. When opted in, it defaults to asking Jev (`hosted_sanitized` + `load`), then loads the winner through Hermes' normal skill loader inside a clear frame so the model sees it is already loaded. **Performance note:** hosted routing adds a blocking pre-LLM Jev call before first token on non-light turns (`automatic_skill_early_light_bypass_before_discover` is on by default so greetings skip catalog discovery). You'll find the details in its receipt.
+**Opt-in (`default: false`).** When you have dozens of skills installed, Hermes normally has to notice a skill in its index and spend an extra tool round calling `skill_view` to read it. Turning on `automatic_skill_recommendation: true` (followed by a fresh session) lets Switchyard pick and pre-load a clearly matching skill before Hermes' first model call.
 
-- **You stay in charge.** If you name a skill yourself, that wins and Switchyard stays out of the way.
-- **It can say "none."** No good match, an unclear answer, or a failed check all mean no skill is loaded, which is normal.
-- **Spill-safe and setup-aware:** if a framed `SKILL.md` would exceed Hermes' `hooks.output_spill.max_chars` limit (10,000 characters by default), Switchyard sends a short pointer instead and records `load_deferred`; skills that still need setup are skipped and fall back to advisory context.
-- **Optional repeat-view dedup:** `automatic_skill_record_skill_view` (default `false`) records pre-loads in Hermes' repeat-view check; keep it off until live re-fetch rates justify its retry/undo trade-off.
-- **Keep it local:** `automatic_skill_routing_mode=local_only` uses on-device word matching only.
-- **Suggest, don't load:** `automatic_skill_consumer_mode=advisory`.
+**Recommended setup for best accuracy:** By default, hosted skill routing sends only bare skill **names** (`automatic_skill_hosted_detail: names`) to maximize privacy, which means Jev has to abstain when two skill slugs look ambiguous. If your skill descriptions are public or non-sensitive, pair routing with `descriptions` so Jev can read short descriptions for the top Stage-2 finalists:
 
-Neither setting affects your normal Hermes model calls or the explicit Jev tools. Gates and receipt fields: [routing details](docs/AUTOMATIC-INTEGRATION.md). Step-by-step setup: [automatic setup](docs/AUTOMATIC-SETUP.md).
+```text
+hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation true
+hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_hosted_detail descriptions
+```
+
+How it stays safe and predictable:
+
+- **Your words always win:** Name a skill explicitly in your prompt and Switchyard steps aside with zero Jev calls (`explicit_override`).
+- **Abstaining is normal:** Greetings, no-overlap turns, and low-confidence matches load nothing instead of guessing wrong.
+- **Zero-refetch framing & spill protection:** Pre-loaded skills are clearly framed so Hermes doesn't waste a duplicate `skill_view` call (`0/48` refetches in live Hermes v1.0.0 testing), and already-present skills aren't re-injected later in the same conversation. If a huge `SKILL.md` would exceed Hermes' `hooks.output_spill.max_chars` limit (`10,000` chars by default), Switchyard sends a compact pointer (`load_deferred`) instead of truncated text, and skills still needing setup fall back to advisory hints.
+- **Privacy & control knobs:** Use `automatic_skill_routing_mode: local_only` for on-device word matching with zero network calls, `automatic_skill_consumer_mode: advisory` for lightweight hints without pre-loading, or `automatic_skill_max_preloaded_skills: 2` when tasks routinely need two skills at once. *(Experimental `automatic_skill_record_skill_view`, default `false`, also marks Hermes' internal repeat-view cache; keep it off unless needed because Hermes retains that mark across undone/retried turns.)*
+
+Full walkthroughs: [Automatic routing setup](docs/AUTOMATIC-SETUP.md) · [How routing gates and receipts work](docs/AUTOMATIC-INTEGRATION.md).
 
 ## Computer use
 
-**Opt-in (default off).** Set `computer_use_enabled: true` and start a fresh session to expose `jev_computer_use` (under the `hermes_switchyard` toolset) and its system-prompt guidance. `jev_computer_use` handles two kinds of goals:
+**Opt-in (`default: false`).** Set `computer_use_enabled: true` and start a fresh session to make `jev_computer_use` callable and include its usage guidance in Hermes' system prompt. It handles two targets:
 
-- **Public web pages:** It opens a fresh, throwaway Chromium profile. It never attaches to your signed-in browser, never logs in, and never uploads files. If a form needs text, the model supplies the values in `text_inputs`. Jev picks *where* to type, and the values are never sent to it directly. Copies that echo back on the page are masked on a best-effort basis.
-- **Desktop apps:** It uses Hermes' Cua Driver on supported systems.
+- **Public `https://` web pages (headless DOM loop):** Launches a fresh, isolated Chromium profile starting from `about:blank` with strict network interception that blocks private/local IPs, non-HTTPS downgrades, logins, file uploads, and popups. If a public search box needs text, Hermes supplies the text in `text_inputs` — Jev chooses *which field* to use without seeing the typed value directly (and page echoes are masked best-effort).
+- **Desktop apps:** Dispatches bounded actions through Hermes' desktop computer-use driver on Windows, macOS, and Linux, re-verifying window and control identity before clicking.
 
-When a run thinks it's finished, it returns a *completion candidate* with `verified: false`. The browser receipt has a stricter dual-gate verified state, but the current loop never reaches it; see the [browser guide](docs/DOM-BROWSER-BACKEND.md#action-evidence). The receipt shows whether it stopped because a local check passed (for example, "the URL equals …") or because Jev decided it was done. Either way, check the result yourself before treating it as done. Destination rules, receipts, and recovery: [browser and desktop guide](docs/DOM-BROWSER-BACKEND.md).
+**Always verify outcomes yourself:** When a run finishes, `jev_computer_use` returns a `completion_candidate`. Desktop runs always report `verified: false`, and browser runs only set `verified: true` when both a pre-fixed local URL/title/text check passes **and** Jev independently confirms `DONE` (early local-predicate stops still report `verified: false`; see [Action evidence](docs/DOM-BROWSER-BACKEND.md#action-evidence)). Full security rules and troubleshooting: [Browser and desktop guide](docs/DOM-BROWSER-BACKEND.md).
 
 ## Toolsets and session exposure
 
-Hermes only lets a session call a plugin tool when that tool's **toolset** is turned on. Switchyard registers its seven tools under one toolset:
+Hermes only allows a conversation to call a plugin tool if that tool's **toolset** is enabled for the session. Switchyard groups its seven tools under a single toolset:
 
 | Toolset | Tools |
 | --- | --- |
 | `hermes_switchyard` | `jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, `jev_session_search_rerank`, `jev_computer_use` |
 
-With Hermes' default selection, it is on, and `hermes switchyard setup` adds it to your CLI toolsets. `jev_computer_use` stays hidden until you set `computer_use_enabled: true`; desktop runs still use Hermes' own computer use tool. One exception: if Hermes' coding focus mode (`agent.coding_context: focus`) is active, it overrides that list for sessions without `-t`. Check with `hermes switchyard status --json`. Watch out when you pin toolsets with `-t`: a pin **replaces** the defaults.
+On a standard setup, `hermes switchyard setup` (or `hermes switchyard ensure-toolsets`) adds `hermes_switchyard` to your CLI toolsets automatically, and `jev_computer_use` stays hidden until `computer_use_enabled: true`.
 
-- Pinning only `hermes_switchyard` exposes the six decision tools, plus computer use when it is enabled.
-- A pin listing only other toolsets exposes none of the seven tools.
+**Two Hermes behaviors new users often trip over:**
 
-To expose all seven in one CLI session, enable computer use and run:
+1. **Coding focus mode (`agent.coding_context: focus`):** When active in Hermes, focus mode picks a minimal coding toolset list for unpinned CLI sessions and ignores `platform_toolsets.cli`. Either leave focus mode or pass `-t` explicitly.
+2. **Pinning toolsets with `-t` (`--toolsets`) *replaces* defaults:**
+   - Pinning `hermes_switchyard` exposes the six decision tools, plus computer use when enabled.
+   - Pinning a list that omits `hermes_switchyard` exposes none of the seven tools (and pinning *only* `hermes_switchyard` hides Hermes' terminal/file tools unless you list them too!).
+
+To expose all seven in one CLI session (after setting `computer_use_enabled: true`), run:
 
 ```text
 hermes -t hermes_switchyard chat
 ```
 
-`hermes switchyard status --json` tells you what a **fresh** session would get. It reports "registered" (Hermes knows the tool) and "callable" (the session can use it) separately. See [Confirm what a session exposes](docs/SETUP.md#confirm-what-a-session-exposes).
+Not sure what a fresh session will see? Run `hermes switchyard status --json` (or add `--toolsets ...`). It checks **registered** (Hermes loaded the plugin) and **callable** (your session toolset selection can actually invoke it) separately. Details: [Confirm what a session exposes](docs/SETUP.md#confirm-what-a-session-exposes).
 
 ## Configuration
 
-Clean installs keep background hooks, `llm_request` middleware, and `jev_computer_use` off so nothing slows down turns you did not opt into. Common adjustments:
+Every optional background feature starts **off** so you can adopt features deliberately. After changing any setting, **start a fresh Hermes session** (and restart the gateway if you use it):
 
-| I want to… | Run |
+| Goal | Command to run |
 | --- | --- |
-| Opt into automatic skill routing | `hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation true` |
-| Keep opted-in skill routing on my machine | `hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_routing_mode local_only` |
-| Get opted-in skill suggestions without auto-loading | `hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_consumer_mode advisory` |
-| Opt into adaptive reasoning effort | `hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort true` |
-| Opt into `jev_computer_use` | `hermes config set plugins.entries.hermes-switchyard.settings.computer_use_enabled true` |
-| Pin `/reasoning` in new sessions when effort is enabled | `hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_mode pinned` |
-| Choose a provider explicitly | `hermes config set plugins.entries.hermes-switchyard.settings.jev_provider typesafe` (or `openrouter`) |
+| Turn on adaptive reasoning effort | `hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort true` |
+| Start new adaptive-effort sessions pinned until `/switchyard effort auto` | `hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_mode pinned` |
+| Turn on automatic skill routing (recommended with `descriptions` detail) | `hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation true` |
+| Let hosted skill routing inspect Stage-2 finalist descriptions | `hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_hosted_detail descriptions` |
+| Keep opted-in skill routing 100% local (no Jev calls) | `hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_routing_mode local_only` |
+| Suggest matching skills without auto-loading them | `hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_consumer_mode advisory` |
+| Turn on `jev_computer_use` | `hermes config set plugins.entries.hermes-switchyard.settings.computer_use_enabled true` |
+| Pick TypeSafe or OpenRouter explicitly instead of `auto` | `hermes config set plugins.entries.hermes-switchyard.settings.jev_provider typesafe` *(or `openrouter`)* |
 
-Start a fresh session after any change. On Hermes 0.21.6+, you can also edit settings interactively with `hermes plugins config hermes-switchyard` or Desktop **Settings → Plugins**. Every setting, grouped by feature and explained: [Configuration reference](docs/CONFIGURATION.md).
+On Hermes 0.21.6+ and v1.0+, you can also toggle every setting in a menu with `hermes plugins config hermes-switchyard` or Desktop **Settings → Plugins**. Every setting, limit, and default is documented in the [Configuration reference](docs/CONFIGURATION.md).
 
 ## Troubleshooting
 
-`hermes switchyard status --json` and routing receipts report a **reason code** when something didn't happen. A reason code names the gate that stopped it; it isn't necessarily a bug:
+When `hermes switchyard status --json` or a routing receipt reports a **reason code**, that code simply names the safety or configuration gate that stopped an action — most are normal guardrails, not crashes:
 
-| Reason | What it means | What to do |
+| Reason code | Plain-English meaning | How to resolve it |
 | --- | --- | --- |
-| `tools_not_registered` / `not_registered` | Hermes didn't register the plugin's tools. | Enable the plugin and start a fresh session. |
-| `tools_not_callable` / `toolset_not_selected` | The tools are registered, but this session hasn't turned on their toolset. | Select `hermes_switchyard`, and check `agent.disabled_toolsets`. |
-| `credential_required` | No key for the provider Switchyard is set to use. | Run `hermes switchyard setup --provider …` for that provider. |
-| `ack_required` | A public/sanitized acknowledgement setting is off. | Decide whether your input is public or sanitized first. Only then turn the setting back on. |
-| `consumer_contract_unmet` | Skill routing is in `advisory` mode, so it won't pay for a Jev call. | Switch to `load` only if you want skills loaded automatically. |
-| `local_scan_restricted_data` / `local_scan_restricted_marking` | The local scan found marked or restricted content, so the turn stayed local. | Keep this input local. Don't try to get around the scan with different wording. |
-| `per_turn_policy_denied` / `per_turn_policy_invalid` | Hermes' own per-turn policy refused hosting, or sent something malformed. | Check the host policy. This turn stays local. |
-| `client_unavailable` / `provider_request_failed` | No working Jev client, or the provider call failed. | Check your key, provider, and account balance, then read the receipt. Don't assume a fallback happened. |
+| `tools_not_registered` / `not_registered` | Hermes hasn't loaded Switchyard's tools yet. | Run `hermes plugins enable hermes-switchyard` and start a **fresh** session. |
+| `tools_not_callable` / `toolset_not_selected` | Tools are loaded, but your current session doesn't include `hermes_switchyard`. | Run `hermes switchyard ensure-toolsets`, check `agent.disabled_toolsets`, or include `hermes_switchyard` in `-t`. |
+| `opt_in_disabled` (on `jev_computer_use`) | Normal default: computer use is turned off. | Leave as-is, or set `computer_use_enabled: true` and start a fresh session if you want it. |
+| `credential_required` | No API key saved for the selected Jev provider (`typesafe` or `openrouter`). | Run `hermes switchyard setup --provider typesafe` (or `openrouter`). |
+| `ack_required` | A public/sanitized data acknowledgement setting was set to `false`. | Keep it `false` for private work, or set it back to `true` only for public/sanitized inputs. |
+| `consumer_contract_unmet` | Skill routing is in `advisory` mode, so Switchyard skips paid Jev calls. | Keep `advisory` for free local hints, or switch `automatic_skill_consumer_mode` to `load`. |
+| `local_scan_restricted_data` / `local_scan_restricted_marking` | Your message contained a confidentiality marking, so Switchyard kept it local. | Expected behavior — keep confidential text local and do not reword prompts to bypass the check. |
+| `per_turn_policy_denied` / `per_turn_policy_invalid` | Hermes' own per-turn egress policy disallowed or malformed the hosted envelope. | Check your host egress policy; this turn stayed local safely. |
+| `client_unavailable` / `provider_request_failed` (or `http_403_*`) | Jev couldn't be reached or rejected the request (for example `http_403_auth` or `http_403_spend_limit`). | Check your API key, provider setting, and account credits, then run `hermes switchyard receipt --human`. Switchyard never silently falls back to another paid provider. |
 
-**Checking adaptive effort decisions:**
+**Why didn't adaptive effort run on my turn?**
+- Adaptive effort defaults to **off** (`adaptive_reasoning_effort: false`) — enable it and start a fresh session (Hermes 0.21.4+ / v1.0+).
+- Check that your active model isn't excluded by `adaptive_reasoning_effort_exclude_models` (defaults to `["typesafe/jev-router*"]`), and inspect decisions with `/switchyard effort status`, `/switchyard effort summary`, or `hermes switchyard stats`.
+- If another plugin (such as `nvidia-switchyard`) claims `switchyard`, use `/hermes-switchyard effort status` in chat and `hermes hermes-switchyard status --json` in your terminal.
 
-- Switchyard does not append `Reasoning: …` lines under replies (`transform_llm_output` is not registered). Use `/switchyard effort status`, `/switchyard effort summary`, or `hermes switchyard stats` instead.
-- Adaptive reasoning effort is **off by default**. Enable `adaptive_reasoning_effort: true`, start a fresh session (Hermes 0.21.4+), and confirm your model does not match `adaptive_reasoning_effort_exclude_models` (default `["typesafe/jev-router*"]`).
-
-`/switchyard effort status` shows the current state. If another installed plugin (such as `nvidia-switchyard`) also registers `hermes switchyard` or `/switchyard`, use the collision-safe aliases `hermes hermes-switchyard <subcommand>` (CLI) and `/hermes-switchyard <subcommand>` (in-session slash command) instead. More status reasons, browser startup, and toolset pins: [setup guide](docs/SETUP.md).
+More diagnostics (including `--browser` startup probes and Windows PowerShell quoting): [Setup guide](docs/SETUP.md).
 
 ## Uninstall and rollback
 
-**Pause it** (keeps the installed files):
+- **Pause temporarily** (keeps installed files and saved receipts):
+  ```text
+  hermes plugins disable hermes-switchyard
+  ```
+- **Roll back to an earlier version:** `hermes plugins update hermes-switchyard` upgrades *forward*. To return to a specific earlier commit, reinstall that reviewed Git commit SHA (`hermes plugins install bgrablin/hermes-switchyard --ref <SHA> --enable`). *(Note: downgrading to `0.6.0` or older drops newer `0.6.1+` receipt fields during the next history compaction.)*
+- **Uninstall completely:** Back up anything you want to keep from `<profile>/plugin-data/hermes-switchyard/`, then run:
+  ```text
+  hermes plugins remove hermes-switchyard
+  ```
+  Start a fresh session afterward (no need to delete your Hermes profile or gateway).
 
-```text
-hermes plugins disable hermes-switchyard
-```
+## What's in this release & measured benchmarks
 
-**Roll back:** `hermes plugins update hermes-switchyard` moves you *forward*, so it is not a rollback. To return to an earlier version, reinstall that exact reviewed Git commit through your normal security review. Note that downgrading to `0.6.0` or earlier causes the next history compaction to drop `receipt-history.jsonl` records containing `0.6.1` optional fields or consumer statuses (`hosted_gate`, `offered_names`, `model_skill_views`, `skill_refetched`, `load_deferred`, `already_loaded`).
+**v0.6.2 + post-0.6.2 updates on `main`:** Fixes approval previews on current Hermes, failed-turn unknown-cost reporting, public-page browser preflight, native terminal output compaction, and human routing receipts ([CHANGELOG.md](CHANGELOG.md)), followed by Hermes **v1.0.0** compatibility alignment, lean opt-in defaults, shared Jev connection pooling, zero-refetch skill pre-loading, a cache-safe monotonic warm-effort latch, and experimental async field projection.
 
-**Remove it** once you no longer need its local data:
+**Excluded after failing evaluation:** Research Navigator (F1, [PR #132](https://github.com/bgrablin/hermes-switchyard/pull/132)) and DOM Progress & Recovery (F2, [PR #135](https://github.com/bgrablin/hermes-switchyard/pull/135)), as well as combined initial turn triage (PR #188), remain **Not included** after failing their frozen end-to-end admission gates. Do not install those closed PRs or copy their settings (see [Issue #139](https://github.com/bgrablin/hermes-switchyard/issues/139)).
 
-```text
-hermes plugins remove hermes-switchyard
-```
-
-Before removing, save any receipts you want from the profile's `plugin-data/hermes-switchyard` folder. Start a fresh session afterwards. Don't delete a shared profile or gateway just to remove this plugin.
-
-## What's in this release
-
-Switchyard v0.6.2 fixes approval previews on current Hermes, failed-turn cost reporting, browser preflight for public pages, native terminal output compaction, and routing receipts. The [changelog](CHANGELOG.md) lists the fixes and compatibility changes.
-
-**Not included:** Research Navigator (F1) and DOM Progress & Recovery (F2) remain excluded after failing their release evaluations ([PR #132](https://github.com/bgrablin/hermes-switchyard/pull/132), [PR #135](https://github.com/bgrablin/hermes-switchyard/pull/135)). Don't install those PRs or copy their settings. Follow-up work is tracked in [issue #139](https://github.com/bgrablin/hermes-switchyard/issues/139).
-
-**Whole-turn Hermes v1.0.0 A/B & refreshed microbenchmarks.** Across 177 live whole-turn runs (`165` sessions, `openai/gpt-6.2-sol` + OpenRouter `typesafe/jev-1.13` at `b97c461`), zero-refetch skill preload hit **0.0% refetches** (`0/48` preloaded turns), opt-in `hosted_detail: descriptions` beat stock Hermes on `large-72` (`−18.4%` API calls, `−11.2%` tokens vs. `stock@60`, `−10.5%` median wall time) while remaining mixed on `scaled-247` (`code/focus`), and opt-in adaptive reasoning effort passed all 3 ABBA gates (`−9.8%` median wall time, `−47.7%` reasoning tokens). Both remain opt-in (`default: false`) until broader workloads clear default-on promotion. All four single-turn text microbenchmarks were also refreshed at `b97c461` (`12/12` single-skill vs. `7/12` lexical, `5/5` multi-skill sets, `3/3` model route, `3/3` typed assess); full tables and provenance live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#proven-vs-stock-hermes-v100-live-whole-turn-ab).
+**Live whole-turn Hermes v1.0.0 A/B results (`177` turns across `165` hermetic sessions at `b97c461`):**
+- **Zero duplicate skill refetches:** `0.0%` refetch rate (`0/48` pre-loaded turns across all five Switchyard routing arms).
+- **Opt-in skill routing (`hosted_detail: descriptions`):** Beat stock Hermes v1.0.0 on the 72-skill `large-72` suite (**−18.4%** main-model API calls, **−11.2%** total tokens vs. `stock@60`, **−10.5%** median wall time, tied recall `17/19`), while staying mixed on aggregate wall time in the 247-skill `coding_context: focus` workspace (`scaled-247`) despite saving a full round-trip on 9 single-skill tasks.
+- **Opt-in adaptive reasoning effort:** Passed all 3 balanced ABBA gates (**−9.8%** median wall time, **−47.7%** median reasoning tokens, prompt-cache read ratio within gate).
+- **Single-turn text microbenchmarks (35 live Jev 1.13 calls at `b97c461`):** `12/12` single-skill picks (vs. `7/12` lexical), `5/5` multi-skill sets, `3/3` model route recommendations, and `3/3` typed assessments. Both automatic features remain opt-in (`default: false`) until broader workloads clear default-on promotion. Full tables, limits, and reproduction commands: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#proven-vs-stock-hermes-v100-live-whole-turn-ab).
 
 ## Learn more
 
-- [Documentation map](docs/README.md): every guide, sorted by what you want to do
-- [Concepts primer](docs/CONCEPTS.md) · [Setup guide](docs/SETUP.md) · [Configuration reference](docs/CONFIGURATION.md)
-- [Changelog](CHANGELOG.md) · [Release process](docs/RELEASE.md) · [Security](SECURITY.md) · [Third-party references](THIRD_PARTY.md) · [Contributing](CONTRIBUTING.md)
+- [Documentation map](docs/README.md) — every guide organized by task
+- [Concepts primer](docs/CONCEPTS.md) · [Setup guide](docs/SETUP.md) · [Configuration reference](docs/CONFIGURATION.md) · [Benchmarks](docs/BENCHMARKS.md)
+- [Changelog](CHANGELOG.md) · [Release process](docs/RELEASE.md) · [Security policy](SECURITY.md) · [Third-party references](THIRD_PARTY.md) · [Contributing](CONTRIBUTING.md)
 - Packaged [Switchyard branding image](docs/assets/hermes-switchyard-branding.png)
