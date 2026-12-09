@@ -60,9 +60,11 @@ class PluginManifestSchemaTests(unittest.TestCase):
                 "post_tool_call",
                 "post_api_request",
                 "on_tool_start",
+                "subagent_start",
+                "subagent_stop",
             ],
         )
-        self.assertEqual(manifest["provides_middleware"], ["llm_request"])
+        self.assertEqual(manifest["provides_middleware"], ["llm_request", "tool_execution"])
 
         schema = manifest["config_schema"]
         self.assertIn("approved_model_registry", schema)

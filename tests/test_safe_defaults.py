@@ -33,8 +33,10 @@ class _Context:
         self.config = dict(config or {})
         self.hooks: list[str] = []
         self.middleware: list[str] = []
+        self.middleware_callbacks: dict[str, object] = {}
         self.tools: dict[str, dict] = {}
         self.prompt_sections: list[str] = []
+        self.delegation_providers: list = []
 
     def get_config(self, key, default=None):
         return self.config.get(key, default)
@@ -44,6 +46,7 @@ class _Context:
 
     def register_middleware(self, name, _callback, **_kwargs):
         self.middleware.append(name)
+        self.middleware_callbacks[name] = _callback
 
     def register_tool(self, *, name, toolset, check_fn=None, **_kwargs):
         self.tools[name] = {"toolset": toolset, "check_fn": check_fn}
@@ -56,6 +59,9 @@ class _Context:
 
     def register_auxiliary_task(self, *_args, **_kwargs):
         pass
+
+    def register_delegation_provider(self, provider):
+        self.delegation_providers.append(provider)
 
 
 def _register(config=None, platform="linux"):
@@ -92,6 +98,8 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["reasoning_effort_adapter"]["enabled"], False)
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["defer_tool_schemas"]["registered"], False)
         self.assertEqual(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"], {"enabled": False})
+        self.assertEqual(hermes_switchyard._RUNTIME_STATUS["cohort_delegation_routing"], {"enabled": False})
+        self.assertEqual(context.delegation_providers, [])
         tool = context.tools["jev_computer_use"]
         self.assertEqual(tool["toolset"], PLUGIN_TOOLSET)
         self.assertEqual(TOOL_TOOLSETS["jev_computer_use"], PLUGIN_TOOLSET)
@@ -135,6 +143,29 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         refused = _register({"predictive_field_projection": True, "public_or_sanitized_data_ack": False})
         self.assertEqual(refused.hooks, [])
 
+    def test_cohort_routing_opt_in_registers_its_middleware_and_observers(self):
+        class DelegationProvider:
+            pass
+
+        with mock.patch("hermes_switchyard.cohort_routing.host_attr", return_value=DelegationProvider):
+            refused = _register({"cohort_delegation_routing": True, "public_or_sanitized_data_ack": False})
+            self.assertEqual((refused.hooks, refused.middleware, refused.delegation_providers), ([], [], []))
+            context = _register({"cohort_delegation_routing": True})
+        self.assertIsInstance(context.delegation_providers[0], DelegationProvider)
+        self.assertEqual(context.hooks, ["subagent_start", "subagent_stop"])
+        self.assertEqual(context.middleware, ["tool_execution"])
+        self.assertIs(hermes_switchyard._RUNTIME_STATUS["cohort_delegation_routing"]["enabled"], True)
+        context.middleware_callbacks["tool_execution"]("delegate_task", {"tasks": [{"goal": "Single"}]}, lambda a: a)
+        self.assertEqual(hermes_switchyard._runtime_status_value("cohort_delegation_routing")["bypassed"], 1)
+
+    def test_cohort_routing_opt_in_without_host_provider_registers_nothing(self):
+        with mock.patch("hermes_switchyard.cohort_routing.host_attr", return_value=None):
+            context = _register({"cohort_delegation_routing": True})
+        self.assertEqual((context.hooks, context.middleware, context.delegation_providers), ([], [], []))
+        self.assertEqual(hermes_switchyard._RUNTIME_STATUS["cohort_delegation_routing"], {
+            "enabled": False, "reason": "host_delegation_provider_unavailable",
+        })
+
     def test_skill_routing_opt_in_registers_its_hooks(self):
         context = _register({"automatic_skill_recommendation": True})
         self.assertIn("pre_llm_call", context.hooks)
@@ -162,6 +193,7 @@ class DefaultValueTests(unittest.TestCase):
             "computer_use_enabled": "false",
             "defer_switchyard_tool_schemas": "false",
             "predictive_field_projection": "false",
+            "cohort_delegation_routing": "false",
         }
         for key, value in expected.items():
             with self.subTest(setting=key):
