@@ -37,6 +37,7 @@ class _Context:
         self.tools: dict[str, dict] = {}
         self.prompt_sections: list[str] = []
         self.delegation_providers: list = []
+        self.unload_callbacks: list = []
 
     def get_config(self, key, default=None):
         return self.config.get(key, default)
@@ -62,6 +63,9 @@ class _Context:
 
     def register_delegation_provider(self, provider):
         self.delegation_providers.append(provider)
+
+    def on_unload(self, callback):
+        self.unload_callbacks.append(callback)
 
 
 def _register(config=None, platform="linux"):
@@ -99,6 +103,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["defer_tool_schemas"]["registered"], False)
         self.assertEqual(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"], {"enabled": False})
         self.assertEqual(hermes_switchyard._RUNTIME_STATUS["cohort_delegation_routing"], {"enabled": False})
+        self.assertEqual(hermes_switchyard._RUNTIME_STATUS["speculative_verification"], {"enabled": False})
         self.assertEqual(context.delegation_providers, [])
         tool = context.tools["jev_computer_use"]
         self.assertEqual(tool["toolset"], PLUGIN_TOOLSET)
@@ -166,6 +171,44 @@ class CleanInstallRegistrationTests(unittest.TestCase):
             "enabled": False, "reason": "host_delegation_provider_unavailable",
         })
 
+    def test_speculative_verification_registers_only_with_valid_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "check.py").touch()
+            config = {
+                "speculative_verification": True,
+                "public_or_sanitized_data_ack": True,
+                "speculative_verification_root": str(root),
+                "speculative_verification_recipes": [{
+                    "id": "check", "version": "1", "description": "Run the check",
+                    "command": "python check.py", "argv": ["python", "check.py"],
+                    "inputs": ["check.py"],
+                }],
+            }
+            for key, value in (
+                ("speculative_verification", False), ("public_or_sanitized_data_ack", False),
+                ("speculative_verification_root", ""), ("speculative_verification_root", "relative"),
+                ("speculative_verification_recipes", []), ("speculative_verification_recipes", [{}]),
+            ):
+                with self.subTest(key=key, value=value):
+                    refused = _register({**config, key: value})
+                    self.assertEqual((refused.hooks, refused.middleware), ([], []))
+            ctx = _register(config)
+            self.assertEqual(ctx.hooks, ["post_tool_call"])
+            self.assertEqual(ctx.middleware, ["tool_execution"])
+            callback = ctx.middleware_callbacks["tool_execution"]
+            self.assertEqual(
+                callback("terminal", {"command": "python check.py", "workdir": str(root)}, lambda _: "native"),
+                "native",
+            )
+            status = hermes_switchyard._runtime_status_value("speculative_verification")
+            self.assertTrue(status["enabled"])
+            self.assertEqual(status["cache_misses"], 1)
+            ctx.config["public_or_sanitized_data_ack"] = False
+            self.assertFalse(hermes_switchyard._runtime_status_value("speculative_verification")["enabled"])
+            self.assertEqual(len(ctx.unload_callbacks), 1)
+            ctx.unload_callbacks[0]()
+
     def test_skill_routing_opt_in_registers_its_hooks(self):
         context = _register({"automatic_skill_recommendation": True})
         self.assertIn("pre_llm_call", context.hooks)
@@ -194,6 +237,7 @@ class DefaultValueTests(unittest.TestCase):
             "defer_switchyard_tool_schemas": "false",
             "predictive_field_projection": "false",
             "cohort_delegation_routing": "false",
+            "speculative_verification": "false",
         }
         for key, value in expected.items():
             with self.subTest(setting=key):

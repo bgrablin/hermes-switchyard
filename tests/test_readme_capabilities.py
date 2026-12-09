@@ -199,6 +199,16 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="switchyard-manifest-home-") as home, mock.patch.dict(
             os.environ, {"HERMES_HOME": home}
         ), mock.patch("hermes_switchyard.cohort_routing.host_attr", return_value=object):
+            root = Path(home).resolve()
+            (root / "tests.py").touch()
+            context.config.update(
+                speculative_verification=True,
+                speculative_verification_root=str(root),
+                speculative_verification_recipes=[{
+                    "id": "unit", "version": "1", "description": "Run unit tests",
+                    "command": "python tests.py", "argv": ["python", "tests.py"], "inputs": ["tests.py"],
+                }],
+            )
             register(context)
         for kind, key, registered in (
             ("hook", "provides_hooks", context.hooks),
@@ -240,6 +250,15 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
                 register(context)
         self.assertNotIn("pre_tool_call", context.hooks)
         self.assertNotIn("transform_tool_result", context.hooks)
+        self.assertNotIn("post_tool_call", context.hooks)
+        self.assertNotIn("tool_execution", context.middleware)
+
+    def test_speculative_verification_is_documented_as_experimental(self):
+        features = _features_section(_readme_text())
+        row = next(line for line in features.splitlines() if line.startswith("| Speculative verification |"))
+        self.assertIn("Experimental opt-in, unmeasured live", row)
+        for setting in ("speculative_verification", "speculative_verification_root", "speculative_verification_recipes"):
+            self.assertIn(f"{setting}:", features)
 
     def test_readme_prose_hook_registration_counts_match_register(self):
         default_ctx = _RecordingContext()

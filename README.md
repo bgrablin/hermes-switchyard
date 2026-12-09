@@ -165,9 +165,10 @@ The complete list of what Switchyard adds to Hermes:
 | Surface | Available now | Default |
 | --- | --- | --- |
 | Tools (7) | `jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, `jev_session_search_rerank`, `jev_computer_use` | Callable when the `hermes_switchyard` toolset is selected (see [Toolsets](#toolsets-and-session-exposure)); `jev_computer_use` also needs `computer_use_enabled: true` |
-| Hooks (9) | `pre_llm_call` (skill routing and effort capture), `post_llm_call` (clears capture), `post_tool_call` (reconsiders effort, notes skill re-fetches), `post_api_request` (token counts); optional `pre_tool_call` (requests approval), `on_tool_start` (experimental opt-in field projection, unmeasured live), `transform_tool_result` (output handling, stuck advice, and experimental field projection), and `subagent_start` / `subagent_stop` (passive cohort route observations) | All opt-in |
-| Middleware (2) | `llm_request` sets the reasoning effort for each request; `tool_execution` plans cohort routes for a `delegate_task` spawn without changing its arguments | Opt-in: `llm_request` only when `adaptive_reasoning_effort` or `defer_switchyard_tool_schemas` is `true` (Hermes 0.21.4+); `tool_execution` only when `cohort_delegation_routing` is `true` |
+| Hooks (9) | `pre_llm_call` (skill routing and effort capture), `post_llm_call` (clears capture), `post_tool_call` (effort, skill re-fetches, and speculative verification), `post_api_request` (token counts), `pre_tool_call` (requests approval), `on_tool_start` (experimental field projection), `transform_tool_result` (output handling, stuck advice, and experimental field projection), and `subagent_start` / `subagent_stop` (cohort route observations) | All opt-in |
+| Middleware (2) | `llm_request` adapts effort or defers tool schemas. `tool_execution` plans cohort routes and can reuse a completed verification for a matching foreground terminal call | Opt-in through the corresponding feature settings |
 | Cohort subagent routing | The `switchyard-cohort` delegation backend: for eligible 2–16 task `delegate_task` spawns (otherwise falling back to the default route without calling Jev when tasks fail scanning/redaction, consent is off, or Jev errs), one bounded Jev call informs a local optimizer that picks a configured route per task for join time, cost, and repair risk | Experimental opt-in, unmeasured live: `cohort_delegation_routing: true`, `delegation.backend: switchyard-cohort`, and two or more entries under `delegation.backends.switchyard-cohort.routes` |
+| Speculative verification | After an eligible edit, Jev ranks approved recipes for local execution. Matching foreground terminal calls can reuse a completed result for the declared inputs and execution identity | Experimental opt-in, unmeasured live |
 | CLI | `hermes switchyard setup`, `status`, `test`, `receipt`, `stats`, `guide`, `ensure-toolsets`, `cleanup` (alias: `hermes hermes-switchyard ...` in 0.6.1+ if another plugin claims `switchyard`) | Run when you want |
 | CLI (offline) | `hermes switchyard lint-skills [--json]` flags ambiguous descriptions ([guide](docs/LINT-SKILLS.md)); `hermes switchyard scan-catalog PATH` reviews package/MCP content with hashes and coverage gaps ([guide](docs/FEATURE-EXPANSION.md)) | Explicit only; no network, no edits |
 | Local report | `hermes switchyard wow` and `/switchyard wow` summarize what Switchyard recorded locally, including `recorded_cost` (routing receipts only) and `skills_refetched` ([guide](docs/WOW-LOCAL-REPORT.md)) | Last 7 days; read-only |
@@ -204,6 +205,25 @@ delegation:
 ```
 
 Single-task or >16-task calls, control actions (`list`/`steer`/`stop`/`continue`), tasks whose goal or context is flagged by the local scan or altered by redaction, revoked consent, and Jev timeouts or errors all fall back to Hermes' default route without changing `delegate_task` arguments.
+
+### Speculative verification
+
+Enable this only for a workspace you operate with trusted, deterministic checks. Each recipe declares its foreground terminal command, equivalent argument list, and all workspace inputs. Commands run with a reduced environment in a private temporary copy of those inputs. They run with the host process's permissions, so the snapshot provides no OS sandbox.
+
+```yaml
+speculative_verification: true
+public_or_sanitized_data_ack: true
+speculative_verification_root: /path/to/workspace
+speculative_verification_recipes:
+  - id: unit
+    version: "1"
+    description: Run the workspace unit tests
+    command: python -m unittest discover -s tests
+    argv: [python, -m, unittest, discover, -s, tests]
+    inputs: ["src/**/*.py", "tests/**/*.py"]
+```
+
+A matching foreground terminal call reuses a completed result only when it passes an explicit absolute `workdir` resolving to the configured root, the command matches the recipe verbatim (ignoring outer whitespace), no non-recipe `terminal` command has mutated that session's shell environment, and the declared inputs (contents and execute bits) and execution identity still match. Jev receives the edited relative path and screened recipe IDs and descriptions; use public or sanitized names and descriptions because local screening is not DLP. A terminal cache miss uses normal Hermes dispatch immediately without waiting for background work.
 
 ## Automatic skill recommendations
 
