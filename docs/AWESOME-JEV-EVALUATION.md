@@ -169,4 +169,4 @@ remain unqualified. This decision does not enable the pilot by default, release
 it, or install it in an active profile. PR #187 is stacked into #183's feature
 branch; merging it does not by itself put the feature on main.
 
-The aggregate covers 80 case-level measurements. The benchmark uses explicit answer grades and two percentile calculations. The aggregation script is `evaluation/awesome_jev/summarize_native.py`.
+The aggregate covers 80 case-level measurements. The benchmark uses explicit answer grades and two percentile calculations. The aggregation script, `evaluation/awesome_jev/summarize_native.py`, was removed from the tree after v0.6.2 and is archived in git history at [v0.6.2](https://github.com/bgrablin/hermes-switchyard/blob/v0.6.2/evaluation/awesome_jev/summarize_native.py).

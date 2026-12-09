@@ -134,14 +134,16 @@ must remain byte-for-byte unchanged.
 Jev does not choose which evidence to keep, summarize, or drop. Switchyard does
 not replace the native `ContextCompressor` or change its mandatory threshold,
 summary, tail protection, or session-search recovery. The timing probe in
-`evaluation/feature_expansion` asks `new_topic` and `refers_back` in shadow only.
+`evaluation/feature_expansion` (archived in git history at
+[v0.6.2](https://github.com/bgrablin/hermes-switchyard/tree/v0.6.2/evaluation/feature_expansion)) asks `new_topic` and `refers_back` in shadow only.
 Correct topic classification alone does not establish retained recall, lower
 end-to-end latency, or a better compaction policy. Native summary/recovery remains
 the baseline for any future long-session evaluation.
 
 The rejected head/tail filter from [#196](https://github.com/bgrablin/hermes-switchyard/pull/196)
-is not shipped. The retained regression probe,
-`python evaluation/tool_output_filter_counterexample.py`, checks the synthetic
+is not shipped. The regression probe,
+`evaluation/tool_output_filter_counterexample.py` (archived in git history at
+[v0.6.2](https://github.com/bgrablin/hermes-switchyard/blob/v0.6.2/evaluation/tool_output_filter_counterexample.py)), checked the synthetic
 middle-digest fixture and the full-output preservation improvement. This is
 operator utility and preservation evidence; downstream latency, billed tokens,
 total cost, and broad task success are unmeasured. The broader
