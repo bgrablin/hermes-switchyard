@@ -82,6 +82,18 @@ class CrossTurnDedupTests(HermesHomeTestCase):
         stale = _history(format_preloaded_skill(SKILL, BODIES[SKILL]))
         self.assertEqual(self._turn(hook, "t2", stale)["context"], format_preloaded_skill(SKILL, changed[SKILL]))
 
+    def test_edited_body_is_resent_once_then_deduplicated(self):
+        bodies = dict(BODIES)
+        hook = _hook(bodies=bodies)
+        first = self._turn(hook, "t1", [])
+        self.assertEqual(first["context"], format_preloaded_skill(SKILL, BODIES[SKILL]))
+
+        bodies[SKILL] = "# Docker management\nEdited body."
+        second = self._turn(hook, "t2", _history(first["context"]))
+        self.assertEqual(second["context"], format_preloaded_skill(SKILL, bodies[SKILL]))
+        third = self._turn(hook, "t3", _history(second["context"]))
+        self.assertEqual(third["context"], format_already_loaded_skill(SKILL))
+
     def test_recorder_stub_does_not_hide_a_copy_the_live_context_lost(self):
         def recorder(name, task_id):
             raise SkillAlreadyLoaded(name)

@@ -753,18 +753,18 @@ class EarlyStopLocalGuardTests(unittest.TestCase):
                 self.assertEqual(len(sink), 2)
 
     def test_local_guard_promotes_nominee_even_when_top_k_is_full_or_one(self):
-        # 1/6 token overlap (~0.167): passes >=0.15 guard, below 0.20 regular promote.
+        # Exact overlap score = 0.1667 (passes >=0.15 guard, strictly below 0.20 ordinary promote).
         rows = [
             {"name": "alpha-a", "description": "unrelated helper one"},
             {"name": "alpha-b", "description": "unrelated helper two"},
-            {"name": "himalaya", "description": "Check IMAP messages quickly from cli shell."},
+            {"name": "himalaya", "description": "oslo prague lisbon dublin athens tokyo"},
         ]
         for top_k in (1, 2):
             with self.subTest(top_k=top_k):
                 sink: list[dict] = []
                 transport = _scripted({"alpha-a": 0.4, "alpha-b": 0.3}, needs1=0.05, stage2_pick="himalaya", sink=sink)
                 result = run_two_stage(
-                    task="check imap", candidates=rows, client=client_for(transport),
+                    task="tokyo paris berlin madrid rome vienna", candidates=rows, client=client_for(transport),
                     config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_DESCRIPTIONS, recheck_top_k=top_k),
                 )
                 self.assertTrue(result["early_stop_local_guard"])

@@ -1934,12 +1934,14 @@ def _preload_block_present(messages: list[Any], name: str, body: str) -> bool:
     for message in messages:
         if not isinstance(message, Mapping) or message.get("role") != "user":
             continue
-        value = message.get("api_content") or message.get("content")
-        parts = value if isinstance(value, list) else [value]
-        for part in parts:
-            text = part.get("text") if isinstance(part, Mapping) else part
-            if isinstance(text, str) and header in text and block in text:
-                return True
+        for value in (message.get("api_content"), message.get("content")):
+            if not value:
+                continue
+            parts = value if isinstance(value, list) else [value]
+            for part in parts:
+                text = part.get("text") if isinstance(part, Mapping) else part
+                if isinstance(text, str) and header in text and block in text:
+                    return True
     return False
 
 
@@ -2397,13 +2399,23 @@ def build_pre_llm_call_hook(
             """Return ``(status, context)`` for one skill body, skipping a live repeat."""
             digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
             with preload_lock:
-                prior = preloaded.get(session_key, {}).get(name) if session_key else None
+                session_skills = preloaded.get(session_key) if session_key else None
+                prior = session_skills.get(name) if session_skills is not None else None
             if (
                 prior == digest
                 and live_messages is not None
                 and _preload_block_present(live_messages, name, body)
             ):
-                return "already_loaded", format_already_loaded_skill(name)
+                note = format_already_loaded_skill(name)
+                if not _fits_hook_context(f"{prefix}\n\n{note}" if prefix else note, limit_source):
+                    return "load_deferred", format_deferred_skill(name)
+                if session_key is not None:
+                    with preload_lock:
+                        cached_skills = preloaded.get(session_key)
+                        if cached_skills is not None and name in cached_skills:
+                            preloaded.move_to_end(session_key)
+                            cached_skills.move_to_end(name)
+                return "already_loaded", note
             framed = format_preloaded_skill(name, body)
             if not _fits_hook_context(f"{prefix}\n\n{framed}" if prefix else framed, limit_source):
                 # Hermes would spill the framed body to disk and keep only
