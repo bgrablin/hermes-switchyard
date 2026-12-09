@@ -71,6 +71,7 @@ _UNREGISTERED_RUNTIME_STATUS = {
     "cohort_delegation_routing": None,
     "speculative_verification": None,
     "predictive_skill_staging": None,
+    "cache_locked_compaction": None,
 }
 _RUNTIME_STATUS = dict(_UNREGISTERED_RUNTIME_STATUS)
 
@@ -151,6 +152,7 @@ def _publish_runtime_status(
             "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
             "speculative_verification": _runtime_status_value("speculative_verification"),
             "predictive_skill_staging": _runtime_status_value("predictive_skill_staging"),
+            "cache_locked_compaction": _runtime_status_value("cache_locked_compaction"),
         }
     )
 
@@ -1081,6 +1083,7 @@ def _cli_handler(args):
             "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
             "speculative_verification": _runtime_status_value("speculative_verification"),
             "predictive_skill_staging": _runtime_status_value("predictive_skill_staging"),
+            "cache_locked_compaction": _runtime_status_value("cache_locked_compaction"),
             "tool_exposure": exposure,
             "toolset_composition": _toolset_composition(),
         }
@@ -1317,8 +1320,8 @@ def _cli_handler(args):
         return 2
     provider = args.provider
     key_name = "TYPESAFE_API_KEY" if provider == "typesafe" else "OPENROUTER_API_KEY"
-    from hermes_cli.config import save_env_value
-    from hermes_cli.secret_prompt import masked_secret_prompt
+    save_env_value = require_host_attr("hermes_cli.config", "save_env_value")
+    masked_secret_prompt = require_host_attr("hermes_cli.secret_prompt", "masked_secret_prompt")
 
     value = masked_secret_prompt(f"{key_name}: ").strip()
     if not value:
@@ -1442,7 +1445,7 @@ def _setup_cli(parser):
 
 
 def _secret(provider: str = "auto"):
-    from agent.secret_scope import get_secret as scoped_value
+    scoped_value = require_host_attr("agent.secret_scope", "get_secret")
     names = {
         "typesafe": ("TYPESAFE_API_KEY",),
         "openrouter": ("OPENROUTER_API_KEY",),
@@ -1562,7 +1565,7 @@ def _load_skill_context(name: str, *, task_id: str | None = None) -> str:
     that still needs setup is not pre-loaded, so the model sees its readiness
     status from its own ``skill_view``.
     """
-    from tools.skills_tool import skill_view
+    skill_view = require_host_attr("tools.skills_tool", "skill_view")
     response = (
         skill_view(name=name, task_id=task_id)
         if task_id is not None
@@ -1725,6 +1728,12 @@ def register(ctx):
             projector = PredictiveProjector(client, enabled=lambda: setting_bool("predictive_field_projection", False) and setting_bool("public_or_sanitized_data_ack", True))
             ctx.register_hook("pre_llm_call", projector.capture_intent)
             ctx.register_hook("on_tool_start", projector.on_tool_start)
+            on_unload = getattr(ctx, "on_unload", None)
+            if callable(on_unload):
+                try:
+                    on_unload(projector.service.shutdown)
+                except Exception:  # noqa: BLE001 -- unload callback is optional
+                    pass
         _RUNTIME_STATUS["predictive_field_projection"] = projector.status() if projector else {"enabled": False}
         if pruning or stuck or projector:
             def transform_result(**kwargs):
@@ -1779,6 +1788,46 @@ def register(ctx):
             else:
                 verification_status["reason"] = "valid_root_and_recipes_required"
     _RUNTIME_STATUS["speculative_verification"] = verification_status
+
+    cache_locked_status: dict[str, Any] = {"enabled": False}
+    _LIVE_STATUS_READERS.pop("cache_locked_compaction", None)
+    if setting_bool("cache_locked_compaction", False):
+        if not standing_ack:
+            cache_locked_status["reason"] = "data_ack_required"
+        elif not callable(getattr(ctx, "register_context_engine", None)):
+            cache_locked_status["reason"] = "host_context_engine_unavailable"
+        else:
+            from .cache_locked_compaction import DEFAULT_CACHE_TTL_SECONDS, CacheLockedContextEngine
+
+            ttl = _config_float(
+                ctx_get_config(ctx, "cache_locked_compaction_ttl_seconds", default=DEFAULT_CACHE_TTL_SECONDS),
+                default=DEFAULT_CACHE_TTL_SECONDS, minimum=30.0, maximum=86_400.0,
+            )
+            engine = CacheLockedContextEngine(
+                client, cache_ttl_seconds=ttl,
+                send_excerpts=setting_bool("cache_locked_compaction_send_excerpts", False),
+                enabled=lambda: setting_bool("cache_locked_compaction", False)
+                and setting_bool("public_or_sanitized_data_ack", True),
+            )
+            try:
+                registration = ctx.register_context_engine(engine)
+            except Exception:  # noqa: BLE001 -- a host that rejects the engine keeps its compressor
+                engine.close()
+                cache_locked_status["reason"] = "host_context_engine_rejected"
+            else:
+                if registration is None or registration is False:
+                    engine.close()
+                    cache_locked_status["reason"] = "host_context_engine_rejected"
+                else:
+                    on_unload = getattr(ctx, "on_unload", None)
+                    if callable(on_unload):
+                        try:
+                            on_unload(engine.close)
+                        except Exception:  # noqa: BLE001 -- unload callback is optional
+                            pass
+                    _LIVE_STATUS_READERS["cache_locked_compaction"] = engine.status
+                    cache_locked_status = engine.status()
+    _RUNTIME_STATUS["cache_locked_compaction"] = cache_locked_status
 
     session_search_choice_confidence = _config_float(
         ctx_get_config(ctx, "session_search_rerank_choice_confidence_threshold", default=0.8),
@@ -1906,6 +1955,7 @@ def register(ctx):
         two_stage=two_stage_config,
         excerpt_loader=_load_skill_excerpt,
         predictive_stager=stager,
+        min_catalog_size=ctx_get_config(ctx, "automatic_skill_min_catalog_size", default=0),
     )
     if stager is not None and automatic_hook is None:
         stager.close()
@@ -2232,7 +2282,8 @@ def register(ctx):
         session_search_rerank_handler,
         decision_tools_available,
     )
-    if hasattr(ctx, "register_skill"):
+    # Off by default: an idle install adds no skill to the model's Skills index.
+    if setting_bool("expose_operations_skill", False) and hasattr(ctx, "register_skill"):
         import inspect
 
         skill_path = Path(__file__).parent / "skills" / "hermes-switchyard-operations" / "SKILL.md"

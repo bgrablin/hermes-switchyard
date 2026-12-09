@@ -14,15 +14,24 @@ Optional and drifting Hermes host seams (``agent.*``, ``tools.*``, ``hermes_cli.
 ``gateway.*`` and top-level host modules) are reached through :func:`host_attr` /
 :func:`require_host_attr` so a moved or renamed seam degrades to the caller's fallback.
 Private host helpers get a named wrapper here that also absorbs signature drift:
-``_get_platform_tools``, ``_doctor_runtime`` and ``_reasoning_fields``.
+``_get_platform_tools``, ``_doctor_runtime``, ``_reasoning_fields`` and
+``_context_pruned_argument_paths``.
 ``tests/test_host_compat.py`` rejects private host imports anywhere else.
+The public ``ContextEngine`` base and built-in ``ContextCompressor`` are reached
+through :func:`context_engine_base` / :func:`context_compressor_base` /
+:func:`build_fallback_compressor`, which degrade to an offline stand-in or None
+when Hermes is not installed. :func:`host_cache_phase` reads the prompt-cache clock.
 """
 
 from __future__ import annotations
 
+import copy
 import importlib
 import inspect
-from collections.abc import Callable
+import os
+import sys
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
 from typing import Any
 
 
@@ -34,6 +43,16 @@ def require_host_attr(module: str, name: str) -> Any:
         raise
     except Exception as exc:  # noqa: BLE001 -- moved name or a host module that fails to import
         raise ImportError(f"Hermes host seam {module}.{name} is unavailable") from exc
+
+
+def require_host_module(module: str) -> Any:
+    """Return the Hermes host ``module``; raise ImportError when it is missing."""
+    try:
+        return importlib.import_module(module)
+    except ImportError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- a host module that fails to import
+        raise ImportError(f"Hermes host module {module} is unavailable") from exc
 
 
 def host_attr(module: str, name: str) -> Any:
@@ -108,6 +127,178 @@ def detect_hardline_command(command: str) -> bool | None:
             except Exception:  # noqa: BLE001 -- fail closed when incomplete-scan status cannot be read
                 return None
     return verdict
+
+
+def _loaded_host_attr(module_name: str, attr_name: str) -> Any:
+    """Read an attribute only if ``module_name`` is already imported in this process."""
+    module = sys.modules.get(module_name)
+    return getattr(module, attr_name, None) if module is not None else None
+
+
+_HOOK_ID_KEYS = ("task_id", "session_id", "tool_call_id", "turn_id", "api_request_id", "conversation_id")
+
+
+def _context_text(context: Mapping[str, Any], key: str) -> str:
+    value = context.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def authorize_speculative_terminal(command: str, args: Mapping[str, Any], context: Mapping[str, Any]) -> bool:
+    """True only when Hermes' pre-dispatch policy would run this ``terminal`` call unchanged.
+
+    ``tool_execution`` middleware runs before Hermes authorizes a call, so a plugin that
+    answers without ``next_call`` repeats those checks: hosted-scope refusal, thread tool
+    whitelists, the compressed-argument guard, hardline/deny/dangerous command policies
+    (failing closed on incomplete scans), and, when Hermes' lifecycle is loaded, every
+    ``pre_tool_call`` hook. Any refusal, hook result, argument change, or error returns
+    False so the call takes normal dispatch.
+    """
+    try:
+        refusal = host_attr("tools.context", "hosted_tool_refusal")
+        if callable(refusal) and refusal("terminal") is not None:
+            return False
+        whitelist = _loaded_host_attr("hermes_cli.plugins", "_thread_tool_whitelist")
+        allowed_tools = getattr(whitelist, "allowed", None) if whitelist is not None else None
+        if allowed_tools is not None and "terminal" not in allowed_tools:
+            return False
+        pruned = (host_attr("agent.tool_dispatch_helpers", "_context_pruned_argument_paths")
+                  or _loaded_host_attr("agent.tool_executor", "_context_pruned_argument_paths"))
+        if callable(pruned) and pruned("terminal", dict(args)):
+            return False
+        # Unconditional floor (hardline, runtime self-delete, approvals.deny, incomplete scans).
+        preconfirmed = host_attr("tools.approval", "check_preconfirmed_command_guards")
+        if callable(preconfirmed):
+            verdict = preconfirmed(command, "local", has_host_access=True)
+            if not isinstance(verdict, Mapping) or verdict.get("approved") is not True:
+                return False
+        hardline_seam = host_attr("tools.approval", "detect_hardline_command")
+        hardline_verdict = detect_hardline_command(command)
+        if hardline_verdict is True or (callable(hardline_seam) and hardline_verdict is not False):
+            return False
+        dangerous = host_attr("tools.approval", "detect_dangerous_command")
+        if callable(dangerous):
+            found = dangerous(command)
+            if not isinstance(found, tuple) or not found or found[0] is not False:
+                return False
+        remote_writes = host_attr("tools.approval", "detect_remote_writes")
+        if callable(remote_writes) and remote_writes(command):
+            return False
+        invoke_hook = _loaded_host_attr("hermes_cli.lifecycle", "invoke_hook")
+        if callable(invoke_hook):
+            hook_args = copy.deepcopy(dict(args))
+            ids = {key: _context_text(context, key) for key in _HOOK_ID_KEYS}
+            trace = context.get("middleware_trace")
+            results = invoke_hook("pre_tool_call", tool_name="terminal", args=hook_args,
+                                  middleware_trace=list(trace) if isinstance(trace, list) else [], **ids)
+            # A block, approval request, rewrite, or any other directive needs Hermes' own path.
+            if any(result is not None for result in results or ()) or hook_args != dict(args):
+                return False
+    except Exception:  # noqa: BLE001 -- unreadable policy never serves a cached result
+        return False
+    return True
+
+
+def finalize_terminal_result(*, command: str, returncode: int, output: str, workdir: str | None,
+                             command_cwd: str, context: Mapping[str, Any]) -> str | None:
+    """Shape a local foreground result with Hermes' terminal finalizer, or None when absent.
+
+    The finalizer redacts secrets, truncates, adds exit-code hints, and records
+    verification evidence. Errors propagate so callers can fall back to normal dispatch.
+    """
+    finalize = host_attr("tools.terminal_tool_result", "finalize_foreground_result")
+    if not callable(finalize):
+        return None
+    task_id = _context_text(context, "task_id") or None
+    session_id = _context_text(context, "session_id") or None
+    result = _call_with_supported_kwargs(
+        finalize, command=command, result={"output": output, "returncode": returncode}, env=None,
+        env_type="local", effective_task_id=task_id or "default", task_id=task_id, session_id=session_id,
+        session_key=session_id or task_id or "", workdir=workdir, command_cwd=command_cwd, approval_note=None,
+    )
+    if not isinstance(result, str):
+        raise TypeError("Hermes terminal finalizer returned a non-string result")
+    return result
+
+
+def redact_terminal_output(output: str, command: str) -> str | None:
+    """Hermes' command-aware terminal redaction, or None when this host cannot redact."""
+    redactor = host_attr("agent.redact", "redact_terminal_output")
+    if not callable(redactor):
+        return None
+    try:
+        redacted = redactor(output, command)
+    except Exception:  # noqa: BLE001 -- drifted seam: caller uses its own redactor
+        return None
+    return redacted if isinstance(redacted, str) else None
+
+
+def session_cwd(task_id: Any = None) -> str | None:
+    """Return the calling session's recorded terminal cwd, or None when the host cannot say."""
+    task = task_id if isinstance(task_id, str) and task_id else None
+    overrides_fn = _loaded_host_attr("tools.terminal_tool", "resolve_task_overrides")
+    if callable(overrides_fn) and task is not None:
+        try:
+            overrides = overrides_fn(task)
+        except Exception:  # noqa: BLE001 -- drifted host seam
+            overrides = None
+        if isinstance(overrides, dict):
+            override_cwd = overrides.get("cwd")
+            if isinstance(override_cwd, str) and override_cwd.strip():
+                return override_cwd.strip()
+    reader = _loaded_host_attr("tools.terminal_tool", "tool_session_cwd")
+    if not callable(reader):
+        return None
+    try:
+        value = reader(task)
+    except Exception:  # noqa: BLE001 -- drifted or unavailable host seam
+        return None
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def terminal_backend_is_local(task_id: Any = None) -> bool:
+    """True only when Hermes' active terminal backend is provably ``local`` (fail closed)."""
+    reader = host_attr("terminal_backends.terminal_scope", "terminal_env")
+    if callable(reader):
+        try:
+            env_type = reader("TERMINAL_ENV", "local")
+        except Exception:  # noqa: BLE001 -- refusal scope or drifted seam: fail closed
+            return False
+    else:
+        env_type = os.environ.get("TERMINAL_ENV", "local")
+    task = task_id if isinstance(task_id, str) and task_id else None
+    overrides_fn = _loaded_host_attr("tools.terminal_tool", "resolve_task_overrides")
+    if callable(overrides_fn) and task is not None:
+        try:
+            overrides = overrides_fn(task)
+        except Exception:  # noqa: BLE001 -- fail closed if task overrides cannot be read
+            return False
+        if isinstance(overrides, dict):
+            override_type = overrides.get("env_type")
+            if isinstance(override_type, str) and override_type.strip():
+                env_type = override_type
+    return isinstance(env_type, str) and env_type.strip().lower() == "local"
+
+
+def scope_terminal_cwd() -> tuple[bool, str | None]:
+    """Return ``(ok, expanded_cwd)`` from Hermes' scope-aware ``TERMINAL_CWD``.
+
+    Returns ``(False, None)`` under a terminal policy refusal so callers never fall back
+    to the launch process's ambient environment or working directory.
+    """
+    reader = host_attr("agent.runtime_cwd", "scope_terminal_cwd")
+    if callable(reader):
+        try:
+            raw = reader()
+        except Exception:  # noqa: BLE001 -- active refusal scope: fail closed
+            return False, None
+    else:
+        raw = os.environ.get("TERMINAL_CWD", "")
+    if not isinstance(raw, str):
+        return True, None
+    stripped = raw.strip()
+    if not stripped or stripped in {".", "auto", "cwd"}:
+        return True, None
+    return True, os.path.expanduser(stripped)
 
 
 def host_redactor(ctx: Any) -> Callable[[str], str] | None:
@@ -204,6 +395,134 @@ def ctx_get_config(ctx: Any, key: str, default: Any = None) -> Any:
     if key in settings:
         return settings[key]
     return default
+
+
+class FallbackContextEngine(ABC):
+    """Offline stand-in for Hermes' public ``agent.context_engine.ContextEngine``.
+
+    Used only when Hermes is not importable (unit tests, packaging checks), so a
+    context engine module still imports. It mirrors the public attributes and
+    default methods the host reads; it is never registered with a live host.
+    """
+
+    last_prompt_tokens: int = 0
+    last_completion_tokens: int = 0
+    last_total_tokens: int = 0
+    threshold_tokens: int = 0
+    context_length: int = 0
+    compression_count: int = 0
+    threshold_percent: float = 0.75
+    protect_first_n: int = 3
+    protect_last_n: int = 6
+    emit_automatic_compaction_status: bool = True
+
+    @abstractmethod
+    def update_from_response(self, usage: dict[str, Any]) -> None: ...
+
+    @abstractmethod
+    def should_compress(self, prompt_tokens: int | None = None) -> bool: ...
+
+    def should_compress_info(self, prompt_tokens: int | None = None) -> tuple[bool, str | None]:
+        return self.should_compress(prompt_tokens), None
+
+    @abstractmethod
+    def compress(
+        self, messages: list[dict[str, Any]], current_tokens: int | None = None,
+        focus_topic: str | None = None, force: bool = False, memory_context: str = "",
+    ) -> list[dict[str, Any]]: ...
+
+    def on_turn_complete(self, messages: list[dict[str, Any]], usage: dict[str, Any] | None = None,
+                         **kwargs: Any) -> None:
+        return None
+
+    def on_session_start(self, session_id: str, **kwargs: Any) -> None:
+        return None
+
+    def on_session_end(self, session_id: str, messages: list[dict[str, Any]]) -> None:
+        return None
+
+    def on_session_reset(self) -> None:
+        self.last_prompt_tokens = 0
+        self.last_completion_tokens = 0
+        self.last_total_tokens = 0
+        self.compression_count = 0
+
+    def get_status(self) -> dict[str, Any]:
+        last_prompt = max(self.last_prompt_tokens, 0)
+        return {
+            "last_prompt_tokens": last_prompt,
+            "threshold_tokens": self.threshold_tokens,
+            "context_length": self.context_length,
+            "usage_percent": min(100, last_prompt / self.context_length * 100) if self.context_length else 0,
+            "compression_count": self.compression_count,
+        }
+
+    def clone_for_agent(self) -> Any:
+        return copy.deepcopy(self)
+
+    def update_model(self, model: str, context_length: int, base_url: str = "", api_key: str = "",
+                     provider: str = "", api_mode: str = "") -> None:
+        self.context_length = context_length
+        self.threshold_tokens = int(context_length * self.threshold_percent)
+
+
+def context_engine_base() -> type:
+    """Return Hermes' public ``ContextEngine`` ABC, or :class:`FallbackContextEngine` offline."""
+    base = host_attr("agent.context_engine", "ContextEngine")
+    return base if isinstance(base, type) else FallbackContextEngine
+
+
+def context_compressor_base() -> type:
+    """Return Hermes' built-in ``ContextCompressor`` class, else :func:`context_engine_base`.
+
+    Subclassing the stock compressor keeps its zero-LLM ``prune_tool_results_only``, session
+    lifecycle and anti-thrash state; hosts without it get the plain engine base.
+    """
+    base = host_attr("agent.context_compressor", "ContextCompressor")
+    return base if isinstance(base, type) else context_engine_base()
+
+
+def host_cache_phase(source: Any) -> str | None:
+    """``"warm"`` / ``"cold"`` from Hermes' ``agent.prompt_cache_clock``, or None when it cannot say.
+
+    ``source`` is a ``CacheWindow`` (or its dict payload) or an agent the clock can read.
+    Only the clock's certain verdicts count; an unknown window, a missing seam or any
+    host error returns None so the caller keeps its own estimate.
+    """
+    if source is None:
+        return None
+    warm = host_attr("agent.prompt_cache_clock", "cache_certainly_warm")
+    cold = host_attr("agent.prompt_cache_clock", "cache_certainly_cold")
+    if not callable(warm) or not callable(cold):
+        return None
+    try:
+        window = source
+        if not isinstance(source, dict) and not hasattr(source, "guaranteed_until"):
+            reader = host_attr("agent.prompt_cache_clock", "cache_window")
+            window = reader(source) if callable(reader) else None
+        if window is None:
+            return None
+        if warm(window):
+            return "warm"
+        if cold(window):
+            return "cold"
+    except Exception:  # noqa: BLE001 -- clock drift or storage errors: no verdict
+        return None
+    return None
+
+
+def build_fallback_compressor(**kwargs: Any) -> Any | None:
+    """Build Hermes' built-in ``ContextCompressor`` with the keywords this Hermes accepts.
+
+    Returns None when Hermes is not installed or the compressor cannot be built.
+    """
+    compressor = host_attr("agent.context_compressor", "ContextCompressor")
+    if not callable(compressor):
+        return None
+    try:
+        return _call_with_supported_kwargs(compressor, **kwargs)
+    except Exception:  # noqa: BLE001 -- drifted constructor or missing model metadata
+        return None
 
 
 def register_auxiliary_task(ctx: Any, key: str, **kwargs: Any) -> bool:

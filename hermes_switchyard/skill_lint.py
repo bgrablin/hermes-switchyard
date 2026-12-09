@@ -196,8 +196,9 @@ def lint_catalog(rows: Any, *, include_style: bool = False) -> dict[str, Any]:
 
 def discover_report(*, include_style: bool = False) -> dict[str, Any]:
     """Ask Hermes for the already-discovered catalog, without opening a skill body."""
-    from tools.skills_tool import skills_list
+    from .host_compat import require_host_attr
 
+    skills_list = require_host_attr("tools.skills_tool", "skills_list")
     raw = skills_list()
     if isinstance(raw, str) and len(raw) > MAX_RESPONSE_CHARS:
         raise CatalogError("catalog_too_large")

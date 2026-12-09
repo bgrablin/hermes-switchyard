@@ -253,7 +253,13 @@ class SecondaryCliAliasAndGuideTests(unittest.TestCase):
                     with redirect_stdout(buf):
                         code = cli_commands[alias]["handler_fn"](parser.parse_args(["wow", "--json"]))
                     self.assertEqual(code, 0)
-                    outputs[alias] = json.loads(buf.getvalue())
+                    payload = json.loads(buf.getvalue())
+                    # Drop wall-clock window timestamps so a 1-second rollover between calls cannot flake.
+                    window = payload.get("window")
+                    if isinstance(window, dict):
+                        self.assertEqual(set(window), {"days", "from", "to"})
+                        payload["window"] = {"days": window["days"]}
+                    outputs[alias] = payload
                 self.assertEqual(outputs["switchyard"], outputs["hermes-switchyard"])
 
     def test_after_install_guide_is_trimmed_and_preserves_disclosures(self):

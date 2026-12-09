@@ -574,10 +574,11 @@ class PredictiveSkillStager:
                 return
             for index, (name, description) in enumerate(batch):
                 vector = [_noul(answers, f"s{index}_{facet}") for facet in FACET_IDS]
+                if not all(value is not None for value in vector) or not self._is_enabled():
+                    continue
                 with self._lock:
-                    still_valid = self._invalidation_gen == gen
-                if still_valid and all(value is not None for value in vector) and self._is_enabled():
-                    self.cache.put(name, description, vector)  # type: ignore[arg-type]
+                    if self._invalidation_gen == gen:
+                        self.cache.put(name, description, vector)  # type: ignore[arg-type]
         finally:
             with self._lock:
                 self._fingerprinting -= keys
@@ -587,7 +588,7 @@ class PredictiveSkillStager:
             return 0
         with self._lock:
             self._invalidation_gen += 1
-        return self.cache.invalidate(name)
+            return self.cache.invalidate(name)
 
     def on_skill_lifecycle(self, action: Any = None, skill_name: Any = None, **_: Any) -> None:
         """Drop a skill's fingerprints when Hermes reports it created, edited, or removed."""

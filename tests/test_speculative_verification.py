@@ -42,7 +42,13 @@ class VerificationTests(unittest.TestCase):
         self.client.decide.return_value = {"answers": {"affected_0": {"noul": 0.8}, "acceptance_0": {"score": 3}}}
         self.factory = mock.Mock(return_value=self.client)
         self.enterContext(mock.patch.object(spec, "redact_for_jev", side_effect=lambda text: (text, None)))
-        self.enterContext(mock.patch.dict(os.environ, {ENV_KEY: "normal", AMBIENT_KEY: "fixture"}))
+        hermes_home = self.enterContext(tempfile.TemporaryDirectory(prefix="switchyard-spec-home-"))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "HERMES_HOME": hermes_home, ENV_KEY: "normal", AMBIENT_KEY: "fixture",
+        }))
+        os.environ.pop("TERMINAL_CWD", None)
+        os.environ.pop("TERMINAL_ENV", None)
+        self.session_cwd = self.enterContext(mock.patch.object(spec.host_compat, "session_cwd", return_value=None))
 
     def create(self, *raw):
         verifier = spec.SpeculativeVerifier(
@@ -153,7 +159,8 @@ class VerificationTests(unittest.TestCase):
         self.assertFalse((self.root / "run-marker").exists())
         self.assertEqual(self.terminal(verifier), "native")
         self.input.write_text("one", encoding="utf-8")
-        self.assertEqual(json.loads(self.terminal(verifier)), {"output": "one normal\n", "exit_code": 3})
+        hit = json.loads(self.terminal(verifier))
+        self.assertEqual((hit["output"].strip(), hit["exit_code"]), ("one normal", 3))
         with mock.patch.dict(os.environ, {ENV_KEY: "different"}):
             self.assertEqual(self.terminal(verifier), "native")
         with mock.patch.dict(os.environ, {AMBIENT_KEY: "different"}):
@@ -283,11 +290,14 @@ class VerificationTests(unittest.TestCase):
             os.chmod(helper, 0o600)
             self.assertEqual(self.terminal(verifier), "native")
 
-        # Non-recipe terminal call taints that session's persistent env without blocking other sessions.
+        # A shell-state command taints that session's persistent env; it also retires results computed before it.
         verifier = self.create()
         self.edit(verifier)
         self.wait(verifier)
         self.assertEqual(self.terminal(verifier, session_id="s-dirty", command="export SWITCHYARD_TEST_MODE=two"), "native")
+        self.assertEqual(self.terminal(verifier, session_id="s-clean"), "native")
+        self.edit(verifier)
+        self.wait(verifier)
         self.assertEqual(self.terminal(verifier, session_id="s-dirty"), "native")
         self.assertEqual(json.loads(self.terminal(verifier, session_id="s-clean"))["exit_code"], 3)
 
@@ -295,7 +305,9 @@ class VerificationTests(unittest.TestCase):
         crlf = self.create({**self.recipe, "argv": [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\r\\n')"]})
         self.edit(crlf)
         self.wait(crlf)
-        self.assertEqual(json.loads(self.terminal(crlf)), {"output": "ok\n", "exit_code": 0})
+        crlf_hit = json.loads(self.terminal(crlf))
+        self.assertEqual((crlf_hit["output"].strip(), crlf_hit["exit_code"]), ("ok", 0))
+        self.assertNotIn("\r", crlf_hit["output"])
         noisy = self.create({**self.recipe, "argv": [sys.executable, "-c", "print('x' * 4096)"]})
         with mock.patch.object(spec, "MAX_OUTPUT_BYTES", 512):
             self.edit(noisy)
@@ -321,3 +333,216 @@ class VerificationTests(unittest.TestCase):
             default_v.close()
             high_v.close()
             low_v.close()
+
+    def test_v4a_patch_paths_are_extracted_validated_and_deduplicated(self):
+        single = "*** Begin Patch\n*** Update File: sample.txt\n@@\n-one\n+two\n*** End Patch\n"
+        self.assertEqual(spec._v4a_paths(single), ["sample.txt"])
+        multi = (
+            "*** Begin Patch\n*** Update File: sample.txt\n*** Move to: moved.txt\n"
+            "***Add File:  docs/new.txt \n*** Delete File: old.txt\n*** Update File: sample.txt\n"
+            "*** Move File: a.txt -> b.txt\n*** End Patch"
+        )
+        self.assertEqual(spec._v4a_paths(multi), ["sample.txt", "moved.txt", "docs/new.txt", "old.txt", "a.txt", "b.txt"])
+        for empty in (None, 7, "", "*** Begin Patch\n*** End Patch"):
+            self.assertIsNone(spec._v4a_paths(empty))
+
+        verifier = self.create()
+        with mock.patch.object(spec, "_run_bounded", return_value=(0, "")):
+            self.edit(verifier, tool_name="patch", args={"mode": "patch", "patch": single}, result='{"success": true}')
+            self.wait(verifier)
+            self.edit(verifier, tool_name="patch", args={"mode": "patch", "patch": multi}, result='{"success": true}')
+            self.wait(verifier)
+        sent = [call.args[0]["edited_paths"] for call in self.client.decide.call_args_list]
+        self.assertEqual(sent, [["sample.txt"], ["sample.txt", "moved.txt", "docs/new.txt", "old.txt", "a.txt", "b.txt"]])
+        # Any path outside the root rejects the whole patch before Jev.
+        for patch in ("*** Update File: ../outside.txt\n", f"*** Update File: sample.txt\n*** Add File: {self.root.parent / 'x'}\n"):
+            self.edit(verifier, tool_name="patch", args={"mode": "patch", "patch": patch}, result='{"success": true}')
+        self.edit(verifier, tool_name="write_file", args={"patch": single}, result='{"success": true}')
+        self.assertEqual(verifier.status()["edits_seen"], 2)
+
+    def test_omitted_workdir_uses_session_cwd_only_when_it_is_the_root(self):
+        verifier = self.create()
+        self.edit(verifier)
+        self.wait(verifier)
+        downstream = mock.Mock(return_value="native")
+        hit = verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1", cwd=str(self.root))
+        self.assertEqual(json.loads(hit)["exit_code"], 3)
+        other = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for kwargs in ({"cwd": str(other)}, {"cwd": "relative"}, {}):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(verifier.tool_execution(
+                    "terminal", {"command": COMMAND, "workdir": "  "}, downstream, session_id="s1", **kwargs), "native")
+        # The recorded session cwd, then TERMINAL_CWD, then the process cwd, stand in for a missing hook cwd.
+        self.session_cwd.return_value = str(self.root)
+        self.assertNotEqual(verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1", task_id="t"), "native")
+        self.session_cwd.assert_called_with("t")
+        self.session_cwd.return_value = None
+        with mock.patch.dict(os.environ, {"TERMINAL_CWD": str(other)}), mock.patch.object(spec.os, "getcwd", return_value=str(self.root)):
+            self.assertEqual(verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"), "native")
+        with mock.patch.object(spec.os, "getcwd", return_value=str(self.root)):
+            self.assertNotEqual(verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"), "native")
+        # Non-local terminal backends and refusal scopes must never serve host-executed cache results.
+        with mock.patch.object(spec.host_compat, "terminal_backend_is_local", return_value=False):
+            self.assertEqual(
+                verifier.tool_execution("terminal", {"command": COMMAND, "workdir": str(self.root)}, downstream, session_id="s1"),
+                "native",
+            )
+            self.assertEqual(
+                verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1", cwd=str(self.root)),
+                "native",
+            )
+        with mock.patch.object(spec.host_compat, "scope_terminal_cwd", return_value=(False, None)), \
+                mock.patch.object(spec.os, "getcwd", return_value=str(self.root)):
+            self.assertEqual(
+                verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"),
+                "native",
+            )
+        # Sentinel TERMINAL_CWD values (".", "auto", "cwd") fall back to process cwd when backend is local.
+        with mock.patch.dict(os.environ, {"TERMINAL_CWD": "auto"}), \
+                mock.patch.object(spec.os, "getcwd", return_value=str(self.root)):
+            self.assertNotEqual(
+                verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"),
+                "native",
+            )
+
+    def test_virtualenv_links_and_vendor_trees_are_skipped(self):
+        outside = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (outside / "lib.txt").touch()
+        self.link(self.root / ".venv", outside)
+        (self.root / "node_modules" / "pkg").mkdir(parents=True)
+        (self.root / "node_modules" / "pkg" / "readme.txt").touch()
+        (self.root / "pkg").mkdir()
+        (self.root / "pkg" / "inner.txt").touch()
+        self.assertEqual(spec._input_paths(self.root, ["**/*.txt"]), {self.input, self.root / "pkg" / "inner.txt"})
+        self.assertEqual(len(spec.parse_recipes([self.recipe], self.root)), 1)
+
+    def test_newer_edit_supersedes_a_pending_run(self):
+        verifier = self.create()
+        with mock.patch.object(spec, "_run_bounded", return_value=(0, "")) as run:
+            # A newer edit before the Jev call skips Jev entirely.
+            with verifier._lock:
+                verifier._edit_gen = 1
+            verifier._verify(["sample.txt"], 0)
+            self.client.decide.assert_not_called()
+            # A newer edit during the Jev call skips every recipe run.
+            def decide_then_edit(*args, **kwargs):
+                verifier._edit_gen += 1
+                return self.client.decide.return_value
+            with mock.patch.object(self.client, "decide", side_effect=decide_then_edit):
+                verifier._verify(["sample.txt"], verifier._edit_gen)
+            run.assert_not_called()
+            # A newer edit before the subprocess or the cache write leaves no result.
+            recipe = next(iter(verifier._recipes.values()))
+            verifier._execute(recipe, verifier._edit_gen - 1)
+            run.assert_not_called()
+            def run_then_edit(*args, **kwargs):
+                verifier._edit_gen += 1
+                return 0, "stale"
+            run.side_effect = run_then_edit
+            verifier._execute(recipe, verifier._edit_gen)
+            run.assert_called_once()
+        self.assertEqual(verifier.status()["runs_completed"], 0)
+        self.assertEqual(self.terminal(verifier), "native")
+        # Each accepted edit advances the generation.
+        before = verifier._edit_gen
+        self.edit(verifier)
+        self.wait(verifier)
+        self.assertEqual(verifier._edit_gen, before + 1)
+
+    def test_spec_hit_after_unrelated_command(self):
+        verifier = self.create()
+        self.edit(verifier)
+        self.wait(verifier)
+        # A non-recipe command after the run retires that result for every session ...
+        self.assertEqual(self.terminal(verifier, command="ls -la"), "native")
+        self.assertEqual(self.terminal(verifier, session_id="s-other"), "native")
+        # ... but does not disable reuse for the session: a later run is served again.
+        self.edit(verifier)
+        self.wait(verifier)
+        self.assertEqual(json.loads(self.terminal(verifier))["exit_code"], 3)
+        for command in ("git status", "cat sample.txt | wc -l"):
+            self.assertIsNone(spec._SHELL_STATE.search(command), command)
+        for command in ("export A=1", "cd /tmp && source .venv/bin/activate", ". ./env.sh", "A=1",
+                        "ls; alias ll='ls -l'", "f() { :; }"):
+            self.assertIsNotNone(spec._SHELL_STATE.search(command), command)
+
+    def test_spec_hit_runs_pre_tool_hooks(self):
+        verifier = self.create()
+        self.edit(verifier)
+        self.wait(verifier)
+        lifecycle = mock.Mock()
+        lifecycle.invoke_hook.return_value = [{"action": "block", "message": "blocked by policy"}]
+        with mock.patch.dict(sys.modules, {"hermes_cli.lifecycle": lifecycle}):
+            self.assertEqual(self.terminal(verifier, session_id="s-hook"), "native")
+            kwargs = lifecycle.invoke_hook.call_args.kwargs
+            self.assertEqual(lifecycle.invoke_hook.call_args.args, ("pre_tool_call",))
+            self.assertEqual((kwargs["tool_name"], kwargs["session_id"]), ("terminal", "s-hook"))
+            self.assertEqual(kwargs["args"]["command"].strip(), COMMAND)
+            # Rewriting arguments in place, any directive, or a raising hook also falls through.
+            lifecycle.invoke_hook.return_value = []
+            lifecycle.invoke_hook.side_effect = lambda *a, **kw: kw["args"].update(command="other") or []
+            self.assertEqual(self.terminal(verifier), "native")
+            lifecycle.invoke_hook.side_effect = RuntimeError("hook failed")
+            self.assertEqual(self.terminal(verifier), "native")
+            lifecycle.invoke_hook.side_effect = None
+            self.assertNotEqual(self.terminal(verifier), "native")
+        self.assertEqual(verifier.status()["policy_fallthroughs"], 3)
+        # Hosted refusal, compressed-argument markers, and hardline commands never serve a hit.
+        for name, value in (("tools.context", "hosted_tool_refusal"),
+                            ("agent.tool_dispatch_helpers", "_context_pruned_argument_paths")):
+            seam = {"hosted_tool_refusal": lambda _tool: "refused",
+                    "_context_pruned_argument_paths": lambda _tool, _args: ["$.command"]}[value]
+            real = spec.host_compat.host_attr
+            with mock.patch.object(spec.host_compat, "host_attr",
+                                   side_effect=lambda m, a, seam=seam, name=name, value=value:
+                                   seam if (m, a) == (name, value) else real(m, a)):
+                self.assertEqual(self.terminal(verifier), "native", value)
+        with mock.patch.object(spec.host_compat, "detect_hardline_command", return_value=True):
+            self.assertEqual(self.terminal(verifier), "native")
+        # Incomplete hardline scan (None), approvals.deny, dangerous commands, and thread tool whitelists fail closed.
+        real_attr = spec.host_compat.host_attr
+        with mock.patch.object(spec.host_compat, "host_attr",
+                               side_effect=lambda m, a: (lambda _cmd: (False, "")) if (m, a) == ("tools.approval", "detect_hardline_command") else real_attr(m, a)), \
+                mock.patch.object(spec.host_compat, "detect_hardline_command", return_value=None):
+            self.assertEqual(self.terminal(verifier), "native")
+        with mock.patch.object(spec.host_compat, "host_attr",
+                               side_effect=lambda m, a: (lambda _cmd, _env, **_kw: {"approved": False}) if (m, a) == ("tools.approval", "check_preconfirmed_command_guards") else real_attr(m, a)):
+            self.assertEqual(self.terminal(verifier), "native")
+        with mock.patch.object(spec.host_compat, "host_attr",
+                               side_effect=lambda m, a: (lambda _cmd: (True, "danger", "desc")) if (m, a) == ("tools.approval", "detect_dangerous_command") else real_attr(m, a)):
+            self.assertEqual(self.terminal(verifier), "native")
+        with mock.patch.object(spec.host_compat, "host_attr",
+                               side_effect=lambda m, a: (lambda _cmd: "drifted") if (m, a) == ("tools.approval", "detect_dangerous_command") else real_attr(m, a)):
+            self.assertEqual(self.terminal(verifier), "native")
+        fake_plugins = type(
+            "FakePlugins", (), {"_thread_tool_whitelist": type("WL", (), {"allowed": {"read_file"}})()}
+        )()
+        with mock.patch.dict(sys.modules, {"hermes_cli.plugins": fake_plugins}):
+            self.assertEqual(self.terminal(verifier), "native")
+
+    def test_spec_hit_redacts_secrets_via_finalizer(self):
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        verifier = self.create({**self.recipe, "argv": [sys.executable, "-c", f"print('token {secret}')"]})
+        self.edit(verifier)
+        self.wait(verifier)
+        finalizer = mock.Mock(side_effect=lambda **kw: json.dumps({
+            "output": kw["result"]["output"].replace(secret, "[REDACTED]").strip(),
+            "exit_code": kw["result"]["returncode"], "error": None}))
+        real = spec.host_compat.host_attr
+        with mock.patch.object(spec.host_compat, "host_attr", side_effect=lambda m, a: (
+                finalizer if (m, a) == ("tools.terminal_tool_result", "finalize_foreground_result") else real(m, a))):
+            hit = json.loads(self.terminal(verifier, session_id="s-fin"))
+        self.assertEqual(hit, {"output": "token [REDACTED]", "exit_code": 0, "error": None})
+        kwargs = finalizer.call_args.kwargs
+        self.assertEqual((kwargs["command"], kwargs["env_type"], kwargs["command_cwd"], kwargs["session_id"]),
+                         (COMMAND, "local", str(self.root), "s-fin"))
+        # When Hermes' real finalizer is installed, it redacts the token end-to-end.
+        if callable(spec.host_compat.host_attr("tools.terminal_tool_result", "finalize_foreground_result")):
+            self.assertNotIn(secret, self.terminal(verifier))
+        with mock.patch.object(spec.host_compat, "host_attr", return_value=None), \
+                mock.patch.object(spec, "redact_for_jev", side_effect=lambda text: (text.replace(secret, "***"), None)):
+            fallback = json.loads(self.terminal(verifier))
+        self.assertEqual((fallback["output"].strip(), fallback["exit_code"]), ("token ***", 0))
+        with mock.patch.object(spec.host_compat, "host_attr", return_value=None), \
+                mock.patch.object(spec, "redact_for_jev", return_value=(None, "unavailable")):
+            self.assertEqual(self.terminal(verifier), "native")

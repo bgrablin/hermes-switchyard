@@ -168,9 +168,9 @@ def _check_target(home: Path, path: Path, *, want_dir: bool) -> tuple[str, os.st
 # --------------------------------------------------------------------------
 
 def _config_helpers():
-    from hermes_cli import config as hermes_config
+    from .host_compat import require_host_module
 
-    return hermes_config
+    return require_host_module("hermes_cli.config")
 
 
 def _plan_config(home: Path) -> list[_Item]:

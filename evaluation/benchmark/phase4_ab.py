@@ -341,11 +341,14 @@ def dry_project(raw: str, prompt: str, omit: Sequence[str], data_dir: Path) -> s
         def __init__(self):
             self.meta = {}
 
+        def active(self, key):
+            return key in self.meta
+
         def submit(self, key, fn, metadata=None):
             self.meta[key] = metadata
 
-        def pop_ready(self, key):
-            return (list(omit), self.meta.pop(key)) if key in self.meta else None
+        def peek_ready(self, key):
+            return (list(omit), self.meta[key]) if key in self.meta else None
 
     projector = PredictiveProjector(lambda: None, service=Instant(), data_dir=lambda: data_dir)
     scope = {"session_id": "dry", "task_id": "dry", "tool_call_id": "call-1"}

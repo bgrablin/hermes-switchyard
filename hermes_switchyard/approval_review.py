@@ -1067,8 +1067,9 @@ def _approval_message(tool_name, args, finding):
         "Indicators are text matches or a closed set of parsed Python calls, not proof of intent. Redacted/truncated previews are not the full input."
     )
     try:
-        from agent.redact import redact_sensitive_text
+        from .host_compat import require_host_attr
 
+        redact_sensitive_text = require_host_attr("agent.redact", "redact_sensitive_text")
         display = redact_sensitive_text(message, force=True)
     except Exception as exc:
         raise ValueError("host_display_unavailable") from exc
@@ -1763,9 +1764,10 @@ def pre_tool_gate(*, tool_name="", args=None, **_):
 
 
 def _secret(endpoint):
-    from agent.secret_scope import get_secret
+    from .host_compat import require_host_attr
 
-    return str(get_secret(CREDENTIAL_ENV_VARS[endpoint]) or "").strip()
+    scoped_value = require_host_attr("agent.secret_scope", "get_secret")
+    return str(scoped_value(CREDENTIAL_ENV_VARS[endpoint]) or "").strip()
 
 
 def _auto_endpoint():
