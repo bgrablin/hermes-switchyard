@@ -90,7 +90,7 @@ class StubClient:
         self.closed = True
 
 
-def make_engine(client=None, *, enabled=lambda: True, service=None, clock=None, ttl=3300.0):
+def make_engine(client=None, *, enabled=lambda: True, service=None, clock=None, ttl=300.0, send_excerpts=False):
     clients: list[StubClient] = []
 
     def factory():
@@ -100,6 +100,7 @@ def make_engine(client=None, *, enabled=lambda: True, service=None, clock=None, 
 
     engine = clc.CacheLockedContextEngine(
         factory, enabled=enabled, service=service or InlineService(), clock=clock or Clock(), cache_ttl_seconds=ttl,
+        send_excerpts=send_excerpts,
     )
     engine.context_length = 100_000
     engine.threshold_tokens = 75_000
@@ -154,7 +155,6 @@ class CloneTests(unittest.TestCase):
             self.assertEqual(other.last_prompt_tokens, 0)
             self.assertEqual(other.responses_seen, 0)
             self.assertEqual((other.context_length, other.threshold_tokens, other.protect_last_n), (100_000, 75_000, 4))
-            self.assertIsNone(other._fallback)
         clone.update_from_response({"prompt_tokens": 9_000, "cache_read_tokens": 0})
         clone.context_length = 32_000
         self.assertEqual(engine.last_prompt_tokens, 50_000)
@@ -168,7 +168,7 @@ class CloneTests(unittest.TestCase):
 class TriggerTests(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
-        self.engine = make_engine(clock=self.clock, ttl=3300.0)
+        self.engine = make_engine(clock=self.clock)
 
     def warm(self, prompt=80_000, cached=70_000):
         self.engine.update_from_response({"prompt_tokens": prompt, "completion_tokens": 10, "cache_read_tokens": cached})
@@ -186,7 +186,7 @@ class TriggerTests(unittest.TestCase):
 
     def test_warm_cache_defers_between_threshold_and_hard_ceiling(self):
         self.warm()
-        self.clock.now += 3_299
+        self.clock.now += 299
         # should_compress_info returns None reason so Hermes does not emit an overflow-blocked warning,
         # and does not double-increment warm_deferrals when called right after should_compress().
         self.assertFalse(self.engine.should_compress(80_000))
@@ -200,26 +200,25 @@ class TriggerTests(unittest.TestCase):
         self.assertTrue(self.engine.should_compress(88_000))
         self.assertEqual(self.engine.should_compress_info(88_000), (True, None))
 
-    def test_cold_cache_by_elapsed_time_triggers_at_45_percent(self):
+    def test_cold_cache_by_elapsed_time_triggers_at_65_percent(self):
         self.warm(prompt=30_000, cached=28_000)
-        self.clock.now += 3_300
-        self.assertFalse(self.engine.should_compress(44_999))
-        self.assertTrue(self.engine.should_compress(45_000))
-        self.assertEqual(self.engine.should_compress_info(45_000), (True, None))
+        self.clock.now += 300
+        self.assertFalse(self.engine.should_compress(64_999))
+        self.assertTrue(self.engine.should_compress(65_000))
+        self.assertEqual(self.engine.should_compress_info(65_000), (True, None))
         self.assertEqual(self.engine.status()["cold_proactive_triggers"], 1)
 
-    def test_cold_cache_by_zero_cache_read_triggers_at_45_percent(self):
-        self.engine.update_from_response({"prompt_tokens": 46_000, "cache_read_tokens": 0})
+    def test_cold_cache_by_zero_cache_tokens_triggers_at_65_percent(self):
+        self.engine.update_from_response({"prompt_tokens": 66_000, "cache_read_tokens": 0})
         self.assertTrue(self.engine.should_compress())
         self.assertEqual(self.engine.status()["cold_proactive_triggers"], 1)
 
     def test_unknown_and_lukewarm_phases_use_the_normal_threshold(self):
         self.assertEqual(self.engine.should_compress_info(74_999), (False, None))
         self.assertEqual(self.engine.should_compress_info(75_000), (True, None))
-        self.warm(prompt=80_000, cached=30_000)  # ratio 0.375: not warm, not cold
-        self.assertEqual(self.engine.should_compress_info(60_000), (False, None))
-        self.assertEqual(self.engine.should_compress_info(80_000), (True, None))
-        self.warm(prompt=5_000, cached=3_999)  # high ratio but below the warm token floor
+        self.warm(prompt=80_000, cached=15_999)  # some cache, below the warm token floor
+        self.assertEqual(self.engine.cache_phase(), "lukewarm")
+        self.assertEqual(self.engine.should_compress_info(70_000), (False, None))
         self.assertEqual(self.engine.should_compress_info(80_000), (True, None))
 
     def test_unsized_engine_and_post_compaction_sentinel_never_fire(self):
@@ -245,6 +244,8 @@ class TriggerTests(unittest.TestCase):
 
 
 class TurnScoringTests(RedactorMixin, unittest.TestCase):
+    """Excerpt mode (``send_excerpts=True``); the metadata default is tested in ExcerptModeTests."""
+
     def test_background_batch_redacts_skips_restricted_and_closes_client(self):
         middle = [
             *tool_pair("c1", "terminal", "pytest output password=hunter2 FAILED test_a " + "x " * 600),
@@ -253,7 +254,7 @@ class TurnScoringTests(RedactorMixin, unittest.TestCase):
         ]
         messages = transcript(middle)
         service = InlineService()
-        engine = make_engine(service=service)
+        engine = make_engine(service=service, send_excerpts=True)
         engine.on_turn_complete(messages, usage={"prompt_tokens": 1})
 
         self.assertEqual(len(engine.clients), 1)
@@ -269,8 +270,9 @@ class TurnScoringTests(RedactorMixin, unittest.TestCase):
         self.assertNotIn("helpful agent", sent)
         roles = [block["role"] for block in state["blocks"]]
         self.assertEqual(roles, ["tool", "user"])
-        self.assertEqual(state["blocks"][0]["tool"], "terminal")
-        self.assertTrue(all(len(block["excerpt"]) <= 800 for block in state["blocks"]))
+        self.assertEqual(state["blocks"][0]["tool_name"], "terminal")
+        limit = 2 * clc.EXCERPT_HALF_CHARS + len(clc.EXCERPT_GAP)
+        self.assertTrue(all(len(block["excerpt"]) <= limit for block in state["blocks"]))
         self.assertEqual(set(questions), {"b0_kind", "b0_retention", "b1_kind", "b1_retention"})
         self.assertEqual(questions["b0_kind"]["type"], "choice")
         self.assertEqual(set(questions["b0_kind"]["criteria"]), set(clc.KINDS))
@@ -286,7 +288,7 @@ class TurnScoringTests(RedactorMixin, unittest.TestCase):
         middle = []
         for i in range(20):
             middle += tool_pair(f"c{i}", "read_file", f"result body {i} " * 20)
-        engine = make_engine()
+        engine = make_engine(send_excerpts=True)
         engine.on_turn_complete(transcript(middle))
         state, questions, _ = engine.clients[0].calls[0]
         self.assertEqual((len(state["blocks"]), len(questions)), (16, 32))
@@ -295,14 +297,14 @@ class TurnScoringTests(RedactorMixin, unittest.TestCase):
 
     def test_unredactable_text_never_builds_a_client(self):
         egress_redaction._reset_for_tests(None, loaded=True)
-        engine = make_engine()
+        engine = make_engine(send_excerpts=True)
         engine.on_turn_complete(transcript(tool_pair("c1", "terminal", "plain diagnostic output " * 10)))
         self.assertEqual(engine.clients, [])
 
     def test_revoked_consent_is_rechecked_before_the_client_is_built(self):
         consent = {"on": True}
         service = InlineService(hold=True)
-        engine = make_engine(service=service, enabled=lambda: consent["on"])
+        engine = make_engine(service=service, enabled=lambda: consent["on"], send_excerpts=True)
         engine.on_turn_complete(transcript(tool_pair("c1", "terminal", "diagnostic output " * 10)))
         self.assertEqual(len(service.held), 1)
         consent["on"] = False
@@ -313,7 +315,7 @@ class TurnScoringTests(RedactorMixin, unittest.TestCase):
         self.assertEqual(len(service.held), 1)  # disabled: nothing queued
 
     def test_jev_error_leaves_blocks_unscored_and_closes_client(self):
-        engine = make_engine(StubClient(error=TimeoutError("deadline")))
+        engine = make_engine(StubClient(error=TimeoutError("deadline")), send_excerpts=True)
         engine.on_turn_complete(transcript(tool_pair("c1", "terminal", "diagnostic output " * 10)))
         self.assertTrue(engine.clients[0].closed)
         self.assertEqual((engine.status()["jev_errors"], engine.status()["blocks_scored"]), (1, 0))
@@ -321,7 +323,7 @@ class TurnScoringTests(RedactorMixin, unittest.TestCase):
 
     def test_malformed_answers_are_dropped(self):
         answers = {"b0_kind": {"choice": "delete_everything"}, "b0_retention": {"score": 9}}
-        engine = make_engine(StubClient(answers=answers))
+        engine = make_engine(StubClient(answers=answers), send_excerpts=True)
         engine.on_turn_complete(transcript(tool_pair("c1", "terminal", "diagnostic output " * 10)))
         self.assertEqual(engine.status()["blocks_scored"], 0)
 
@@ -329,7 +331,7 @@ class TurnScoringTests(RedactorMixin, unittest.TestCase):
         gate = threading.Event()
         client = StubClient(gate=gate)
         service = AsyncDecisionService(max_workers=1, max_pending=4, ttl_seconds=3600.0)
-        engine = make_engine(client, service=service)
+        engine = make_engine(client, service=service, send_excerpts=True)
         self.addCleanup(engine.close)
         self.addCleanup(gate.set)
         started = time.perf_counter()
@@ -369,19 +371,15 @@ class CompressTests(unittest.TestCase):
         remember(clc._block_id("tool", self.keep_tool), ("active_artifact_or_fix", 0))
         remember(clc._block_id("tool", "moderately useful output\n" * 80), ("superseded_diagnostic", 2))
         self.fallback_calls: list = []
-        patcher = mock.patch.object(clc, "build_fallback_compressor", side_effect=self._build_fallback)
+        patcher = mock.patch.object(self.engine, "_summarize", side_effect=self._summarize)
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _build_fallback(self, **kwargs):
-        calls = self.fallback_calls
-
-        class FakeCompressor:
-            def compress(self, messages, **compress_kwargs):
-                calls.append((kwargs, messages, compress_kwargs))
-                return [messages[0], {"role": "user", "content": "[summary]"}, messages[-1]]
-
-        return FakeCompressor()
+    def _summarize(self, messages, **compress_kwargs):
+        """Stands in for the inherited LLM summarizer, which counts its own pass."""
+        self.fallback_calls.append((messages, compress_kwargs))
+        self.engine.compression_count += 1
+        return [messages[0], {"role": "user", "content": "[summary]"}, messages[-1]]
 
     def test_extractive_tombstones_keep_pairing_and_skip_the_llm(self):
         before = copy.deepcopy(self.messages)
@@ -419,13 +417,9 @@ class CompressTests(unittest.TestCase):
         self.assertEqual(out[-1]["content"], self.diagnostic)
 
     def test_insufficient_savings_delegate_to_the_builtin_compressor(self):
-        setattr(self.engine, "api_" + "key", "fixture-key")
         out = self.engine.compress(self.messages, current_tokens=99_000, memory_context="mem")
         self.assertEqual(len(self.fallback_calls), 1)
-        build_kwargs, handed, compress_kwargs = self.fallback_calls[0]
-        self.assertEqual(build_kwargs["model"], "fixture/model")
-        self.assertEqual(build_kwargs["config_context_length"], 100_000)
-        self.assertEqual(build_kwargs["api_key"], "fixture-key")
+        handed, compress_kwargs = self.fallback_calls[0]
         self.assertEqual(compress_kwargs, {"current_tokens": 99_000, "focus_topic": None, "force": False,
                                            "memory_context": "mem"})
         self.assertIsNot(handed, self.messages)
@@ -437,10 +431,10 @@ class CompressTests(unittest.TestCase):
         # Manual /compress (force=True) delegates even when focus_topic is None and tokens < threshold.
         self.engine.compress(self.messages, current_tokens=60_000, force=True)
         self.assertEqual(len(self.fallback_calls), 1)
-        self.assertTrue(self.fallback_calls[0][2]["force"])
+        self.assertTrue(self.fallback_calls[0][1]["force"])
         self.engine.compress(self.messages, current_tokens=76_000, focus_topic="database", force=True)
         self.assertEqual(len(self.fallback_calls), 2)
-        self.assertEqual(self.fallback_calls[1][2]["focus_topic"], "database")
+        self.assertEqual(self.fallback_calls[1][1]["focus_topic"], "database")
 
         # Extractive compaction strips _db_persisted on every row, clears stale row metadata on
         # tombstoned rows, and skips assistant rows with reasoning replay sidecars or tool_calls.
@@ -461,12 +455,97 @@ class CompressTests(unittest.TestCase):
         self.assertEqual(preserved_sidecar["content"], self.superseded_text)
 
     def test_without_a_host_compressor_the_pruned_list_is_returned(self):
-        with mock.patch.object(clc, "build_fallback_compressor", return_value=None):
+        with mock.patch.object(self.engine, "_summarize", return_value=None):
             out = self.engine.compress(self.messages, current_tokens=99_000)
             self.assertEqual(sum(str(m.get("content")).startswith("[Switchyard compacted:") for m in out), 3)
             plain = transcript([{"role": "user", "content": "hello"}])
             self.assertEqual(self.engine.compress(plain, current_tokens=99_000), plain)
         self.assertEqual(self.engine.status()["extractive_compactions"], 1)
+
+
+class ReviewRegressionTests(RedactorMixin, unittest.TestCase):
+    def sized(self, **kwargs):
+        engine = make_engine(**kwargs)
+        engine.context_length = 200_000
+        engine.threshold_tokens = 150_000
+        engine.model = "fixture/model"
+        return engine
+
+    def test_cache_locked_no_recompaction_after_cache_write(self):
+        engine = self.sized()
+        summarize = mock.patch.object(engine, "_summarize", return_value=[{"role": "user", "content": "[s]"}])
+        summarize.start()
+        self.addCleanup(summarize.stop)
+        engine.update_from_response({"prompt_tokens": 180_000, "cache_read_tokens": 0})
+        self.assertTrue(engine.should_compress(180_000))
+        engine.compress(transcript([]), current_tokens=180_000)
+        # The first response after compaction reads nothing but writes a fresh 134K cache.
+        engine.update_from_response({"prompt_tokens": 135_000, "cache_read_tokens": 0,
+                                     "cache_write_tokens": 134_000})
+        self.assertEqual(engine.cache_phase(), "warm")
+        self.assertFalse(engine.should_compress(135_000))
+        self.assertEqual(engine.should_compress_info(135_000), (False, None))
+        engine.update_from_response({"prompt_tokens": 136_000, "cache_creation_input_tokens": 134_000})
+        self.assertEqual(engine.cache_phase(), "warm")  # the Anthropic field name counts too
+
+    def test_cache_locked_cold_no_llm_below_threshold(self):
+        engine = self.sized()
+        engine.update_from_response({"prompt_tokens": 135_000, "cache_read_tokens": 0})
+        self.assertEqual(engine.cache_phase(), "cold")
+        self.assertTrue(engine.should_compress(135_000))  # cold-proactive at 65%, below the 150K threshold
+        messages = transcript([*tool_pair("c1", "terminal", "unscored output\n" * 200)])
+        base_compress = mock.patch.object(clc._ContextEngineBase, "compress", side_effect=AssertionError("LLM"))
+        with mock.patch.object(engine, "_summarize", side_effect=AssertionError("LLM")) as summarize, base_compress:
+            out = engine.compress(messages, current_tokens=135_000)
+        summarize.assert_not_called()
+        self.assertIs(out, messages)  # no scored blocks: a no-op, never the summarizer
+        self.assertEqual(engine.status()["fallback_compactions"], 0)
+        self.assertFalse(engine.should_compress(135_000))  # no retry until new scores land
+        engine._shared.count("blocks_scored")
+        self.assertTrue(engine.should_compress(135_000))
+        # A scored dead end is still reclaimed extractively below the threshold, with no LLM call.
+        engine._shared.remember(clc._block_id("tool", "unscored output\n" * 200), ("superseded_diagnostic", 0))
+        with mock.patch.object(engine, "_summarize", side_effect=AssertionError("LLM")):
+            out = engine.compress(messages, current_tokens=135_000)
+        self.assertTrue(out[5]["content"].startswith(clc.TOMBSTONE_PREFIX))
+
+    def test_send_excerpts_default_false_sends_metadata_only_and_head_tail_when_enabled(self):
+        long_output = "HEADMARK collecting tests\n" + "filler line of build output\n" * 300 + "FAILED tailmark_test"
+        messages = transcript([*tool_pair("c1", "terminal", long_output),
+                               {"role": "user", "content": "Keep the API stable."}])
+        engine = make_engine()
+        engine.on_turn_complete(messages)
+        state = engine.clients[0].calls[0][0]
+        sent = repr(state)
+        for fragment in ("HEADMARK", "tailmark", "filler", "Keep the API"):
+            self.assertNotIn(fragment, sent)
+        tool_block, user_block = state["blocks"]
+        self.assertEqual(tool_block, {"block": 0, "role": "tool", "tool_name": "terminal",
+                                      "char_count": len(long_output), "age_turns": 4, "has_error_marker": True})
+        self.assertEqual(set(user_block), {"block", "role", "char_count", "age_turns", "has_error_marker"})
+
+        engine = make_engine(send_excerpts=True)
+        engine.on_turn_complete(messages)
+        tool_block, user_block = engine.clients[0].calls[0][0]["blocks"]
+        excerpt = tool_block["excerpt"]
+        head, tail = excerpt.split(clc.EXCERPT_GAP)
+        self.assertTrue(head.startswith("HEADMARK"))
+        self.assertTrue(tail.endswith("FAILED tailmark_test"))  # the failure at the end stays visible
+        self.assertLessEqual(len(head), clc.EXCERPT_HALF_CHARS)
+        self.assertLessEqual(len(tail), clc.EXCERPT_HALF_CHARS)
+        self.assertEqual(user_block["excerpt"], "Keep the API stable.")
+
+    def test_host_cache_clock_overrides_the_local_estimate(self):
+        engine = self.sized()
+        engine.update_from_response({"prompt_tokens": 135_000, "cache_read_tokens": 0})
+        with mock.patch.object(clc, "host_cache_phase", return_value="warm"):
+            self.assertEqual(engine.cache_phase(), "warm")
+            self.assertFalse(engine.should_compress(155_000))
+        engine.on_session_start("s1", prompt_cache_window={"guaranteed_until": None})
+        self.assertEqual(engine.cache_clock_source, {"guaranteed_until": None})
+        with mock.patch.object(host_compat, "host_attr", return_value=None):
+            self.assertIsNone(host_compat.host_cache_phase({"guaranteed_until": 1.0}))
+        self.assertIsNone(host_compat.host_cache_phase(None))
 
 
 class RegistrationTests(HermesHomeTestCase):
@@ -526,12 +605,13 @@ class RegistrationTests(HermesHomeTestCase):
         self.assertIn(engine.close, registered["unload"])
         status = plugin._runtime_status_value("cache_locked_compaction")
         self.assertEqual(set(status), {
-            "enabled", "registered", "engine_name", "cache_ttl_seconds", "warm_deferrals",
+            "enabled", "registered", "engine_name", "cache_ttl_seconds", "send_excerpts", "warm_deferrals",
             "cold_proactive_triggers", "extractive_compactions", "fallback_compactions", "blocks_scored",
             "tombstones_written", "jev_calls", "jev_errors", "batches_dropped",
         })
         self.assertTrue(status["enabled"] and status["registered"])
         self.assertEqual(status["engine_name"], "switchyard-cache-locked")
+        self.assertFalse(status["send_excerpts"])  # metadata-only unless separately opted in
         settings["public_or_sanitized_data_ack"] = False  # revoking consent disables scoring live
         self.assertFalse(plugin._runtime_status_value("cache_locked_compaction")["enabled"])
 
@@ -548,6 +628,11 @@ class RegistrationTests(HermesHomeTestCase):
         self.assertEqual(registered["engines"], [])
         self.assertEqual(plugin._runtime_status_value("cache_locked_compaction")["reason"],
                          "host_context_engine_rejected")
+
+    def test_send_excerpts_setting_is_wired(self):
+        registered, _ = self._register(
+            {"cache_locked_compaction": True, "cache_locked_compaction_send_excerpts": True})
+        self.assertTrue(registered["engines"][0].send_excerpts)
 
     def test_ttl_setting_is_clamped(self):
         registered, _ = self._register({"cache_locked_compaction": True, "cache_locked_compaction_ttl_seconds": 1})
@@ -582,6 +667,30 @@ class LiveHermesContractTests(HermesHomeTestCase):
         per_agent = manager._context_engine.clone_for_agent()
         self.assertIsNot(per_agent, engine)
         self.assertIs(per_agent._shared, engine._shared)
+
+    def test_cache_locked_keeps_stock_prune(self):
+        from agent.context_compressor import ContextCompressor
+
+        engine = make_engine()
+        self.assertIsInstance(engine, ContextCompressor)
+        for method in ("prune_tool_results_only", "on_session_end", "bind_session_state"):
+            self.assertIs(getattr(clc.CacheLockedContextEngine, method), getattr(ContextCompressor, method))
+        clone = engine.clone_for_agent()
+        clone.update_model("fixture/model", 200_000, provider="fixture")
+        clone.on_session_start("fixture-session", session_db=None)
+        messages = transcript([])
+        self.assertEqual(clone.prune_tool_results_only(messages, 10), (messages, 0))  # stock no-op contract
+        self.assertEqual(clone.name, "switchyard-cache-locked")
+        self.assertIsNone(clone.should_compress_info(100_000)[1])
+
+    def test_host_prompt_cache_clock_verdicts(self):
+        now = time.time()
+        self.assertEqual(host_compat.host_cache_phase({"guaranteed_until": now + 60, "estimated_until": now + 300,
+                                                       "confidence": "documented"}), "warm")
+        self.assertEqual(host_compat.host_cache_phase({"guaranteed_until": now - 600, "estimated_until": now - 300,
+                                                       "confidence": "documented"}), "cold")
+        self.assertIsNone(host_compat.host_cache_phase({"guaranteed_until": None, "estimated_until": None,
+                                                        "confidence": "unknown"}))
 
     def test_builtin_compressor_seam_builds(self):
         from agent.context_compressor import ContextCompressor

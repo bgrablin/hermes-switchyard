@@ -1799,6 +1799,7 @@ def register(ctx):
             )
             engine = CacheLockedContextEngine(
                 client, cache_ttl_seconds=ttl,
+                send_excerpts=setting_bool("cache_locked_compaction_send_excerpts", False),
                 enabled=lambda: setting_bool("cache_locked_compaction", False)
                 and setting_bool("public_or_sanitized_data_ack", True),
             )
