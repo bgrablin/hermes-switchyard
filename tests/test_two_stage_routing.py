@@ -510,8 +510,13 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(result["parallel_clients"], parties + 1)
 
     def test_parallel_wall_time_beats_sequential_sum(self):
-        delay = 0.3
+        delay = 0.25
         intervals = []
+        # Use 4 concurrent stage-1 partitions so parallel speedup has wide margin
+        # even under heavy Windows CI scheduler jitter (sequential ~1.25s vs parallel ~0.5s).
+        rows = catalog(900, at=800)
+        plan = plan_two_stage(TASK, rows, TwoStageConfig())
+        self.assertGreaterEqual(plan.stage1_requests, 4)
         respond = responder(delay=delay)
 
         def timed_transport(payload):
@@ -520,15 +525,15 @@ class ExecutionTests(unittest.TestCase):
             intervals.append((started, time.monotonic()))
             return response
 
-        clients = [client_for(timed_transport) for _ in range(4)]
-        result = run_two_stage(task=TASK, candidates=catalog(), client=clients[0],
+        clients = [client_for(timed_transport) for _ in range(plan.stage1_requests)]
+        result = run_two_stage(task=TASK, candidates=rows, client=clients[0],
                                client_pool=clients[1:], deadline_seconds=10.0)
         self.assertEqual(len(intervals), result["request_count"])
         # Compare actual transport time. Planning and host scheduling before
         # the first request are outside the region that can run in parallel.
         elapsed = max(end for _, end in intervals) - min(start for start, _ in intervals)
         sequential = sum(end - start for start, end in intervals)
-        self.assertLess(elapsed, sequential - delay * 0.5)
+        self.assertLess(elapsed, sequential - delay)
 
     def test_deadline_bounds_wall_time_and_reports_partial_accounting(self):
         transport = responder(delay=0.4)
