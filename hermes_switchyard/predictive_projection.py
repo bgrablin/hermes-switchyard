@@ -374,7 +374,7 @@ def _trim_snippet_text(text: str, seen_lines: set[str], max_chars: int = TAIL_SN
     if " " in clipped and len(clipped) > max_chars // 2:
         clipped = clipped.rsplit(" ", 1)[0].rstrip()
     surviving_lines = clipped.split("\n")
-    if len(clipped) < len(compact) and compact[len(clipped)] != "\n":
+    if len(clipped) < len(compact) and compact[len(clipped) :].split("\n", 1)[0].strip():
         complete_lines = surviving_lines[:-1]
     else:
         complete_lines = surviving_lines

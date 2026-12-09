@@ -120,9 +120,12 @@ def _active_host_context_engine() -> str | None:
         if not cfg_path.is_file():
             config: Any = {}
         else:
-            import yaml
+            loader = host_attr("hermes_cli.config", "fast_safe_load")
+            if not callable(loader):
+                import yaml
 
-            loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+                loader = yaml.safe_load
+            loaded = loader(cfg_path.read_text(encoding="utf-8"))
             if loaded is None:
                 config = {}
             elif isinstance(loaded, dict):

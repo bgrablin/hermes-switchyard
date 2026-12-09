@@ -702,9 +702,27 @@ class ProjectorTests(unittest.TestCase):
         empty_home = self.tmp / "empty-hermes-home"
         empty_home.mkdir()
         cfg = empty_home / "config.yaml"
-        with mock.patch.object(hermes_switchyard, "host_attr", return_value=lambda: cfg):
+        real_host_attr = hermes_switchyard.host_attr
+
+        def fake_host_attr(module: str, attr: str):
+            if (module, attr) == ("hermes_cli.config", "get_config_path"):
+                return lambda: cfg
+            return real_host_attr(module, attr)
+
+        with mock.patch.object(hermes_switchyard, "host_attr", side_effect=fake_host_attr):
             self.assertEqual(hermes_switchyard._active_host_context_engine(), "compressor")
             self.assertEqual(list(empty_home.iterdir()), [])
+
+            yaml_available = callable(real_host_attr("hermes_cli.config", "fast_safe_load"))
+            if not yaml_available:
+                try:
+                    import yaml  # noqa: F401
+
+                    yaml_available = True
+                except ImportError:
+                    yaml_available = False
+            if not yaml_available:
+                self.skipTest("Neither hermes_cli.config.fast_safe_load nor PyYAML is available")
 
             cfg.write_text("context:\n  engine: switchyard-cache-locked\n", encoding="utf-8")
             self.assertEqual(hermes_switchyard._active_host_context_engine(), "switchyard-cache-locked")
