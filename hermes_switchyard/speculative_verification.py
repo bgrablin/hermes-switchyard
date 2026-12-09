@@ -343,7 +343,8 @@ def _run_bounded(
     reader.join(timeout=1.0)
     if overflow or reader.is_alive():
         return None
-    return returncode, b"".join(chunks).decode("utf-8", errors="replace")[:MAX_OUTPUT_CHARS]
+    text = b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return returncode, text[:MAX_OUTPUT_CHARS]
 
 
 def _session_key(kwargs: Mapping[str, Any]) -> str:

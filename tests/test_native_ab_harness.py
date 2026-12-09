@@ -110,10 +110,19 @@ class HermeticHomeTests(unittest.TestCase):
                          ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "TYPESAFE_API_KEY"])
 
     def test_env_file_is_private_and_scoped(self):
+        from hermes_switchyard import _win_acl
+
         home = _home(self.root, STOCK_60)
         env_file = home.home_dir / ".env"
-        self.assertEqual(stat.S_IMODE(env_file.stat().st_mode) & 0o077, 0)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(env_file.stat().st_mode) & 0o077, 0)
         self.assertEqual(env_file.read_text(encoding="utf-8"), "OPENROUTER_API_KEY=fixture-key-value\n")
+        with (
+            mock.patch.object(native_ab.os, "name", "nt"),
+            mock.patch.object(_win_acl, "set_private_dacl") as set_dacl,
+        ):
+            win_home = _home(self.root / "win-home", STOCK_60)
+        set_dacl.assert_called_once_with(win_home.home_dir / ".env")
 
     def test_oauth_provider_writes_no_credentials(self):
         home = _home(self.root, STOCK_60, provider="openai-codex")
