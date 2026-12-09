@@ -347,6 +347,8 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
         def build_context(settings=None):
             return _Context({
                 "automatic_skill_recommendation": True,
+                # The synthetic transport answers the names-only single-request shape.
+                "automatic_skill_hosted_detail": "names",
                 "automatic_skill_candidates": [
                     {"name": "docker-management", "description": "Manage Docker containers"},
                 ],
@@ -508,6 +510,7 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
             client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
             consumer_mode="load",
             skill_loader=lambda name, task_id=None: f"LOADED:{name}",
+            min_catalog_size=0,  # one-skill registry sits below the default floor
         )
         assert hook is not None
         registry_payload = {
@@ -1164,7 +1167,8 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
             (home / "config.yaml").write_text(
                 "plugins:\n  enabled:\n    - hermes-switchyard\n"
                 "  entries:\n    hermes-switchyard:\n      settings:\n"
-                "        automatic_skill_recommendation: true\n",
+                "        automatic_skill_recommendation: true\n"
+                "        automatic_skill_min_catalog_size: 0\n",
                 encoding="utf-8",
             )
             empty_bundled = workspace / "empty-bundled"
@@ -1504,13 +1508,18 @@ class CopilotAdoptionContractFollowupTests(HermesHomeTestCase):
         self.assertEqual(hook.last_receipt["request_count"], 0)
         self.assertEqual(hook.last_receipt["delivery_status"], "not_delivered")
 
-    def test_small_catalog_floor_is_off_by_default_invalid_or_met(self):
+    def test_small_catalog_floor_is_disabled_invalid_or_met(self):
         for floor in (0, -5, True, "40", 1.5, 3):
             with self.subTest(floor=floor):
                 hook = self._small_catalog_hook([], min_catalog_size=floor)
                 self.assertNotEqual(hook.last_result.get("abstention_reason"), "small_catalog_bypass")
-        hook = self._small_catalog_hook([])
-        self.assertNotEqual(hook.last_result.get("abstention_reason"), "small_catalog_bypass")
+
+    def test_small_catalog_floor_defaults_to_forty_skills(self):
+        constructed = []
+        hook = self._small_catalog_hook(constructed)
+        self.assertEqual(constructed, [])
+        self.assertEqual(hook.last_result.get("abstention_reason"), "small_catalog_bypass")
+        self.assertEqual(hook.last_result.get("request_count"), 0)
 
     def test_small_catalog_floor_never_applies_to_configured_candidates(self):
         hook = self._small_catalog_hook(

@@ -376,6 +376,7 @@ class EarlyLightBypassBeforeDiscoverTests(HermesHomeTestCase):
             consumer_mode="advisory",
             light_turn_bypass=light_turn_bypass,
             early_light_bypass_before_discover=early,
+            min_catalog_size=0,  # the synthetic catalog sits below the default floor
         )
         assert hook is not None
         return hook, calls

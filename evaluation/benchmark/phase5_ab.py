@@ -44,7 +44,7 @@ from evaluation.benchmark import phase4_ab as p4  # noqa: E402
 BENCH_PLUGIN, BENCH_TOOLSET = "phase5-bench-tools", "phase5_bench"
 GITHUB_TOOL, DOCS_TOOL = "mcp__github__list_issues", "mcp__docs__search_docs"
 REPOS = {"example-org/orbit-api": 0, "example-org/orbit-web": 5}  # repository -> topic shift
-ANNOTATION, WORKSPACE, PYTHON_CMD, ACK = p4.ANNOTATION, p4.WORKSPACE, p4.PYTHON_CMD, p4.ACK
+ANNOTATION, WORKSPACE, PYTHON_CMD, ACK, OFF = p4.ANNOTATION, p4.WORKSPACE, p4.PYTHON_CMD, p4.ACK, p4.OFF
 CACHE_ENGINE, STOCK_ENGINE = "switchyard-cache-locked", "compressor"
 CATALOG, DESC_LIMIT = "large-72", 60
 # Hermes v1.0.0: a plugin engine keeps its own 0.75 trigger and ignores compression.threshold, both
@@ -69,7 +69,7 @@ PROJECTION_COUNTERS = ("eligible_calls", "hits", "misses", "saved_bytes", "jev_c
 SPECULATIVE_COUNTERS = (*p4.SPECULATIVE_COUNTERS, "policy_fallthroughs")
 SUITES = ("skill-staging", "cache-compaction", "projection-real", "speculative-v4a")
 SKILL_SETTINGS = {
-    "automatic_skill_recommendation": True, "automatic_skill_consumer_mode": "load",
+    **OFF, "automatic_skill_recommendation": True, "automatic_skill_consumer_mode": "load",
     "automatic_skill_routing_mode": "hosted_sanitized", "automatic_skill_public_or_sanitized_data_ack": True,
     "automatic_skill_hosted_detail": "descriptions", "expose_operations_skill": False, **ACK,
 }
@@ -149,14 +149,14 @@ def skill_arms() -> list[P5Arm]:
 
 def compaction_arms() -> list[P5Arm]:
     return [P5Arm("stock", context_engine=STOCK_ENGINE),
-            P5Arm("switchyard-cache-locked", {"cache_locked_compaction": True, **ACK,
+            P5Arm("switchyard-cache-locked", {**OFF, "cache_locked_compaction": True, **ACK,
                                               "cache_locked_compaction_ttl_seconds": 300.0},
                   context_engine=CACHE_ENGINE)]
 
 
 def projection_arms() -> list[P5Arm]:
     kw = {"toolsets": (BENCH_TOOLSET,)}
-    return [P5Arm("stock", **kw), P5Arm("switchyard-projection", {"predictive_field_projection": True, **ACK}, **kw)]
+    return [P5Arm("stock", **kw), P5Arm("switchyard-projection", {**OFF, "predictive_field_projection": True, **ACK}, **kw)]
 
 
 def speculative_arms() -> list[P5Arm]:

@@ -1,9 +1,15 @@
-"""Regression tests for the opt-in defaults of a clean install.
+"""Regression tests for the defaults of a clean install.
 
-A default install must not add per-request work to Hermes: no ``llm_request`` middleware
-(Hermes deep-copies the request for every registered callback), no ``transform_llm_output``
-hook, no computer-use system prompt section, and no ``jev_computer_use`` schema in a session.
-Each feature stays available behind its own setting.
+A default install must not add per-request middleware to Hermes: no ``llm_request`` or
+``tool_execution`` middleware (Hermes deep-copies the request for every registered
+callback), no ``transform_llm_output`` or ``pre_tool_call`` hook, no computer-use system
+prompt section, and no ``jev_computer_use`` schema in a session.
+
+Four live-measured features are on by default and register only lifecycle hooks or a
+context engine: predictive field projection, automatic skill routing (floored at 40
+auto-discovered skills), predictive skill staging, and the cache-locked context engine.
+Each turns off with its own setting; the three standing-ack features also turn off with
+``public_or_sanitized_data_ack: false``. Every other feature stays opt-in.
 """
 
 from __future__ import annotations
@@ -19,11 +25,24 @@ from unittest import mock
 import hermes_switchyard
 from hermes_switchyard import PLUGIN_TOOLSET, REQUIRED_SESSION_TOOLSETS, TOOL_TOOLSETS, register
 from hermes_switchyard.automatic import build_pre_llm_call_hook
+from hermes_switchyard.two_stage_routing import DEFAULT_HOSTED_DETAIL
 from hermes_switchyard.reasoning_effort_adapter import register_reasoning_effort_adapter
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPUTER_USE_SECTION = "hermes-switchyard.computer-use"
 PRELOADED_SKILLS_SECTION = "hermes-switchyard.preloaded-skills"
+# Settings that are on by default; pin them off to observe one opt-in feature alone.
+DEFAULT_ON_OFF = {
+    "predictive_field_projection": False,
+    "automatic_skill_recommendation": False,
+    "predictive_skill_staging": False,
+    "cache_locked_compaction": False,
+}
+DEFAULT_HOOKS = [
+    "pre_llm_call", "on_tool_start", "transform_tool_result",  # predictive field projection
+    "post_tool_call", "post_llm_call", "on_skill_lifecycle",  # predictive skill staging
+    "pre_llm_call", "post_tool_call",  # automatic skill routing
+]
 
 
 class _Context:
@@ -68,8 +87,20 @@ class _Context:
         self.unload_callbacks.append(callback)
 
 
-def _register(config=None, platform="linux"):
-    context = _Context(config)
+class _EngineContext(_Context):
+    """A host that also accepts plugin context engines."""
+
+    def __init__(self, config=None):
+        super().__init__(config)
+        self.engines: list = []
+
+    def register_context_engine(self, engine):
+        self.engines.append(engine)
+        return True
+
+
+def _register(config=None, platform="linux", context_type=_Context):
+    context = context_type(config)
     with tempfile.TemporaryDirectory(prefix="switchyard-defaults-home-") as home, mock.patch.dict(
         os.environ, {"HERMES_HOME": home}
     ), mock.patch.object(hermes_switchyard, "_secret", return_value=""), mock.patch.object(
@@ -96,12 +127,18 @@ class CleanInstallRegistrationTests(unittest.TestCase):
     def test_default_install_surface(self):
         context = _register()
         self.assertEqual(context.middleware, [])
-        self.assertEqual(context.hooks, [])
+        self.assertEqual(context.hooks, DEFAULT_HOOKS)
+        self.assertNotIn("transform_llm_output", context.hooks)
+        self.assertNotIn("pre_tool_call", context.hooks)
         self.assertNotIn(COMPUTER_USE_SECTION, context.prompt_sections)
-        self.assertNotIn(PRELOADED_SKILLS_SECTION, context.prompt_sections)
+        self.assertIn(PRELOADED_SKILLS_SECTION, context.prompt_sections)
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["reasoning_effort_adapter"]["enabled"], False)
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["defer_tool_schemas"]["registered"], False)
-        self.assertEqual(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"], {"enabled": False})
+        self.assertIs(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"]["enabled"], True)
+        self.assertIs(hermes_switchyard._RUNTIME_STATUS["predictive_skill_staging"]["enabled"], True)
+        self.assertEqual(hermes_switchyard._RUNTIME_STATUS["cache_locked_compaction"], {
+            "enabled": False, "reason": "host_context_engine_unavailable",
+        })
         self.assertEqual(hermes_switchyard._RUNTIME_STATUS["cohort_delegation_routing"], {"enabled": False})
         self.assertEqual(hermes_switchyard._RUNTIME_STATUS["speculative_verification"], {"enabled": False})
         self.assertEqual(context.delegation_providers, [])
@@ -111,8 +148,40 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         self.assertEqual(REQUIRED_SESSION_TOOLSETS, (PLUGIN_TOOLSET,))
         self.assertIs(tool["check_fn"](), False)
 
+    def test_default_on_features_register_the_cache_locked_engine(self):
+        context = _register(context_type=_EngineContext)
+        self.assertEqual(context.middleware, [])
+        self.assertEqual(len(context.engines), 1)
+        self.assertIs(hermes_switchyard._RUNTIME_STATUS["cache_locked_compaction"]["registered"], True)
+        for callback in context.unload_callbacks:
+            callback()
+
+    def test_data_ack_off_disables_the_standing_ack_defaults(self):
+        context = _register({"public_or_sanitized_data_ack": False}, context_type=_EngineContext)
+        self.assertEqual(context.middleware, [])
+        self.assertEqual(context.engines, [])
+        # Skill routing keeps its own hosted ack; only its two hooks remain.
+        self.assertEqual(context.hooks, ["pre_llm_call", "post_tool_call"])
+        self.assertEqual(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"], {"enabled": False})
+        self.assertEqual(hermes_switchyard._RUNTIME_STATUS["predictive_skill_staging"], {
+            "enabled": False, "reason": "automatic_routing_and_data_ack_required",
+        })
+        self.assertEqual(hermes_switchyard._RUNTIME_STATUS["cache_locked_compaction"], {
+            "enabled": False, "reason": "data_ack_required",
+        })
+
+    def test_each_default_on_feature_turns_off_with_its_own_setting(self):
+        context = _register(DEFAULT_ON_OFF, context_type=_EngineContext)
+        self.assertEqual((context.hooks, context.middleware, context.engines), ([], [], []))
+        self.assertNotIn(PRELOADED_SKILLS_SECTION, context.prompt_sections)
+        for key in ("predictive_field_projection", "predictive_skill_staging", "cache_locked_compaction"):
+            with self.subTest(setting=key):
+                self.assertEqual(hermes_switchyard._RUNTIME_STATUS[key], {"enabled": False})
+        no_staging = _register({"predictive_skill_staging": False, "predictive_field_projection": False})
+        self.assertEqual(no_staging.hooks, ["pre_llm_call", "post_tool_call"])
+
     def test_computer_use_opt_in_offers_the_tool_and_its_prompt_section(self):
-        context = _register({"computer_use_enabled": True})
+        context = _register({**DEFAULT_ON_OFF, "computer_use_enabled": True})
         self.assertIs(context.tools["jev_computer_use"]["check_fn"](), True)
         self.assertIn(COMPUTER_USE_SECTION, context.prompt_sections)
         self.assertEqual(context.middleware, [])
@@ -141,11 +210,12 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         self.assertEqual(context.middleware, ["llm_request"])
 
     def test_predictive_projection_opt_in_registers_its_hooks(self):
-        context = _register({"predictive_field_projection": True})
+        context = _register({**DEFAULT_ON_OFF, "predictive_field_projection": True})
         self.assertEqual(context.hooks, ["pre_llm_call", "on_tool_start", "transform_tool_result"])
         self.assertEqual(context.middleware, [])
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"]["enabled"], True)
-        refused = _register({"predictive_field_projection": True, "public_or_sanitized_data_ack": False})
+        refused = _register({**DEFAULT_ON_OFF, "predictive_field_projection": True,
+                             "public_or_sanitized_data_ack": False})
         self.assertEqual(refused.hooks, [])
 
     def test_cohort_routing_opt_in_registers_its_middleware_and_observers(self):
@@ -153,9 +223,10 @@ class CleanInstallRegistrationTests(unittest.TestCase):
             pass
 
         with mock.patch("hermes_switchyard.cohort_routing.host_attr", return_value=DelegationProvider):
-            refused = _register({"cohort_delegation_routing": True, "public_or_sanitized_data_ack": False})
+            refused = _register({**DEFAULT_ON_OFF, "cohort_delegation_routing": True,
+                                 "public_or_sanitized_data_ack": False})
             self.assertEqual((refused.hooks, refused.middleware, refused.delegation_providers), ([], [], []))
-            context = _register({"cohort_delegation_routing": True})
+            context = _register({**DEFAULT_ON_OFF, "cohort_delegation_routing": True})
         self.assertIsInstance(context.delegation_providers[0], DelegationProvider)
         self.assertEqual(context.hooks, ["subagent_start", "subagent_stop"])
         self.assertEqual(context.middleware, ["tool_execution"])
@@ -165,7 +236,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
 
     def test_cohort_routing_opt_in_without_host_provider_registers_nothing(self):
         with mock.patch("hermes_switchyard.cohort_routing.host_attr", return_value=None):
-            context = _register({"cohort_delegation_routing": True})
+            context = _register({**DEFAULT_ON_OFF, "cohort_delegation_routing": True})
         self.assertEqual((context.hooks, context.middleware, context.delegation_providers), ([], [], []))
         self.assertEqual(hermes_switchyard._RUNTIME_STATUS["cohort_delegation_routing"], {
             "enabled": False, "reason": "host_delegation_provider_unavailable",
@@ -176,6 +247,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
             root = Path(directory).resolve()
             (root / "check.py").touch()
             config = {
+                **DEFAULT_ON_OFF,
                 "speculative_verification": True,
                 "public_or_sanitized_data_ack": True,
                 "speculative_verification_root": str(root),
@@ -210,8 +282,8 @@ class CleanInstallRegistrationTests(unittest.TestCase):
             ctx.unload_callbacks[0]()
 
     def test_skill_routing_opt_in_registers_its_hooks(self):
-        context = _register({"automatic_skill_recommendation": True})
-        self.assertIn("pre_llm_call", context.hooks)
+        context = _register({**DEFAULT_ON_OFF, "automatic_skill_recommendation": True})
+        self.assertEqual(context.hooks, ["pre_llm_call", "post_tool_call"])
         self.assertEqual(context.middleware, [])
         self.assertIn(PRELOADED_SKILLS_SECTION, context.prompt_sections)
 
@@ -229,13 +301,25 @@ class DefaultValueTests(unittest.TestCase):
         expected = {
             "adaptive_reasoning_effort": "false",
             "adaptive_reasoning_effort_step_adaptation": "false",
-            "automatic_skill_recommendation": "false",
+            "automatic_skill_recommendation": "true",
+            "automatic_skill_min_catalog_size": "40",
+            "automatic_skill_hosted_detail": '"descriptions"',
+            "predictive_skill_staging": "true",
+            "cache_locked_compaction": "true",
+            "automatic_skill_record_skill_view": "false",
+            "expose_operations_skill": "false",
+            "evidence_finder_enabled": "false",
+            "smart_approval_provider": "false",
+            "consequential_tool_gate": "false",
+            "repeated_output_compaction": "false",
+            "cross_tool_stuck_detection": "false",
+            "retrieved_screen_enabled": "false",
             "automatic_skill_early_light_bypass_before_discover": "true",
             "automatic_skill_honor_no_skill_gate": "true",
             "automatic_skill_max_preloaded_skills": "1",
             "computer_use_enabled": "false",
             "defer_switchyard_tool_schemas": "false",
-            "predictive_field_projection": "false",
+            "predictive_field_projection": "true",
             "cohort_delegation_routing": "false",
             "speculative_verification": "false",
         }
@@ -248,9 +332,21 @@ class DefaultValueTests(unittest.TestCase):
         self.assertIs(effort["enabled"].default, False)
         self.assertIs(effort["step_adaptation"].default, False)
         routing = inspect.signature(build_pre_llm_call_hook).parameters
-        self.assertIs(routing["enabled"].default, False)
+        self.assertIs(routing["enabled"].default, True)
+        self.assertEqual(routing["min_catalog_size"].default, int(_manifest_default("automatic_skill_min_catalog_size")))
         self.assertIs(routing["early_light_bypass_before_discover"].default, True)
-        self.assertIsNone(build_pre_llm_call_hook())
+        self.assertIsNone(build_pre_llm_call_hook(enabled=False))
+        self.assertEqual(f'"{DEFAULT_HOSTED_DETAIL}"', _manifest_default("automatic_skill_hosted_detail"))
+
+    def test_register_defaults_match_the_manifest(self):
+        source = inspect.getsource(hermes_switchyard.register)
+        for key in ("predictive_field_projection", "automatic_skill_recommendation",
+                    "predictive_skill_staging", "cache_locked_compaction"):
+            with self.subTest(setting=key):
+                self.assertEqual(_manifest_default(key), "true")
+                self.assertNotIn(f'setting_bool("{key}", False)', source)
+                self.assertIn(f'setting_bool("{key}", True)', source)
+        self.assertIn('"automatic_skill_min_catalog_size", default=40', source)
 
 
 if __name__ == "__main__":

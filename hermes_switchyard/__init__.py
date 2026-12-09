@@ -1331,8 +1331,8 @@ def _cli_handler(args):
     ensure_result = ensure_platform_toolsets()
     print(f"Saved {key_name} to the active Hermes profile secret store.")
     print(
-        "Automatic skill routing is off by default; opt in with "
-        "`plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation: true`."
+        "Automatic skill routing is on by default for auto-discovered catalogs of 40 or more skills; opt out with "
+        "`plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation: false`."
     )
     if ensure_result.get("ok") and ensure_result.get("added"):
         print(
@@ -1723,9 +1723,9 @@ def register(ctx):
         if pruning:
             ctx.register_hook("pre_llm_call", output_guard.capture)
         projector = None
-        if standing_ack and setting_bool("predictive_field_projection", False):
+        if standing_ack and setting_bool("predictive_field_projection", True):
             from .predictive_projection import PredictiveProjector
-            projector = PredictiveProjector(client, enabled=lambda: setting_bool("predictive_field_projection", False) and setting_bool("public_or_sanitized_data_ack", True))
+            projector = PredictiveProjector(client, enabled=lambda: setting_bool("predictive_field_projection", True) and setting_bool("public_or_sanitized_data_ack", True))
             ctx.register_hook("pre_llm_call", projector.capture_intent)
             ctx.register_hook("on_tool_start", projector.on_tool_start)
             on_unload = getattr(ctx, "on_unload", None)
@@ -1795,7 +1795,7 @@ def register(ctx):
 
     cache_locked_status: dict[str, Any] = {"enabled": False}
     _LIVE_STATUS_READERS.pop("cache_locked_compaction", None)
-    if setting_bool("cache_locked_compaction", False):
+    if setting_bool("cache_locked_compaction", True):
         if not standing_ack:
             cache_locked_status["reason"] = "data_ack_required"
         elif not callable(getattr(ctx, "register_context_engine", None)):
@@ -1810,7 +1810,7 @@ def register(ctx):
             engine = CacheLockedContextEngine(
                 client, cache_ttl_seconds=ttl,
                 send_excerpts=setting_bool("cache_locked_compaction_send_excerpts", False),
-                enabled=lambda: setting_bool("cache_locked_compaction", False)
+                enabled=lambda: setting_bool("cache_locked_compaction", True)
                 and setting_bool("public_or_sanitized_data_ack", True),
             )
             try:
@@ -1865,8 +1865,8 @@ def register(ctx):
 
     def staging_allowed():
         return (
-            setting_bool("predictive_skill_staging", False)
-            and setting_bool("automatic_skill_recommendation", False)
+            setting_bool("predictive_skill_staging", True)
+            and setting_bool("automatic_skill_recommendation", True)
             and setting_bool("public_or_sanitized_data_ack", True)
             and setting_bool(
                 "automatic_skill_public_or_sanitized_data_ack",
@@ -1883,7 +1883,7 @@ def register(ctx):
     stager = None
     staging_status = {"enabled": False}
     _LIVE_STATUS_READERS.pop("predictive_skill_staging", None)
-    if setting_bool("predictive_skill_staging", False):
+    if setting_bool("predictive_skill_staging", True):
         if not staging_allowed():
             staging_status["reason"] = "automatic_routing_and_data_ack_required"
         elif configured_routing_mode != "hosted_sanitized" or ctx_get_config(
@@ -1901,7 +1901,7 @@ def register(ctx):
                 send_descriptions=(two_stage_config.hosted_detail != "names"),
             )
     automatic_hook = build_pre_llm_call_hook(
-        enabled=setting_bool("automatic_skill_recommendation", False),
+        enabled=setting_bool("automatic_skill_recommendation", True),
         configured_candidates=ctx_get_config(ctx, "automatic_skill_candidates", default=[]),
         routing_mode=configured_routing_mode,
         hosted_mode=ctx_get_config(ctx, "automatic_skill_jev_mode", default="always"),
@@ -1959,7 +1959,7 @@ def register(ctx):
         two_stage=two_stage_config,
         excerpt_loader=_load_skill_excerpt,
         predictive_stager=stager,
-        min_catalog_size=ctx_get_config(ctx, "automatic_skill_min_catalog_size", default=0),
+        min_catalog_size=ctx_get_config(ctx, "automatic_skill_min_catalog_size", default=40),
     )
     if stager is not None and automatic_hook is None:
         stager.close()

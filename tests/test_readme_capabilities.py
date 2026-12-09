@@ -244,20 +244,34 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
             "the README Hooks row does not list exactly the registered hooks",
         )
 
-    def test_optional_hooks_add_no_listeners_by_default(self):
+    def test_default_install_adds_no_gate_or_middleware(self):
         context = _RecordingContext()
         with tempfile.TemporaryDirectory() as home:
             with mock.patch.dict(os.environ, {"HERMES_HOME": home}):
                 register(context)
         self.assertNotIn("pre_tool_call", context.hooks)
-        self.assertNotIn("transform_tool_result", context.hooks)
-        self.assertNotIn("post_tool_call", context.hooks)
+        self.assertNotIn("transform_llm_output", context.hooks)
         self.assertNotIn("tool_execution", context.middleware)
+        self.assertNotIn("llm_request", context.middleware)
 
-    def test_speculative_verification_is_documented_as_experimental(self):
+    def test_opting_out_of_default_on_features_adds_no_listeners(self):
+        context = _RecordingContext(config={
+            "predictive_field_projection": False,
+            "automatic_skill_recommendation": False,
+            "predictive_skill_staging": False,
+            "cache_locked_compaction": False,
+        })
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.dict(os.environ, {"HERMES_HOME": home}):
+                register(context)
+        self.assertEqual(context.hooks, [])
+        self.assertEqual(context.middleware, [])
+
+    def test_speculative_verification_is_documented_as_opt_in(self):
         features = _features_section(_readme_text())
         row = next(line for line in features.splitlines() if line.startswith("| Speculative verification |"))
-        self.assertIn("Experimental opt-in, unmeasured live", row)
+        self.assertIn("Opt-in, off by default", row)
+        self.assertNotIn("unmeasured live", row)
         for setting in ("speculative_verification", "speculative_verification_root", "speculative_verification_recipes"):
             self.assertIn(f"{setting}:", features)
 

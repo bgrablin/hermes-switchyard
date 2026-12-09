@@ -638,10 +638,19 @@ class RegistrationTests(HermesHomeTestCase):
             self.addCleanup(engine.close)
         return registered, settings
 
-    def test_default_off_registers_no_engine(self):
+    def test_default_on_registers_engine(self):
         registered, _ = self._register({})
-        self.assertEqual(registered["engines"], [])
-        self.assertEqual(plugin._runtime_status_value("cache_locked_compaction"), {"enabled": False})
+        (engine,) = registered["engines"]
+        self.assertIsInstance(engine, clc.CacheLockedContextEngine)
+        self.assertIs(plugin._runtime_status_value("cache_locked_compaction")["enabled"], True)
+
+    def test_opt_out_registers_no_engine(self):
+        for settings in ({"cache_locked_compaction": False}, {"public_or_sanitized_data_ack": False}):
+            with self.subTest(settings=settings):
+                plugin.reset_runtime_status()
+                registered, _ = self._register(settings)
+                self.assertEqual(registered["engines"], [])
+                self.assertIs(plugin._runtime_status_value("cache_locked_compaction")["enabled"], False)
 
     def test_opt_in_registers_engine_unload_and_live_status(self):
         registered, settings = self._register(

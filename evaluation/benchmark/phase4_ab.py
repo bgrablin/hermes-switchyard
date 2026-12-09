@@ -58,6 +58,7 @@ TOPICS = ("cache eviction stalls", "retry storm on deploy", "flaky login redirec
           "cold start latency")
 CODENAMES = ("Aspen", "Birch", "Cedar", "Juniper", "Larch", "Maple")
 ACK = {"public_or_sanitized_data_ack": True}
+OFF = nab.DEFAULT_ON_FEATURES_OFF  # pin default-on features off so each arm isolates one feature
 
 
 def release(i: int) -> str:
@@ -167,8 +168,8 @@ def render_config(arm: P4Arm, *, workspace: Path, provider: str, model: str, max
 
 def projection_arms() -> list[P4Arm]:
     kw = {"toolsets": (BENCH_TOOLSET,)}
-    return [P4Arm("stock", **kw), P4Arm("switchyard-off", {"predictive_field_projection": False}, **kw),
-            P4Arm("switchyard-projection", {"predictive_field_projection": True, **ACK}, **kw)]
+    return [P4Arm("stock", **kw), P4Arm("switchyard-off", {**OFF}, **kw),
+            P4Arm("switchyard-projection", {**OFF, "predictive_field_projection": True, **ACK}, **kw)]
 
 
 def projection_tasks() -> list[tuple[str, list[tuple[str, list[str]]], list[str]]]:
@@ -211,7 +212,7 @@ def cohort_arms(provider: str, model: str, max_iterations: int) -> list[P4Arm]:
               for tier, effort in (("fast", "low"), ("deep", "high"))]
     kw = {"toolsets": ("delegation", "file")}
     return [P4Arm("stock", delegation={"backend": "default", **route}, **kw),
-            P4Arm("switchyard-cohort", {"cohort_delegation_routing": True, **ACK},
+            P4Arm("switchyard-cohort", {**OFF, "cohort_delegation_routing": True, **ACK},
                   {"backend": "switchyard-cohort", **route, "backends": {"switchyard-cohort": {"routes": routes}}}, **kw)]
 
 
@@ -219,7 +220,7 @@ def speculative_arms() -> list[P4Arm]:
     recipes = [{"id": key, "version": "1", "description": f"Run {script} for the calculator workspace",
                 "command": f"{PYTHON_CMD} {script}", "argv": [sys.executable, script], "inputs": ["calc.py", script],
                 "timeout_seconds": 30} for key, script in (("unit", "test_calc.py"), ("lint", "check_style.py"))]
-    settings = {"speculative_verification": True, **ACK, "speculative_verification_root": WORKSPACE,
+    settings = {**OFF, "speculative_verification": True, **ACK, "speculative_verification_root": WORKSPACE,
                 "speculative_verification_recipes": recipes}
     return [P4Arm("stock", toolsets=("file", "terminal")),
             P4Arm("switchyard-speculative", settings, toolsets=("file", "terminal"))]
@@ -268,8 +269,8 @@ def api_spec() -> str:
         "posted_at (RFC 3339), memo (string, at most 140 characters).\n" for i in range(180))
 
 
-EFFORT_ARMS = {"A": P4Arm("effort-off", {"adaptive_reasoning_effort": False}, toolsets=("file",)),
-               "B": P4Arm("effort-on", {"adaptive_reasoning_effort": True, **ACK}, toolsets=("file",))}
+EFFORT_ARMS = {"A": P4Arm("effort-off", {**OFF, "adaptive_reasoning_effort": False}, toolsets=("file",)),
+               "B": P4Arm("effort-on", {**OFF, "adaptive_reasoning_effort": True, **ACK}, toolsets=("file",))}
 EFFORT_TURNS: tuple[tuple[str, list[str], list[str]], ...] = (
     ("Easy lookup: use read_file with offset=1 and limit=500 to read the entire api_spec.md in {ws}, "
      "then state the rate limit of entries/042 and that number times 3.", ["60", "180"], ["read_file"]),

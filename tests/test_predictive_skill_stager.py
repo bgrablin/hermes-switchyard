@@ -541,7 +541,7 @@ class RegistrationTests(HermesHomeTestCase):
         self.addCleanup(hermes_switchyard.reset_runtime_status)
 
     def test_enabled_staging_registers_hooks_status_and_unload(self):
-        context = _Context({"automatic_skill_recommendation": True, "predictive_skill_staging": True})
+        context = _Context({})  # automatic routing and staging are on by default
         hermes_switchyard.register(context)
         stager = context.hooks["on_skill_lifecycle"][0].__self__
         self.assertIsInstance(stager, pss.PredictiveSkillStager)
@@ -555,27 +555,25 @@ class RegistrationTests(HermesHomeTestCase):
         )
         self.assertTrue(status["enabled"])
         self.assertIn(stager.close, context.unload)
-        self.assertFalse(stager.send_descriptions, "default hosted_detail='names' must omit descriptions")
+        self.assertTrue(stager.send_descriptions, "default hosted_detail='descriptions' sends descriptions")
         stager.close()
         self.assertFalse(stager.service.submit("late", lambda: None))
 
         hermes_switchyard.reset_runtime_status()
-        desc_context = _Context({
-            "automatic_skill_recommendation": True,
-            "predictive_skill_staging": True,
-            "automatic_skill_hosted_detail": "descriptions",
-        })
-        hermes_switchyard.register(desc_context)
-        desc_stager = desc_context.hooks["on_skill_lifecycle"][0].__self__
-        self.assertTrue(desc_stager.send_descriptions)
-        desc_stager.close()
+        names_context = _Context({"automatic_skill_hosted_detail": "names"})
+        hermes_switchyard.register(names_context)
+        names_stager = names_context.hooks["on_skill_lifecycle"][0].__self__
+        self.assertFalse(names_stager.send_descriptions, "hosted_detail='names' must omit descriptions")
+        names_stager.close()
 
     def test_staging_stays_off_without_its_prerequisites(self):
         for settings in (
-            {"predictive_skill_staging": True},
-            {"automatic_skill_recommendation": True, "predictive_skill_staging": True, "public_or_sanitized_data_ack": False},
-            {"automatic_skill_recommendation": True, "predictive_skill_staging": True, "automatic_skill_routing_mode": "local_only"},
-            {"automatic_skill_recommendation": True},
+            {"automatic_skill_recommendation": False},
+            {"predictive_skill_staging": True, "automatic_skill_recommendation": False},
+            {"public_or_sanitized_data_ack": False},
+            {"automatic_skill_routing_mode": "local_only"},
+            {"automatic_skill_consumer_mode": "advisory"},
+            {"predictive_skill_staging": False},
         ):
             with self.subTest(settings=settings):
                 hermes_switchyard.reset_runtime_status()
