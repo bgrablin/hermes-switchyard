@@ -665,6 +665,7 @@ def _project_records(
     seen_lines: set[str] = set()
     projected: list[dict[str, Any]] = []
     dropped_any_raw = False
+    cleaned_any_chrome = False
     for index, record in enumerate(records):
         item = _project(record, drop) if drop else dict(record)
         # Clean page chrome BEFORE evaluating raw_and_html so a chrome-only readable stub
@@ -680,7 +681,10 @@ def _project_records(
                 for raw_key in _EXTRACT_RAW_KEYS
             )
             if has_any_text_after:
-                item.update(cleaned_map)
+                for key, cleaned in cleaned_map.items():
+                    if cleaned != item.get(key):
+                        cleaned_any_chrome = True
+                    item[key] = cleaned
         if drop_raw_html and any(
             isinstance(item.get(key), str) and item[key].strip() for key in _EXTRACT_READABLE_KEYS
         ):
@@ -703,11 +707,11 @@ def _project_records(
                     if isinstance(val, str) and key not in MANDATORY_KEYS:
                         item[key] = _trim_snippet_text(val, seen_lines)
         projected.append(item)
-    actual_omitted = (
-        [gid for gid in omitted if gid != "raw_and_html"]
-        if (drop_raw_html and not dropped_any_raw)
-        else list(omitted)
-    )
+    actual_omitted = list(omitted)
+    if drop_raw_html and not dropped_any_raw:
+        actual_omitted = [gid for gid in actual_omitted if gid != "raw_and_html"]
+    if strip_chrome and not cleaned_any_chrome:
+        actual_omitted = [gid for gid in actual_omitted if gid != "page_chrome"]
     return projected, actual_omitted
 
 

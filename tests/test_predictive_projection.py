@@ -351,6 +351,27 @@ class ProjectorTests(unittest.TestCase):
         self.assertNotIn("metadata", stub_out)
         self.assertNotIn("raw_and_html", stub_out[pp.ANNOTATION]["omitted_groups"])
 
+        # Chrome-only page with NO raw fallback retains original text and omits page_chrome from omitted_groups.
+        chrome_only_raw = json.dumps(
+            {
+                "url": "https://docs.example.com/only-chrome",
+                "title": "Banner",
+                "content": "We use cookies to personalize content. Accept all cookies.",
+                "metadata": {"trace": "x" * 5000},
+            }
+        )
+        chrome_only_out = json.loads(
+            self._run(
+                chrome_only_raw,
+                message="Read the banner page",
+                tool="mcp__firecrawl__scrape",
+                call_id="c_only_chrome",
+            )
+        )
+        self.assertIn("We use cookies", chrome_only_out["content"])
+        self.assertNotIn("page_chrome", chrome_only_out[pp.ANNOTATION]["omitted_groups"])
+        self.assertIn("metadata", chrome_only_out[pp.ANNOTATION]["omitted_groups"])
+
         # Single-page MCP doc fetch (sole raw_content preserved and omitted_groups stays truthful).
         sole_raw = json.dumps(
             {
