@@ -787,9 +787,13 @@ class RealHermesExposureTests(unittest.TestCase):
         Every retained home is registered for cleanup before this returns or raises, so a
         failing sibling launch or an early assertion on another launch cannot leak one.
         """
-        # Under the parallel runner several shards already share the host, so overlap
-        # fewer cold Hermes starts per test to keep the total near the CPU count.
-        cap = 2 if os.environ.get("SWITCHYARD_PARALLEL_WORKERS") else 4
+        # Under the parallel runner every worker already owns a core, so nested launches run
+        # one at a time there; a standalone run overlaps up to four cold Hermes starts.
+        try:
+            outer = int(os.environ.get("SWITCHYARD_PARALLEL_WORKERS") or 0)
+        except ValueError:
+            outer = 0
+        cap = 1 if outer > 1 else 4
         workers = max(1, min(len(calls), cap, os.cpu_count() or 2))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(self._launch_hermes, **call) for call in calls]
@@ -815,8 +819,11 @@ class RealHermesExposureTests(unittest.TestCase):
 
     def _launch_hermes(self, *, pin=None, catalog_pins=(), catalog_default=False, credential=False,
                        settings=None, extra_config="", shadows=(), command=None, home=None,
-                       retain_home=False, catalog_error=False, computer_use=True):
+                       retain_home=False, catalog_error=False, computer_use=True, commands=None):
         """Run the probe in a disposable Hermes home and return its raw answer without asserting.
+
+        ``commands`` lists several read-only ``hermes switchyard`` argument lists to run in
+        order inside the same probe process; read each answer with ``_finish_hermes(index=)``.
 
         This is safe to call from a worker thread: it touches no test state, and a retained
         home is handed back for ``_finish_hermes`` to register for cleanup.
@@ -856,6 +863,7 @@ class RealHermesExposureTests(unittest.TestCase):
                     argv.extend(["--toolsets", pin])
             scenario = {
                 "argv": argv,
+                **({"commands": [["switchyard", *entry] for entry in commands]} if commands else {}),
                 "credential_present": credential,
                 "shadow_registrations": [{"name": name, "toolset": toolset} for name, toolset in shadows],
                 "catalog_selections": {pin_name: pin_name.split(",") for pin_name in catalog_pins},
@@ -896,16 +904,21 @@ class RealHermesExposureTests(unittest.TestCase):
                 scratch_ctx.cleanup()
         return SimpleNamespace(completed=completed, result=result, home=home, retained=retained)
 
-    def _finish_hermes(self, launch, *, expect_exit=0, parse_status=True):
-        """Assert on one launched probe and return plugin/Hermes answers (test thread only)."""
+    def _finish_hermes(self, launch, *, expect_exit=0, parse_status=True, index=None):
+        """Assert on one launched probe and return plugin/Hermes answers (test thread only).
+
+        ``index`` selects one answer of a multi-command launch; the catalogs, registry, and
+        configuration answers are shared by every command of that launch.
+        """
         self._adopt_retained_home(launch)
         completed = launch.completed
         if completed.returncode != 0:
             self.fail(f"probe failed with {completed.returncode}: {completed.stderr.strip()[-1500:]}")
         result = launch.result
         home = launch.home
-        self.assertEqual(result["exit_code"], expect_exit, result["stdout"])
-        lines = result["stdout"].strip().splitlines()
+        answer = result if index is None else result["commands"][index]
+        self.assertEqual(answer["exit_code"], expect_exit, answer["stdout"])
+        lines = answer["stdout"].strip().splitlines()
         status = None
         payload = None
         if parse_status:
@@ -919,12 +932,12 @@ class RealHermesExposureTests(unittest.TestCase):
         return SimpleNamespace(
             status=status,
             payload=payload,
-            stdout=result["stdout"],
+            stdout=answer["stdout"],
             catalogs=result["catalogs"],
             registry=result["registry"],
             disabled=result["disabled_toolsets"],
             platform_toolsets=result.get("platform_toolsets"),
-            exit_code=result["exit_code"],
+            exit_code=answer["exit_code"],
             home=home,
         )
 
@@ -966,22 +979,25 @@ class RealHermesExposureTests(unittest.TestCase):
             ("terminal", True, False, "tools_not_callable", 1),
             (pin, True, True, "exposure_unverified", 1),
         )
-        runs = [(case, check) for case in cases for check in (False, True)]
-        # The eight probes are independent cold Hermes processes; start them together and
-        # keep every assertion on the test thread, in the original case order.
+        checks = (False, True)
+        # Each case is one cold Hermes process that runs the read-only status command without
+        # and then with --check; the cases start together, and every assertion stays on the
+        # test thread in the original case and check order.
         launches = self.run_hermes_concurrently([
             {
-                "pin": selected, "credential": credential, "catalog_error": catalog_error,
-                "command": ["status", "--json", *(["--check"] if check else [])],
+                "credential": credential, "catalog_error": catalog_error,
+                "commands": [["status", "--json", *(["--check"] if check else []), "--toolsets", selected]
+                             for check in checks],
             }
-            for (selected, credential, catalog_error, _status, _exit), check in runs
+            for selected, credential, catalog_error, _status, _exit in cases
         ])
-        for ((_selected, _credential, _error, expected_status, expected_exit), check), launch in zip(runs, launches):
-            with self.subTest(status=expected_status, check=check):
-                outcome = self._finish_hermes(launch, expect_exit=expected_exit if check else 0)
-                self.assertEqual(outcome.status["status"], expected_status)
-                self.assertNotIn(PLACEHOLDER_CREDENTIAL, outcome.stdout)
-                self.assertNotIn("synthetic catalog failure", outcome.stdout)
+        for (_selected, _credential, _error, expected_status, expected_exit), launch in zip(cases, launches):
+            for index, check in enumerate(checks):
+                with self.subTest(status=expected_status, check=check):
+                    outcome = self._finish_hermes(launch, expect_exit=expected_exit if check else 0, index=index)
+                    self.assertEqual(outcome.status["status"], expected_status)
+                    self.assertNotIn(PLACEHOLDER_CREDENTIAL, outcome.stdout)
+                    self.assertNotIn("synthetic catalog failure", outcome.stdout)
 
     def test_explicit_toolset_pins_match_hermes_own_catalog(self):
         pins = (
@@ -990,10 +1006,14 @@ class RealHermesExposureTests(unittest.TestCase):
             f"{COMPUTER_USE_TOOLSET},terminal",
             f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}",
         )
-        launches = self.run_hermes_concurrently([{"pin": pin, "catalog_pins": (pin,)} for pin in pins])
-        for pin, launch in zip(pins, launches):
+        # One cold Hermes process answers every read-only pinned status and every catalog.
+        launch = self._launch_hermes(
+            catalog_pins=pins,
+            commands=[["status", "--json", "--toolsets", pin] for pin in pins],
+        )
+        for index, pin in enumerate(pins):
             with self.subTest(pin=pin):
-                outcome = self._finish_hermes(launch)
+                outcome = self._finish_hermes(launch, index=index)
                 catalog = set(outcome.catalogs[pin]["tools"])
                 self.assert_status_agrees_with_hermes(outcome.status, catalog)
                 selected = set(pin.split(","))

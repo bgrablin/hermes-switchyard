@@ -3,10 +3,10 @@
 
 The suite is collected exactly as ``python -m unittest discover -s tests`` collects it.
 Every test module becomes one work item; the few classes that spawn many cold Hermes or
-release-builder processes are split into small method groups so a single slow module
-cannot stall the tail. Work items are packed longest-first into a small number of
-balanced shards (two per worker by default), so the run pays one cold Python start per
-shard rather than one per module. Each shard runs in one child process with its own
+release-builder processes are split into method groups so a single slow module cannot
+stall the tail. Work items are packed longest-first into balanced shards, one per worker
+by default, so the run pays one cold Python start per shard rather than one per module.
+The default worker count leaves one CPU free and stays at three or fewer. Each shard runs in one child process with its own
 temporary directory and its own lightweight copy of ``HERMES_HOME``, and loads only the
 exact test ids in its manifest.
 
@@ -63,8 +63,8 @@ SPLIT_CLASSES = {
         "test_readiness_follows_the_key_of_the_provider_the_configured_route_uses": 40.0,
         "test_the_default_selection_matches_hermes_own_catalog": 22.0,
     }),
-    ("test_windows_installed_archive", "WindowsInstalledArchiveTests"): (2, {}),
-    ("test_release", "ReleaseArchiveTests"): (3, {}),
+    # At most two groups: each group in another shard builds the release archive again.
+    ("test_windows_installed_archive", "WindowsInstalledArchiveTests"): (6, {}),
 }
 DEFAULT_METHOD_WEIGHT = 20.0
 
@@ -398,11 +398,18 @@ def _print_output(outcome: Outcome, *, stream=None) -> None:
     stream.flush()
 
 
+def default_workers(cpu_count: int | None = None) -> int:
+    """Leave one CPU for the runner and the host; never more than three by default."""
+    cpus = os.cpu_count() if cpu_count is None else cpu_count
+    return min(3, max(1, (cpus or 2) - 1))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--workers", type=int, default=min(4, max(1, os.cpu_count() or 2)))
+    parser.add_argument("--workers", type=int, default=default_workers(),
+                        help="concurrent shard processes (default: CPU count minus one, at most 3)")
     parser.add_argument("--shards", type=int, default=0, metavar="N",
-                        help="child processes to pack the suite into (default: two per worker)")
+                        help="child processes to pack the suite into (default: one per worker)")
     parser.add_argument("-v", "--verbose", action="store_true", help="print every child's full output")
     parser.add_argument("--top-slow", type=int, default=10, metavar="N")
     parser.add_argument("--timeout", type=float, default=1800.0, help="seconds allowed per shard")
@@ -422,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             refs = collect(python, ROOT, scratch)
             targets = build_targets(refs)
-            shards = build_shards(refs, targets, args.shards or 2 * args.workers)
+            shards = build_shards(refs, targets, args.shards or args.workers)
         except RunnerError as exc:
             print(f"run_tests_parallel: {exc}", file=sys.stderr)
             return 2

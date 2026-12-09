@@ -113,6 +113,37 @@ class ScheduleTests(unittest.TestCase):
             for method in known:
                 self.assertIn(f"def {method}(", source, f"{module}.{cls}.{method} no longer exists")
 
+    def test_default_workers_leave_one_cpu_free_and_cap_at_three(self):
+        for cpus, expected in ((1, 1), (2, 1), (3, 2), (4, 3), (16, 3)):
+            with self.subTest(cpus=cpus):
+                self.assertEqual(runner.default_workers(cpus), expected)
+        with mock.patch.object(runner.os, "cpu_count", return_value=None):
+            self.assertEqual(runner.default_workers(), 1)
+
+    def test_default_shard_count_is_one_per_worker(self):
+        captured = {}
+
+        def fake_build_shards(refs, targets, count):
+            captured["count"] = count
+            return []
+
+        with mock.patch.object(runner, "collect", return_value=_refs("test_mod", "Case", "test_a")), \
+                mock.patch.object(runner, "build_shards", side_effect=fake_build_shards), \
+                mock.patch.object(runner, "ThreadPoolExecutor"), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            runner.main(["--workers", "3"])
+        self.assertEqual(captured["count"], 3)
+
+    def test_split_classes_keep_setup_heavy_classes_in_few_groups(self):
+        self.assertNotIn(("test_release", "ReleaseArchiveTests"), runner.SPLIT_CLASSES)
+        root = Path(__file__).resolve().parent
+        source = (root / "test_windows_installed_archive.py").read_text(encoding="utf-8")
+        methods = source.split("\nclass WindowsInstalledArchiveTests(", 1)[1].count("\n    def test_")
+        refs = _refs("test_windows_installed_archive", "WindowsInstalledArchiveTests",
+                     *(f"test_{number}" for number in range(methods)))
+        groups = [target for target in build_targets(refs) if ".WindowsInstalledArchiveTests[" in target.name]
+        self.assertLessEqual(len(groups), 2)
+
     def test_items_are_packed_longest_first_into_a_bounded_number_of_balanced_shards(self):
         refs = []
         for number in range(40):

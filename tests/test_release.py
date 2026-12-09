@@ -93,6 +93,22 @@ def _recompute_checksums(members: dict[str, bytes]) -> None:
 
 
 class ReleaseArchiveTests(unittest.TestCase):
+    _shared_base: Path
+    _shared_repo: Path
+    _shared_source_sha: str
+    _shared_archive: Path
+
+    @classmethod
+    def setUpClass(cls):
+        # One baseline archive built from an unmodified fixture commit serves every test that
+        # only reads or verifies it. Tests that change the fixture repository or check
+        # build_release itself still build their own archive.
+        scratch = tempfile.TemporaryDirectory(prefix="switchyard-release-")
+        cls.addClassCleanup(scratch.cleanup)
+        cls._shared_base = Path(scratch.name)
+        cls._shared_repo, cls._shared_source_sha = _fixture_repo(cls._shared_base)
+        cls._shared_archive = build_release(cls._shared_repo, cls._shared_base / "dist", cls._shared_source_sha)
+
     def test_release_allowlist_covers_all_package_python_modules(self):
         package_modules = {path.relative_to(ROOT).as_posix() for path in (ROOT / "hermes_switchyard").glob("*.py")}
         packaged_modules = {path for path in RELEASE_FILES if path.startswith("hermes_switchyard/") and path.endswith(".py")}
@@ -202,8 +218,7 @@ class ReleaseArchiveTests(unittest.TestCase):
     def test_readme_references_are_present_after_archive_extraction(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            repo, source_sha = _fixture_repo(base)
-            archive = build_release(repo, base / "dist", source_sha)
+            archive = self._shared_archive
             extracted = base / "extracted"
             with zipfile.ZipFile(archive) as opened:
                 opened.extractall(extracted)
@@ -213,14 +228,10 @@ class ReleaseArchiveTests(unittest.TestCase):
             self.assertTrue((extracted / "docs/assets/hermes-switchyard-branding.png").is_file())
 
     def test_packaged_changelog_references_resolve_inside_archive(self):
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            repo, source_sha = _fixture_repo(base)
-            archive = build_release(repo, base / "dist", source_sha)
-            with zipfile.ZipFile(archive) as opened:
-                names = set(opened.namelist())
-            self.assertIn("docs/SESSION-SEARCH-RERANK.md", names)
-            self.assertIn("docs/ADAPTIVE-REASONING-EFFORT.md", names)
+        with zipfile.ZipFile(self._shared_archive) as opened:
+            names = set(opened.namelist())
+        self.assertIn("docs/SESSION-SEARCH-RERANK.md", names)
+        self.assertIn("docs/ADAPTIVE-REASONING-EFFORT.md", names)
 
     def test_changelog_broken_relative_link_rejects_release_archive(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -235,8 +246,7 @@ class ReleaseArchiveTests(unittest.TestCase):
     def test_packaged_outcome_labels_guide_references_resolve(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            repo, source_sha = _fixture_repo(base)
-            archive = build_release(repo, base / "dist", source_sha)
+            archive = self._shared_archive
             extracted = base / "extracted"
             with zipfile.ZipFile(archive) as opened:
                 self.assertFalse(any(name.startswith(("tests/", "evaluation/")) for name in opened.namelist()))
@@ -263,8 +273,7 @@ class ReleaseArchiveTests(unittest.TestCase):
     def test_archive_contains_importable_plugin_package(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            repo, source_sha = _fixture_repo(base)
-            archive = build_release(repo, base / "dist", source_sha)
+            archive = self._shared_archive
             extracted = base / "extracted"
             with zipfile.ZipFile(archive) as opened:
                 opened.extractall(extracted)
@@ -322,8 +331,8 @@ class ReleaseArchiveTests(unittest.TestCase):
     def test_external_source_reference_rejects_recomputed_archive_hashes(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            repo, source_sha = _fixture_repo(base)
-            source_archive = build_release(repo, base / "source", source_sha)
+            repo, source_sha = self._shared_repo, self._shared_source_sha
+            source_archive = shutil.copy2(self._shared_archive, base / "source.zip")
             tampered = base / "tampered.zip"
             with zipfile.ZipFile(source_archive) as source:
                 members = {name: source.read(name) for name in source.namelist()}
@@ -352,8 +361,7 @@ class ReleaseArchiveTests(unittest.TestCase):
     def test_manifest_keyset_and_redundant_metadata_are_strict(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            repo, source_sha = _fixture_repo(base)
-            source_archive = build_release(repo, base / "source", source_sha)
+            source_archive = shutil.copy2(self._shared_archive, base / "source.zip")
             with zipfile.ZipFile(source_archive) as source:
                 original = {name: source.read(name) for name in source.namelist()}
             mutations = (
@@ -379,8 +387,8 @@ class ReleaseArchiveTests(unittest.TestCase):
     def test_tampered_source_member_fails_hash_verification(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            repo, source_sha = _fixture_repo(base)
-            source_archive = build_release(repo, base / "source", source_sha)
+            source_sha = self._shared_source_sha
+            source_archive = shutil.copy2(self._shared_archive, base / "source.zip")
             tampered = base / "tampered.zip"
             with zipfile.ZipFile(source_archive) as source, zipfile.ZipFile(
                 tampered, "w", zipfile.ZIP_DEFLATED

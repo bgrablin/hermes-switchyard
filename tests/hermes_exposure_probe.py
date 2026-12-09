@@ -2,7 +2,8 @@
 
 The parent test starts this script with a disposable Hermes home. It reads one scenario file,
 runs Hermes' real command-line entry point (which discovers and loads the plugin through the
-real loader), then asks Hermes' own catalog builder what a session with given toolsets would
+real loader) once, or once per entry of an optional read-only ``commands`` list in the same
+process, then asks Hermes' own catalog builder what a session with given toolsets would
 expose, and writes both answers to the result file. Network connects are refused, and nothing
 is written inside the Hermes source tree.
 """
@@ -45,6 +46,19 @@ def _shadow(registry, name, toolset):
     )
 
 
+def _run_command(hermes_main, argv):
+    """Run one ``hermes`` invocation in this process and capture its exit code and stdout."""
+    sys.argv = ["hermes", *argv]
+    captured = io.StringIO()
+    exit_code = 0
+    with contextlib.redirect_stdout(captured):
+        try:
+            hermes_main()
+        except SystemExit as exc:
+            exit_code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    return {"exit_code": exit_code, "stdout": captured.getvalue()}
+
+
 def main() -> int:
     scenario = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     socket.create_connection = _deny_network
@@ -69,14 +83,9 @@ def main() -> int:
 
     from hermes_cli.main import main as hermes_main
 
-    sys.argv = ["hermes", *scenario["argv"]]
-    captured = io.StringIO()
-    exit_code = 0
-    with contextlib.redirect_stdout(captured):
-        try:
-            hermes_main()
-        except SystemExit as exc:
-            exit_code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    # "commands" runs several read-only invocations in this one loaded process, in order;
+    # "argv" alone keeps the original single-invocation shape.
+    commands = [_run_command(hermes_main, argv) for argv in scenario.get("commands") or [scenario["argv"]]]
 
     from hermes_cli.config import load_config
 
@@ -111,8 +120,9 @@ def main() -> int:
         entries[name] = None if entry is None else {"toolset": entry.toolset}
 
     result = {
-        "exit_code": exit_code,
-        "stdout": captured.getvalue(),
+        "exit_code": commands[0]["exit_code"],
+        "stdout": commands[0]["stdout"],
+        "commands": commands,
         "catalogs": catalogs,
         "registry": entries,
         "disabled_toolsets": disabled,
