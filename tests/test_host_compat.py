@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import ast
 import sys
 import unittest
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
-from hermes_switchyard import host_compat
+from hermes_switchyard import egress_redaction, host_compat
 import hermes_switchyard as plugin
+
+HOST_PACKAGES = frozenset({"agent", "tools", "hermes_cli", "gateway", "model_tools", "toolsets", "hermes_constants"})
 
 
 def _install_fake_hermes_cli(fake_cfg: dict):
@@ -155,6 +159,9 @@ class RegisterWithoutGetConfigTests(unittest.TestCase):
             def register_cli_command(self, **kwargs):
                 registered["cli"].append(kwargs["name"])
 
+            def register_command(self, name, handler, **kwargs):
+                registered.setdefault("slash", {})[name] = handler
+
             def register_auxiliary_task(self, *args, **kwargs):
                 registered["aux"] = args[0] if args else True
 
@@ -167,6 +174,7 @@ class RegisterWithoutGetConfigTests(unittest.TestCase):
             plugin.register(Context())
 
         self.assertIn("switchyard", registered["cli"])
+        self.assertIs(registered["slash"]["hermes-switchyard"], registered["slash"]["switchyard"])
         self.assertGreaterEqual(len(registered["tools"]), 5)
         for name in (
             "jev_assess",
@@ -197,6 +205,77 @@ class RegisterAuxiliaryTaskTests(unittest.TestCase):
         )
         self.assertTrue(ok)
         self.assertEqual(calls, [("hermes_switchyard_writer", {"display_name": "x"})])
+
+
+class HostSeamTests(unittest.TestCase):
+    def test_missing_module_or_name_degrades_to_none(self):
+        self.assertIsNone(host_compat.host_attr("switchyard_absent_host_module", "anything"))
+        self.assertIsNone(host_compat.host_attr("json", "switchyard_absent_name"))
+        with self.assertRaises(ImportError):
+            host_compat.require_host_attr("json", "switchyard_absent_name")
+
+    def test_private_helpers_absorb_signature_drift(self):
+        module = ModuleType("hermes_cli.tools_config")
+        module._get_platform_tools = lambda config: {"web"}  # drifted: no platform argument
+        codex = ModuleType("agent.transports.codex")
+        codex._reasoning_fields = lambda model, params, *, effort: {"reasoning": {"effort": effort}}
+        approval = ModuleType("tools.approval")
+        approval.detect_hardline_command = lambda command: (command == "rm -rf /", None)
+        with mock.patch.dict(sys.modules, {
+            "hermes_cli.tools_config": module,
+            "agent.transports.codex": codex,
+            "tools.approval": approval,
+        }):
+            self.assertIsNone(host_compat.platform_tools({}, "cli"))
+            fields = host_compat.codex_reasoning_fields("m", {}, effort="low", profile_reasoning=False)
+            self.assertEqual(fields, {"reasoning": {"effort": "low"}})
+            self.assertIs(host_compat.detect_hardline_command("rm -rf /"), True)
+            self.assertIs(host_compat.detect_hardline_command("ls"), False)
+        with mock.patch.dict(sys.modules, {"tools.approval": None}):
+            self.assertIsNone(host_compat.detect_hardline_command("ls"))
+
+    def test_private_host_symbols_are_imported_only_through_host_compat(self):
+        root = Path(__file__).resolve().parents[1]
+        offenders = []
+        for path in [*root.glob("hermes_switchyard/*.py"), *root.glob("scripts/**/*.py")]:
+            if path.name == "host_compat.py":
+                continue
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if (isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
+                        and node.module.split(".")[0] in HOST_PACKAGES
+                        and any(alias.name.startswith("_") for alias in node.names)):
+                    offenders.append(f"{path.relative_to(root)}:{node.lineno}")
+        self.assertEqual(offenders, [])
+
+
+class HostRedactorTests(unittest.TestCase):
+    def setUp(self):
+        egress_redaction._reset_for_tests()
+        self.addCleanup(egress_redaction._reset_for_tests)
+
+    def test_register_adopts_ctx_redact_text_forced_for_egress(self):
+        calls = []
+
+        class Context:
+            def redact_text(self, text, *, force=False):
+                calls.append(force)
+                return text.replace("hunter2", "[host]")
+
+        egress_redaction.use_host_redactor(host_compat.host_redactor(Context()))
+        bearer = "Bearer " + "a1B2c3D4" * 4
+        text, reason = egress_redaction.redact_for_jev(f"pw hunter2 header {bearer}")
+        self.assertIsNone(reason)
+        self.assertEqual(text, "pw [host] header Bearer [redacted]")
+        self.assertTrue(calls and all(calls))
+
+    def test_context_without_usable_redact_text_keeps_fallback(self):
+        class OldContext:
+            def redact_text(self, text):
+                return text
+
+        self.assertIsNone(host_compat.host_redactor(OldContext()))
+        self.assertIsNone(host_compat.host_redactor(mock.MagicMock()))
+        self.assertIsNone(host_compat.host_redactor(SimpleNamespace()))
 
 
 if __name__ == "__main__":

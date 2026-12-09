@@ -9,11 +9,112 @@ On hosts without ``get_config``, values fall back to
 ``plugins.entries.<plugin_id>.settings`` in Hermes config.yaml (legacy
 ``plugins.entries.<plugin_id>.config`` is also accepted). Missing entries
 return the caller default so install defaults keep working.
+
+Hermes internals (``agent.*``, ``tools.*``, ``hermes_cli.*``, ``gateway.*``
+and top-level host modules) are reached through :func:`host_attr`, so a moved
+or renamed seam degrades to the caller's fallback instead of an ImportError.
+Private host helpers get a named wrapper here that also absorbs signature
+drift: ``_get_platform_tools``, ``_doctor_runtime`` and ``_reasoning_fields``.
+``tests/test_host_compat.py`` rejects private host imports anywhere else.
 """
 
 from __future__ import annotations
 
+import importlib
+import inspect
+from collections.abc import Callable
 from typing import Any
+
+
+def require_host_attr(module: str, name: str) -> Any:
+    """Return ``module.name`` from the Hermes host; raise ImportError when it is missing."""
+    try:
+        return getattr(importlib.import_module(module), name)
+    except ImportError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- moved name or a host module that fails to import
+        raise ImportError(f"Hermes host seam {module}.{name} is unavailable") from exc
+
+
+def host_attr(module: str, name: str) -> Any:
+    """Return ``module.name`` from the Hermes host, or None when it is missing."""
+    try:
+        return require_host_attr(module, name)
+    except ImportError:
+        return None
+
+
+def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Call ``fn`` dropping keyword arguments its current signature does not accept."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        kwargs = {key: value for key, value in kwargs.items() if key in parameters}
+    return fn(*args, **kwargs)
+
+
+def platform_tools(config: dict[str, Any], platform: str) -> list[str] | None:
+    """Return Hermes' resolved toolsets for ``platform``, or None when the host cannot say."""
+    resolver = host_attr("hermes_cli.tools_config", "_get_platform_tools")
+    if not callable(resolver):
+        return None
+    try:
+        return [str(name) for name in resolver(config, platform)]
+    except Exception:  # noqa: BLE001 -- signature or behavior drift
+        return None
+
+
+def doctor_runtime(plugin_root: Any) -> Any:
+    """Return Hermes' Plugin Doctor runtime context manager for ``plugin_root``.
+
+    Raises RuntimeError when this Hermes has no such seam.
+    """
+    runtime = host_attr("hermes_cli.plugin_dev", "_doctor_runtime")
+    if not callable(runtime):
+        raise RuntimeError("Hermes Plugin Doctor runtime is unavailable")
+    return runtime(plugin_root)
+
+
+def codex_reasoning_fields(model: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    """Build Codex Responses reasoning fields, passing only keywords this Hermes accepts.
+
+    Raises RuntimeError when this Hermes has no such seam.
+    """
+    builder = host_attr("agent.transports.codex", "_reasoning_fields")
+    if not callable(builder):
+        raise RuntimeError("Hermes Codex reasoning fields are unavailable")
+    return _call_with_supported_kwargs(builder, model, params, **kwargs)
+
+
+def detect_hardline_command(command: str) -> bool | None:
+    """Return Hermes' hardline verdict for ``command``, or None when the host cannot say."""
+    detector = host_attr("tools.approval", "detect_hardline_command")
+    if not callable(detector):
+        return None
+    try:
+        verdict, _description = detector(command)
+    except Exception:  # noqa: BLE001 -- unavailable or drifted host policy
+        return None
+    return verdict if type(verdict) is bool else None
+
+
+def host_redactor(ctx: Any) -> Callable[[str], str] | None:
+    """Return ``ctx.redact_text`` forced on for egress (Hermes 1.0+), or None.
+
+    The host method is probed once so a context without the ``force`` keyword,
+    or one that does not return text, never becomes the egress scrubber.
+    """
+    redact_text = getattr(ctx, "redact_text", None)
+    if not callable(redact_text):
+        return None
+    try:
+        if not isinstance(redact_text("", force=True), str):
+            return None
+    except Exception:  # noqa: BLE001 -- older or incompatible host
+        return None
+    return lambda text: redact_text(text, force=True)
 
 
 def plugin_entry_id(ctx: Any) -> str | None:
@@ -46,9 +147,8 @@ def _settings_from_entry(raw: dict[str, Any]) -> dict[str, Any]:
 
 def _entry_settings(ctx: Any) -> dict[str, Any]:
     plugin_id = plugin_entry_id(ctx)
-    try:
-        from hermes_cli.config import load_config
-    except Exception:
+    load_config = host_attr("hermes_cli.config", "load_config")
+    if not callable(load_config):
         return {}
     try:
         cfg = load_config() or {}

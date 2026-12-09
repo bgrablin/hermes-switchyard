@@ -1,9 +1,10 @@
 """Redact user text before it goes to Jev.
 
-Switchyard does not keep its own secret-pattern list. It uses the Hermes egress
-scrubber (``agent.redact.redact_for_egress``), which masks known secret shapes
-and fails closed. When that scrubber is not importable (older Hermes), callers
-get ``None`` and send only non-text metadata.
+Switchyard does not keep its own secret-pattern list. It uses the Hermes
+scrubber: the public ``ctx.redact_text(text, force=True)`` on Hermes 1.0+, set
+by ``register()`` through :func:`use_host_redactor`, else the egress scrubber
+``agent.redact.redact_for_egress``. Both fail closed. When neither is available
+(older Hermes), callers get ``None`` and send only non-text metadata.
 
 The Hermes scrubber targets credentials. Switchyard adds masks for shapes
 it does not cover: lowercase secret assignments/flags (including numeric
@@ -18,6 +19,8 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
+from .host_compat import host_attr
+
 REDACTION_UNAVAILABLE_REASON = "redaction_unavailable"
 _HERMES_UNAVAILABLE_MARKER = "[redaction-unavailable]"
 
@@ -28,17 +31,24 @@ _redactor_loaded = False
 def _load_redactor() -> Callable[[str], str] | None:
     global _redactor, _redactor_loaded
     if not _redactor_loaded:
-        try:
-            from agent.redact import redact_for_egress  # type: ignore[import-not-found]
-        except Exception:  # noqa: BLE001 -- any import failure means no redactor
-            redact_for_egress = None
+        redact_for_egress = host_attr("agent.redact", "redact_for_egress")
         _redactor = redact_for_egress if callable(redact_for_egress) else None
         _redactor_loaded = True
     return _redactor
 
 
+def use_host_redactor(redactor: Callable[[str], str] | None) -> None:
+    """Prefer the plugin context's public redactor over the ``agent.redact`` fallback."""
+    global _redactor, _redactor_loaded
+    if callable(redactor):
+        _redactor = redactor
+        _redactor_loaded = True
+
+
 # Bounded: 13-19 digits with optional single space/dash separators. Linear time.
 _CARD_RE = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
+# Mirrors Hermes' egress bearer sweep, which ``ctx.redact_text`` does not run.
+_BEARER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(bearer\s{1,8})[A-Za-z0-9._~+/-]{20,}=*")
 
 
 _PIN_OTP_SUFFIXES: frozenset[str] = frozenset(
@@ -269,7 +279,8 @@ def _mask_card(match: re.Match[str]) -> str:
 
 
 def mask_personal_data(text: str) -> str:
-    """Mask secret assignments and flags Hermes misses, and Luhn-valid card numbers."""
+    """Mask secret assignments and flags Hermes misses, card numbers, and bearer values."""
+    text = _BEARER_RE.sub(r"\1[redacted]", text)
     text = _ASSIGN_RE.sub(_mask_value, text)
     text = _FLAG_RE.sub(_mask_value, text)
     return _CARD_RE.sub(_mask_card, text)

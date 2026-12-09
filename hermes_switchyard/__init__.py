@@ -47,7 +47,14 @@ from .session_search_rerank import rerank_session_search
 from .defer_tool_schemas import register_defer_tool_schemas_middleware
 from .two_stage_routing import TWO_STAGE_CONFIG_KEYS, TwoStageConfig, skill_excerpt
 
-from .host_compat import ctx_get_config, register_auxiliary_task as register_host_auxiliary_task
+from . import egress_redaction
+from .host_compat import (
+    ctx_get_config,
+    host_redactor,
+    platform_tools,
+    register_auxiliary_task as register_host_auxiliary_task,
+    require_host_attr,
+)
 
 
 _UNREGISTERED_RUNTIME_STATUS = {
@@ -171,50 +178,40 @@ def _load_hermes_seams() -> SimpleNamespace:
         disabled_toolsets=None,
     )
     try:
-        from tools.registry import registry
-
-        seams.registry = registry
+        seams.registry = require_host_attr("tools.registry", "registry")
     except Exception:  # noqa: BLE001 -- absent or incompatible Hermes runtime
         pass
     try:
-        import model_tools
-
-        seams.get_tool_definitions = model_tools.get_tool_definitions
+        seams.get_tool_definitions = require_host_attr("model_tools", "get_tool_definitions")
     except Exception:  # noqa: BLE001
         pass
     try:
-        import toolsets
-
-        seams.resolve_toolset = toolsets.resolve_toolset
-        seams.validate_toolset = toolsets.validate_toolset
+        seams.resolve_toolset = require_host_attr("toolsets", "resolve_toolset")
+        seams.validate_toolset = require_host_attr("toolsets", "validate_toolset")
     except Exception:  # noqa: BLE001
         pass
 
     def default_selection():
         """Return the toolsets Hermes' CLI gives a session started without --toolsets."""
-        from hermes_cli.config import load_config
-
-        config = load_config()
+        config = require_host_attr("hermes_cli.config", "load_config")()
         try:
-            from agent.coding_context import coding_selection
-
+            coding_selection = require_host_attr("agent.coding_context", "coding_selection")
             posture = coding_selection(platform="cli", config=config)
         except Exception:  # noqa: BLE001 -- the coding posture is optional in Hermes
             posture = None
         if posture:
             return "coding_posture", [str(name) for name in posture]
-        from hermes_cli.tools_config import _get_platform_tools
-
-        return "platform_default", sorted(str(name) for name in _get_platform_tools(config, "cli"))
+        names = platform_tools(config, "cli")
+        if names is None:
+            raise RuntimeError("Hermes platform toolsets are unavailable")
+        return "platform_default", sorted(names)
 
     def disabled_toolsets():
         """Return agent.disabled_toolsets, which Hermes' CLI applies to every session it starts."""
-        from hermes_cli.config import load_config
-
-        agent_config = (load_config() or {}).get("agent") or {}
+        agent_config = (require_host_attr("hermes_cli.config", "load_config")() or {}).get("agent") or {}
         raw = agent_config.get("disabled_toolsets")
         try:
-            from agent.skill_utils import parse_config_string_list
+            parse_config_string_list = require_host_attr("agent.skill_utils", "parse_config_string_list")
         except ImportError:
             # Hermes 0.19.0 (and hosts without parse_config_string_list): accept list or CSV.
             if raw is None:
@@ -361,8 +358,7 @@ def _toolset_composition() -> dict[str, Any]:
 def _coding_focus_override(config: dict[str, Any]) -> dict[str, Any]:
     """Report when coding focus posture overrides platform_toolsets for no-pin CLI sessions."""
     try:
-        from agent.coding_context import coding_selection
-
+        coding_selection = require_host_attr("agent.coding_context", "coding_selection")
         posture = coding_selection(platform="cli", config=config)
     except Exception:  # noqa: BLE001 -- coding posture is optional in Hermes
         posture = None
@@ -391,10 +387,6 @@ def _platform_default_toolsets(config: dict[str, Any], platform: str) -> list[st
     Probe without agent.disabled_toolsets so a temporary suppression is not baked into the
     saved platform list; Hermes continues to apply suppressions at session time.
     """
-    try:
-        from hermes_cli.tools_config import _get_platform_tools
-    except Exception:  # noqa: BLE001
-        return None
     probe = dict(config)
     existing = config.get("platform_toolsets")
     if isinstance(existing, dict):
@@ -406,11 +398,7 @@ def _platform_default_toolsets(config: dict[str, Any], platform: str) -> list[st
         probe_agent = dict(agent)
         probe_agent.pop("disabled_toolsets", None)
         probe["agent"] = probe_agent
-    try:
-        names = _get_platform_tools(probe, platform)
-    except Exception:  # noqa: BLE001
-        return None
-    return [str(name) for name in names]
+    return platform_tools(probe, platform)
 
 
 def _disabled_toolset_names(config: dict[str, Any]) -> list[str] | None:
@@ -422,7 +410,7 @@ def _disabled_toolset_names(config: dict[str, Any]) -> list[str] | None:
     if raw is None:
         return []
     try:
-        from agent.skill_utils import parse_config_string_list
+        parse_config_string_list = require_host_attr("agent.skill_utils", "parse_config_string_list")
     except ImportError:
         if isinstance(raw, str):
             return [part.strip() for part in raw.split(",") if part.strip()]
@@ -443,7 +431,7 @@ def _required_toolset_suppression(
     if disabled is None:
         return None
     try:
-        from toolsets import resolve_toolset
+        resolve_toolset = require_host_attr("toolsets", "resolve_toolset")
     except Exception:  # noqa: BLE001 -- unavailable in some Hermes builds
         resolve_toolset = None
 
@@ -545,7 +533,8 @@ def ensure_platform_toolsets(
     closed naming remaining suppressions.
     """
     try:
-        from hermes_cli.config import load_config, save_config
+        load_config = require_host_attr("hermes_cli.config", "load_config")
+        save_config = require_host_attr("hermes_cli.config", "save_config")
     except Exception as exc:  # noqa: BLE001 -- config may be unavailable offline
         return _ensure_failure('config_unavailable', detail=type(exc).__name__, platforms=platforms, toolsets=toolsets)
     try:
@@ -1306,8 +1295,8 @@ def _cli_handler(args):
         return 2
     provider = args.provider
     key_name = "TYPESAFE_API_KEY" if provider == "typesafe" else "OPENROUTER_API_KEY"
-    from hermes_cli.config import save_env_value
-    from hermes_cli.secret_prompt import masked_secret_prompt
+    save_env_value = require_host_attr("hermes_cli.config", "save_env_value")
+    masked_secret_prompt = require_host_attr("hermes_cli.secret_prompt", "masked_secret_prompt")
 
     value = masked_secret_prompt(f"{key_name}: ").strip()
     if not value:
@@ -1431,8 +1420,7 @@ def _setup_cli(parser):
 
 
 def _secret(provider: str = "auto"):
-    from agent.secret_scope import get_secret
-
+    scoped_value = require_host_attr("agent.secret_scope", "get_secret")
     names = {
         "typesafe": ("TYPESAFE_API_KEY",),
         "openrouter": ("OPENROUTER_API_KEY",),
@@ -1441,7 +1429,7 @@ def _secret(provider: str = "auto"):
     if provider not in names:
         raise ValueError("jev_provider must be auto, typesafe, or openrouter")
     for name in names[provider]:
-        value = str(get_secret(name) or "").strip()
+        value = str(scoped_value(name) or "").strip()
         if value:
             return value
     return ""
@@ -1552,8 +1540,7 @@ def _load_skill_context(name: str, *, task_id: str | None = None) -> str:
     that still needs setup is not pre-loaded, so the model sees its readiness
     status from its own ``skill_view``.
     """
-    from tools.skills_tool import skill_view
-
+    skill_view = require_host_attr("tools.skills_tool", "skill_view")
     response = (
         skill_view(name=name, task_id=task_id)
         if task_id is not None
@@ -1581,7 +1568,32 @@ def _record_skill_view(name: str, *, task_id: str, dispatch: Callable[..., Any])
         raise SkillAlreadyLoaded(name)
 
 
+class _SlashAliasContext:
+    """Also register every ``/switchyard`` slash command as ``/hermes-switchyard``.
+
+    Another installed plugin (such as ``nvidia-switchyard``) may claim ``/switchyard``;
+    the alias keeps the same handler reachable.
+    """
+
+    def __init__(self, ctx: Any) -> None:
+        self._ctx = ctx
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ctx, name)
+
+    def register_command(self, name: str, handler: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return self._ctx.register_command(name, handler, *args, **kwargs)
+        finally:
+            if name == "switchyard":
+                try:
+                    self._ctx.register_command("hermes-switchyard", handler, *args, **kwargs)
+                except Exception:  # noqa: BLE001 -- the alias is optional
+                    pass
+
+
 def register(ctx):
+    egress_redaction.use_host_redactor(host_redactor(ctx))
     default_steps = int(ctx_get_config(ctx, "computer_max_steps", default=100))
     approved_registry = ctx_get_config(ctx, "approved_model_registry", default=[])
     approved_registry_version = ctx_get_config(ctx, "approved_model_registry_version", default="")
@@ -1843,7 +1855,7 @@ def register(ctx):
     # that each see the original payload; a second shallow rewrite would drop the
     # effort change.
     _RUNTIME_STATUS["reasoning_effort_adapter"] = register_reasoning_effort_adapter(
-        ctx,
+        _SlashAliasContext(ctx) if callable(getattr(ctx, "register_command", None)) else ctx,
         enabled=setting_bool("adaptive_reasoning_effort", False),
         default_effort=str(
             ctx_get_config(ctx, "adaptive_reasoning_effort_default", default="medium") or "medium"

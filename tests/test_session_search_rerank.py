@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 
+from hermes_switchyard import egress_redaction
 from hermes_switchyard.session_search_rerank import (
     DEFAULT_MAX_CARD_CHARS,
     fail_open_to_fts,
@@ -102,6 +103,40 @@ class RedactionTests(unittest.TestCase):
 
 
 class RerankTests(unittest.TestCase):
+    def setUp(self):
+        egress_redaction._reset_for_tests(lambda text: text, loaded=True)
+        self.addCleanup(egress_redaction._reset_for_tests)
+
+    def test_query_is_redacted_and_each_preview_is_sent_once(self):
+        egress_redaction._reset_for_tests(lambda text: text.replace("hunter2", "[host]"), loaded=True)
+        client = FakeDecisionClient(_session_response("sess-a"))
+        rerank_session_search(
+            query="where did I paste hunter2 for alice@example.com?",
+            candidates=_candidates(),
+            client=client,
+            public_or_sanitized_data_ack=True,
+        )
+        (state, questions), (anchor_state, anchor_questions) = client.calls
+        for sent in (state["recall_question"], anchor_state["recall_question"]):
+            self.assertNotIn("hunter2", sent)
+            self.assertNotIn("alice@example.com", sent)
+        self.assertNotIn("session_previews", state)
+        self.assertEqual(anchor_state["message_anchors"], ["msg-a1", "msg-a2"])
+        self.assertIn("eggs and milk list", anchor_questions["match_message"]["criteria"].values())
+
+    def test_unavailable_query_redaction_fails_open_without_provider_call(self):
+        egress_redaction._reset_for_tests(None, loaded=True)
+        client = FakeDecisionClient(_session_response("sess-b"))
+        result = rerank_session_search(
+            query="recall the deploy thread",
+            candidates=_candidates(),
+            client=client,
+            public_or_sanitized_data_ack=True,
+        )
+        self.assertEqual(client.calls, [])
+        self.assertEqual(result["status"], "fail_open")
+        self.assertEqual(result["fail_open_reason"], "redaction_unavailable")
+
     def test_empty_shortlist_skips_provider(self):
         client = FakeDecisionClient(_session_response("sess-a"))
         result = rerank_session_search(
