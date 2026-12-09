@@ -68,6 +68,7 @@ _UNREGISTERED_RUNTIME_STATUS = {
     "defer_tool_schemas": None,
     "predictive_field_projection": None,
     "cohort_delegation_routing": None,
+    "speculative_verification": None,
 }
 _RUNTIME_STATUS = dict(_UNREGISTERED_RUNTIME_STATUS)
 
@@ -146,6 +147,7 @@ def _publish_runtime_status(
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
             "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
             "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
+            "speculative_verification": _runtime_status_value("speculative_verification"),
         }
     )
 
@@ -1074,6 +1076,7 @@ def _cli_handler(args):
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
             "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
             "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
+            "speculative_verification": _runtime_status_value("speculative_verification"),
             "tool_exposure": exposure,
             "toolset_composition": _toolset_composition(),
         }
@@ -1740,6 +1743,32 @@ def register(ctx):
         else:
             cohort_status["reason"] = "host_delegation_provider_unavailable"
     _RUNTIME_STATUS["cohort_delegation_routing"] = cohort_status
+
+    verification_status = {"enabled": False}
+    _LIVE_STATUS_READERS.pop("speculative_verification", None)
+    if setting_bool("speculative_verification", False):
+        if not standing_ack:
+            verification_status["reason"] = "data_ack_required"
+        elif not all(callable(getattr(ctx, name, None)) for name in ("register_hook", "register_middleware")):
+            verification_status["reason"] = "host_hooks_or_middleware_unavailable"
+        else:
+            from .speculative_verification import SpeculativeVerifier, parse_recipes, parse_root
+
+            root = parse_root(ctx_get_config(ctx, "speculative_verification_root", default=""))
+            recipes = parse_recipes(ctx_get_config(ctx, "speculative_verification_recipes", default=[]), root) if root else ()
+            if root and recipes:
+                verifier = SpeculativeVerifier(
+                    client, root=root, recipes=recipes,
+                    enabled=lambda: setting_bool("speculative_verification", False)
+                    and setting_bool("public_or_sanitized_data_ack", True),
+                )
+                ctx.register_hook("post_tool_call", verifier.post_tool_call)
+                ctx.register_middleware("tool_execution", verifier.tool_execution)
+                _LIVE_STATUS_READERS["speculative_verification"] = verifier.status
+                verification_status = verifier.status()
+            else:
+                verification_status["reason"] = "valid_root_and_recipes_required"
+    _RUNTIME_STATUS["speculative_verification"] = verification_status
 
     session_search_choice_confidence = _config_float(
         ctx_get_config(ctx, "session_search_rerank_choice_confidence_threshold", default=0.8),
