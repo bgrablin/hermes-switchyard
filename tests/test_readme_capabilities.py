@@ -189,6 +189,7 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
                 "automatic_skill_recommendation",
                 "consequential_tool_gate",
                 "repeated_output_compaction",
+                "predictive_field_projection",
             }
         )
         with tempfile.TemporaryDirectory(prefix="switchyard-manifest-home-") as home:

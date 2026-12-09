@@ -72,6 +72,8 @@ RELEASE_FILES = (
     "hermes_switchyard/output_pruning.py",
     "hermes_switchyard/retrieved_screen.py",
     "hermes_switchyard/stuck_detection.py",
+    "hermes_switchyard/async_decisions.py",
+    "hermes_switchyard/predictive_projection.py",
 
     "hermes_switchyard/browser_use.py",
     "hermes_switchyard/browser_plan.py",

@@ -66,6 +66,7 @@ _UNREGISTERED_RUNTIME_STATUS = {
     "model_route_adapter": None,
     "reasoning_effort_adapter": None,
     "defer_tool_schemas": None,
+    "predictive_field_projection": None,
 }
 _RUNTIME_STATUS = dict(_UNREGISTERED_RUNTIME_STATUS)
 
@@ -133,6 +134,7 @@ def _publish_runtime_status(
             "model_route_adapter": _RUNTIME_STATUS.get("model_route_adapter"),
             "reasoning_effort_adapter": _RUNTIME_STATUS.get("reasoning_effort_adapter"),
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
+            "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
         }
     )
 
@@ -1059,6 +1061,7 @@ def _cli_handler(args):
             "model_route_adapter": _RUNTIME_STATUS.get("model_route_adapter"),
             "reasoning_effort_adapter": _RUNTIME_STATUS.get("reasoning_effort_adapter"),
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
+            "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
             "tool_exposure": exposure,
             "toolset_composition": _toolset_composition(),
         }
@@ -1697,10 +1700,21 @@ def register(ctx):
         output_guard = OutputCompactionGuard() if pruning else None
         if pruning:
             ctx.register_hook("pre_llm_call", output_guard.capture)
-        if pruning or stuck:
+        projector = None
+        if standing_ack and setting_bool("predictive_field_projection", False):
+            from .predictive_projection import PredictiveProjector
+            projector = PredictiveProjector(client, enabled=lambda: setting_bool("predictive_field_projection", False) and setting_bool("public_or_sanitized_data_ack", True))
+            ctx.register_hook("pre_llm_call", projector.capture_intent)
+            ctx.register_hook("on_tool_start", projector.on_tool_start)
+        _RUNTIME_STATUS["predictive_field_projection"] = projector.status() if projector else {"enabled": False}
+        if pruning or stuck or projector:
             def transform_result(**kwargs):
                 advice = stuck(**kwargs) if stuck is not None and setting_bool("cross_tool_stuck_detection", False) and setting_bool("public_or_sanitized_data_ack", True) else None
-                return advice if advice is not None else output_guard.prune(**kwargs) if output_guard is not None else None
+                if advice is None and output_guard is not None:
+                    advice = output_guard.prune(**kwargs)
+                if advice is None and projector is not None:
+                    advice = projector.transform_tool_result(**kwargs)
+                return advice
             ctx.register_hook("transform_tool_result", transform_result)
 
     session_search_choice_confidence = _config_float(
