@@ -133,8 +133,9 @@ class EffortReplayTests(unittest.TestCase):
             sent.append(self.call(controller, codex_request("medium")))
         sent.append(self.call(controller, codex_request("medium"), turn="t2"))
         # v0.5.5: the switch sets a new cap (medium) and keeps auto. The failed tool keeps the
-        # cap until a later success; a Jev answer above the cap is never sent.
-        self.assertEqual(sent, ["low", "low", "medium", "low", "low", "low", "low"])
+        # cap for the rest of the turn (#217: no mid-turn drop on a later success); the next
+        # turn re-evaluates. A Jev answer above the cap is never sent.
+        self.assertEqual(sent, ["low", "low", "medium", "medium", "medium", "medium", "low"])
         self.assertTrue(all(ORDER.index(level) <= ORDER.index("medium") for level in sent))
         self.assertEqual(controller.session_status("s1")["mode"], "auto")
 
@@ -242,6 +243,25 @@ class EffortReplayTests(unittest.TestCase):
         self.assertFalse(client.calls[-1][0]["latest_tool_failed"])
         self.assertEqual(client.calls[-1][0]["recent_tool_statuses"], [])
         self.assertEqual(last_receipt()["effort"], "medium")
+
+    def test_recovery_in_same_turn_holds_cap_without_jev_call(self):
+        # #217: a successful tool after a failure must not re-ask Jev mid-turn and drop.
+        controller, client, _ = self.make(choice="low")
+        self.assertEqual(self.call(controller, codex_request("high")), "low")
+        self.fail_tool(controller)
+        self.assertEqual(self.call(controller, codex_request("high")), "high")
+        self.assertEqual(last_receipt()["reason_code"], "kept_requested_after_tool_failure")
+        calls = len(client.calls)
+        self.ok_tool(controller)
+        self.assertEqual(self.call(controller, codex_request("high")), "high")
+        self.assertEqual(len(client.calls), calls)
+        self.ok_tool(controller)
+        self.assertEqual(self.call(controller, codex_request("high")), "high")
+        self.assertEqual(len(client.calls), calls)
+        # The next turn re-evaluates normally.
+        self.assertEqual(self.call(controller, codex_request("high"), turn="t2"), "low")
+        self.assertEqual(len(client.calls), calls + 1)
+        self.assertFalse(client.calls[-1][0]["latest_tool_failed"])
 
     def test_successful_tool_loop_reuses_one_choice_per_turn(self):
         controller, client, _ = self.make(choice="low")

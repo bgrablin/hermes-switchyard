@@ -2179,7 +2179,7 @@ def register(ctx):
                 registry=approved_registry,
                 registry_version=approved_registry_version,
                 valid_until=approved_registry_valid_until,
-                client=client(),
+                client_factory=client,
                 capability_fit_threshold=args.get(
                     "capability_fit_threshold", schemas.DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD
                 ),
