@@ -158,8 +158,14 @@ def _build_recorded_cost(
             sum(record.get("jev_called") is True for record in effort_records) - len(effort_costs)
         )
         uncosted_effort_jev_calls_status = "partial" if effort_status == "partial" else "observed"
+    if effort_costs:
+        effort_jev_cost: float | None = _sum_finite_costs(effort_costs)
+    elif effort_status == "available" and uncosted_effort_jev_calls == 0:
+        effort_jev_cost = 0.0
+    else:
+        effort_jev_cost = None
     effort_fields = {
-        "effort_jev_cost": _sum_finite_costs(effort_costs) if effort_costs else None,
+        "effort_jev_cost": effort_jev_cost,
         "costed_effort_jev_calls": len(effort_costs) if uncosted_effort_jev_calls is not None else None,
     }
 

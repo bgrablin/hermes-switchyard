@@ -439,7 +439,7 @@ class WowCommandTests(unittest.TestCase):
                 "unknown_cost_turns": 3,
                 "uncosted_effort_jev_calls": 0,
                 "uncosted_effort_jev_calls_status": "observed",
-                "effort_jev_cost": None,
+                "effort_jev_cost": 0.0,
                 "costed_effort_jev_calls": 0,
                 "scope": "automatic_skill_routing_receipts",
                 "unit": "provider_reported",

@@ -263,6 +263,9 @@ class OpenRouterModelAliasTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "no approval credential"):
                 bound.create(messages=messages, model="typesafe/jev-1.14")
+            unbound = approval_review.ApprovalClient(api_key="fixture-key", enabled=lambda: True)
+            with self.assertRaisesRegex(ValueError, "no approval credential"):
+                unbound.create(messages=messages, model="jev-1.14")
         with self.assertRaisesRegex(ValueError, "unsupported approval endpoint"):
             approval_review.ApprovalClient(base_url="https://example.invalid/v1")
 

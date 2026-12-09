@@ -1436,9 +1436,13 @@ def _nearest_rank(ordered: Sequence[float], fraction: float) -> float | None:
 
 
 def _token_count(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+    if isinstance(value, bool):
         return None
-    return int(value)
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value >= 0 else None
+    return None
 
 
 def _compact_tokens(value: int) -> str:
@@ -2239,6 +2243,9 @@ class ReasoningEffortController:
         defer = self.defer_records_for_usage and self.record_decision is not None and turn is not None
         flushed: list[dict[str, Any]] = []
         with self._turn_receipts_lock:
+            existing = self._request_usage.get(request_id)
+            if existing is not None and "record" in existing:
+                flushed.append(existing.pop("record"))
             if defer:
                 # If a prior attempt in this turn failed without firing post_api_request,
                 # flush its decision record now so Jev spend/decisions are never stranded.

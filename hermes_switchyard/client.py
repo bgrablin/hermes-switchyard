@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import email.utils
 import hashlib
+import hmac
 import http.client
 import inspect
 import json
@@ -427,10 +428,11 @@ def request_budget_scope(
 
 
 _SSL_LOCK = threading.Lock()
-_SSL_CONTEXT: tuple[tuple[str, str], ssl.SSLContext] | None = None
+_SSL_CONTEXT: tuple[tuple[Any, ...], ssl.SSLContext] | None = None
 _SSL_CONTEXT_TYPES = (
     (ssl.SSLContext, ssl._SSLContext) if hasattr(ssl, "_SSLContext") else (ssl.SSLContext,)
 )
+_POOL_KEY_SALT = os.urandom(32)
 _POOL_LOCK = threading.Lock()
 _POOL_CONNECTION_CLASS: Any = None
 _IDLE_CONNECTIONS: dict[tuple[Any, ...], list[tuple[Any, float]]] = {}
@@ -444,6 +446,19 @@ def _is_verifying_ssl_context(value: Any) -> bool:
     )
 
 
+def _ssl_env_key() -> tuple[Any, ...]:
+    cert_file = os.environ.get("SSL_CERT_FILE", "")
+    cert_dir = os.environ.get("SSL_CERT_DIR", "")
+    cert_stat: tuple[int, int] | None = None
+    if cert_file:
+        try:
+            info = os.stat(cert_file)
+            cert_stat = (info.st_mtime_ns, info.st_size)
+        except OSError:
+            cert_stat = None
+    return (cert_file, cert_dir, cert_stat)
+
+
 def _ssl_context() -> ssl.SSLContext:
     """Build one verifying TLS context per CA-env key so new sockets do not reload CA stores.
 
@@ -451,7 +466,7 @@ def _ssl_context() -> ssl.SSLContext:
     it, or when it returns a non-verifying value, the platform default is used.
     """
     global _SSL_CONTEXT
-    env_key = (os.environ.get("SSL_CERT_FILE", ""), os.environ.get("SSL_CERT_DIR", ""))
+    env_key = _ssl_env_key()
     with _SSL_LOCK:
         if _SSL_CONTEXT is not None and _SSL_CONTEXT[0] == env_key:
             return _SSL_CONTEXT[1]
@@ -480,7 +495,7 @@ def _close_quietly(connections: list[Any]) -> None:
 
 
 def _pool_checkout(key: tuple[Any, ...], max_idle_seconds: float) -> Any | None:
-    """Take a warm keep-alive connection for ``key``, closing any idle past the limit."""
+    """Take a warm keep-alive connection for ``key``, reaping expired sockets across routes."""
     global _POOL_CONNECTION_CLASS
     stale: list[Any] = []
     found = None
@@ -490,14 +505,28 @@ def _pool_checkout(key: tuple[Any, ...], max_idle_seconds: float) -> Any | None:
             stale = [item for idle in _IDLE_CONNECTIONS.values() for item, _ in idle]
             _IDLE_CONNECTIONS.clear()
             _POOL_CONNECTION_CLASS = http.client.HTTPSConnection
-        idle = _IDLE_CONNECTIONS.get(key, [])
         now = time.monotonic()
-        while idle and found is None:
-            connection, last_used = idle.pop()
-            if now - last_used > max_idle_seconds:
-                stale.append(connection)
+        # Reap expired idle sockets across all routes so inactive routes do not hold FDs.
+        empty_keys: list[tuple[Any, ...]] = []
+        for route_key, route_idle in _IDLE_CONNECTIONS.items():
+            limit = max_idle_seconds if route_key == key else MAX_CONNECTION_IDLE_SECONDS
+            fresh: list[tuple[Any, float]] = []
+            for conn, last_used in route_idle:
+                if now - last_used > limit:
+                    stale.append(conn)
+                else:
+                    fresh.append((conn, last_used))
+            if fresh:
+                _IDLE_CONNECTIONS[route_key] = fresh
             else:
-                found = connection
+                empty_keys.append(route_key)
+        for route_key in empty_keys:
+            _IDLE_CONNECTIONS.pop(route_key, None)
+        idle = _IDLE_CONNECTIONS.get(key)
+        if idle:
+            found = idle.pop()[0]
+            if not idle:
+                _IDLE_CONNECTIONS.pop(key, None)
     _close_quietly(stale)
     return found
 
@@ -680,12 +709,12 @@ class DecisionClient:
         self.max_connection_idle_seconds = float(max_connection_idle_seconds)
         self.transport = transport
         self._url = urllib.parse.urlsplit(endpoint)
-        # Instances of one route share idle keep-alive sockets; the key holds only
-        # a one-way credential digest.
+        # Instances of one route share idle keep-alive sockets; the route key uses a
+        # per-process keyed MAC so raw credentials are never stored in the shared pool dict.
         self._pool_key = (
             self._url.hostname,
             self._url.port,
-            hashlib.sha256(api_key.encode("utf-8")).hexdigest(),
+            hmac.digest(_POOL_KEY_SALT, api_key.encode("utf-8"), "sha256"),
         )
         # The connection in use by the current request; idle ones live in the pool.
         self._connection: http.client.HTTPSConnection | None = None

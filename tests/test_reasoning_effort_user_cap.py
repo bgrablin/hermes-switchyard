@@ -390,12 +390,20 @@ class EffortReplayTests(unittest.TestCase):
 
         receipt = {"session_id": "s1", "mode": "auto", "requested_effort": "high", "effort": "low"}
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(receipt_history, "_write_lines", wraps=receipt_history._write_lines) as rewrite:
+            with (
+                patch.object(receipt_history, "_write_lines", wraps=receipt_history._write_lines) as rewrite,
+                patch.object(receipt_history, "_read_lines", wraps=receipt_history._read_lines) as read_lines,
+            ):
                 for _ in range(5):
                     self.assertTrue(append_effort_record(receipt, data_dir=tmp, max_records=3, slack_records=2))
-                self.assertEqual((rewrite.call_count, len(read_effort_history(data_dir=tmp))), (1, 5))
+                self.assertEqual((rewrite.call_count, read_lines.call_count), (1, 0))
+                self.assertEqual(len(read_effort_history(data_dir=tmp)), 5)
+                read_lines.reset_mock()
                 self.assertTrue(append_effort_record(receipt, data_dir=tmp, max_records=3, slack_records=2))
-                self.assertEqual((rewrite.call_count, len(read_effort_history(data_dir=tmp))), (2, 3))
+                self.assertEqual((rewrite.call_count, read_lines.call_count), (2, 1))
+                self.assertTrue(append_effort_record(receipt, data_dir=tmp, max_records=3, slack_records=2))
+                self.assertEqual((rewrite.call_count, read_lines.call_count), (2, 1))
+                self.assertEqual(len(read_effort_history(data_dir=tmp)), 4)
             if sys.platform != "win32":
                 self.assertEqual((Path(tmp) / "effort-history.jsonl").stat().st_mode & 0o777, 0o600)
 

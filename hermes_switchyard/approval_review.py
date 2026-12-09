@@ -1818,9 +1818,8 @@ class ApprovalClient:
             other = _secret(TYPESAFE_ENDPOINT if endpoint == DEFAULT_ENDPOINT else DEFAULT_ENDPOINT)
         except Exception:  # noqa: BLE001 -- secret store unavailable
             own = other = ""
-        if not own and (
-            (self.api_key and self.api_key == other)
-            or (self.base_url and self.base_url != endpoint)
+        if not own and self.api_key and (
+            self.api_key == other or self.base_url != endpoint
         ):
             raise ValueError("no approval credential for this Jev provider")
         return endpoint, model, own or self.api_key
@@ -1919,6 +1918,9 @@ def register_approval_provider(enabled):
 
     class Profile(ProviderProfile):
         def create_client(self, **kwargs):
+            # Hermes passes the first populated env_var; _route() resolves the exact
+            # per-endpoint secret from agent.secret_scope so keys never cross endpoints.
+            kwargs.pop("api_key", None)
             return ApprovalClient(enabled=enabled, **kwargs)
 
     endpoint = _auto_endpoint()
