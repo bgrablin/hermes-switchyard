@@ -1821,6 +1821,12 @@ def register(ctx):
             )
         )
 
+    two_stage_config = TwoStageConfig.from_mapping(
+        {
+            key: ctx_get_config(ctx, key, default=None)
+            for key in TWO_STAGE_CONFIG_KEYS
+        }
+    )
     stager = None
     staging_status = {"enabled": False}
     _LIVE_STATUS_READERS.pop("predictive_skill_staging", None)
@@ -1836,7 +1842,11 @@ def register(ctx):
         else:
             from .predictive_skill_stager import PredictiveSkillStager
 
-            stager = PredictiveSkillStager(client, enabled=staging_allowed)
+            stager = PredictiveSkillStager(
+                client,
+                enabled=staging_allowed,
+                send_descriptions=(two_stage_config.hosted_detail != "names"),
+            )
     automatic_hook = build_pre_llm_call_hook(
         enabled=setting_bool("automatic_skill_recommendation", False),
         configured_candidates=ctx_get_config(ctx, "automatic_skill_candidates", default=[]),
@@ -1893,12 +1903,7 @@ def register(ctx):
         early_light_bypass_before_discover=setting_bool(
             "automatic_skill_early_light_bypass_before_discover", True
         ),
-        two_stage=TwoStageConfig.from_mapping(
-            {
-                key: ctx_get_config(ctx, key, default=None)
-                for key in TWO_STAGE_CONFIG_KEYS
-            }
-        ),
+        two_stage=two_stage_config,
         excerpt_loader=_load_skill_excerpt,
         predictive_stager=stager,
     )

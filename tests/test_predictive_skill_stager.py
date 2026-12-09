@@ -238,11 +238,60 @@ class EgressSafetyTests(StagerTestCase):
         self.stager.post_llm_call(session_id="s1", user_message="Rebuild the docker compose stack", turn_id="t9")
         self.assertEqual(self.service.jobs, [])
 
+    def test_names_only_mode_omits_descriptions_from_fingerprint_and_stage(self):
+        stager = pss.PredictiveSkillStager(
+            self.jev.factory,
+            enabled=lambda: self.enabled,
+            send_descriptions=False,
+            service=self.service,
+            cache=pss.SkillFacetCache(lambda: self.data_dir),
+            clock=lambda: self.now[0],
+        )
+        stager.resolve_for_turn("s1", "Rebuild the docker compose stack", CATALOG, turn_id="t1", egress_allowed=True)
+        stager.post_llm_call(session_id="s1", user_message="Rebuild the docker compose stack", turn_id="t1")
+        self.service.run_all()
+        self.assertGreaterEqual(len(self.jev.calls), 2)
+        for state, _ in self.jev.calls:
+            self.assertTrue(state["skills"])
+            for row in state["skills"]:
+                self.assertEqual(set(row), {"name"})
+
+    def test_revoked_redactor_and_session_scoped_catalogs(self):
+        self.stager.resolve_for_turn("s1", "Use Switchyard to inspect docker compose", CATALOG[:4], turn_id="t1", egress_allowed=True)
+        self.stager.resolve_for_turn("s2", "Write SQL query", CATALOG[1:2], turn_id="t1", egress_allowed=True)
+        self.assertNotIn(OPERATIONS_SKILL_NAME, {name for name, _ in self.stager._catalogs["s1"]})
+        self.assertEqual([name for name, _ in self.stager._catalogs["s2"]], ["postgres-queries"])
+        self.assertIn("docker-management", {name for name, _ in self.stager._catalogs["s1"]})
+        self.service.jobs.clear()
+        egress_redaction._reset_for_tests(None, loaded=True)
+        self.stager.resolve_for_turn("s1", "Rebuild docker compose", CATALOG[:2], turn_id="t2", egress_allowed=True)
+        self.assertEqual(self.stager._catalogs["s1"], ())
+        self.assertEqual(self.service.jobs, [])
+
+    def test_post_llm_call_consumes_turn_permit_once_even_without_turn_id(self):
+        self.stager.resolve_for_turn("s1", "Rebuild the docker compose stack", CATALOG, turn_id=None, egress_allowed=True)
+        self.service.jobs.clear()
+        self.stager.post_llm_call(session_id="s1", user_message="Rebuild the docker compose stack", turn_id=None)
+        self.stager.post_llm_call(session_id="s1", user_message="Rebuild the docker compose stack", turn_id=None)
+        self.assertEqual(len(self.service.jobs), 1)
+
+    def test_concurrent_lifecycle_invalidation_discards_inflight_fingerprint(self):
+        orig_decide = self.jev.decide
+
+        def decide_with_edit(state, questions, *, public_or_sanitized_data_ack=True):
+            self.stager.on_skill_lifecycle(action="edited", skill_name="docker-management")
+            return orig_decide(state, questions, public_or_sanitized_data_ack=public_or_sanitized_data_ack)
+
+        self.jev.decide = decide_with_edit
+        self.stager.resolve_for_turn("s1", "hello there friend", CATALOG[:2], egress_allowed=True)
+        self.service.run_all()
+        self.assertIsNone(self.stager.cache.get("docker-management", CATALOG[0]["description"]))
+
 
 class SafeSignalTests(StagerTestCase):
     def test_only_tool_names_and_allowlisted_extensions_are_kept(self):
         signals = pss.PredictiveSkillStager.safe_signals(
-            "write_file", {"path": "/home/user/private/db.sql", "content": "password=hunter2", "command": "export KEY=x"}
+            "write_file", {"path": "/workspace/private/db.sql", "content": "password=hunter2", "command": "export KEY=x"}
         )
         self.assertEqual(signals, ["tool:write_file", "ext:.sql"])
         self.assertEqual(pss.PredictiveSkillStager.safe_signals("Bad Name!", {"path": "notes.secretext"}), [])
@@ -392,6 +441,35 @@ class AutomaticIntegrationTests(StagerTestCase):
         self.assertEqual(pivot["metadata"]["predictive_skill_stage"]["mode"], "fallback")
         self.assertEqual(pivot["metadata"]["candidate_count"], len(CATALOG) - 1)
 
+    def test_explicit_override_platform_block_and_mandatory_conflict_gate_staging(self):
+        hook = self.build_hook()
+        self.stage(session="s1", turn="t1")
+        self.service.jobs.clear()
+        override = hook(user_message="Use docker-management to inspect compose", session_id="s1", turn_id="t2")
+        self.assertEqual(override["metadata"]["skill_recommendation"]["status"], "explicit_override")
+        self.assertIn("s1", self.stager._stages, "explicit override must not consume staged entry")
+        self.stager.post_llm_call(session_id="s1", user_message="Use docker-management to inspect compose", turn_id="t2")
+        self.assertEqual(self.service.jobs, [], "explicit override must clear post_llm_call permit")
+
+        blocked = hook(user_message="restart the docker containers", session_id="s1", turn_id="t3", platform="cron")
+        self.assertEqual(blocked["metadata"]["skill_recommendation"]["status"], "platform_skipped")
+        self.stager.post_llm_call(session_id="s1", user_message="restart the docker containers", turn_id="t3")
+        self.assertEqual(self.service.jobs, [], "platform-blocked turn must never stage")
+
+        mandatory_hook = build_pre_llm_call_hook(
+            enabled=True, configured_candidates=[CATALOG[0]], routing_mode="hosted_sanitized",
+            client_factory=lambda: (_ for _ in ()).throw(RuntimeError("offline")),
+            consumer_mode="load", mandatory_skills=["postgres-queries"],
+            skill_loader=lambda name, **_: f"# {name}",
+            context_max_chars=lambda: 100_000, predictive_stager=self.stager,
+        )
+        self.stage(session="s2", turn="t1")
+        self.service.jobs.clear()
+        suppressed = mandatory_hook(user_message="restart the docker containers", session_id="s2", turn_id="t2")
+        self.assertNotEqual(suppressed["metadata"]["skill_recommendation"].get("source"), "predictive_stage_hit")
+        self.stager.post_llm_call(session_id="s2", user_message="restart the docker containers", turn_id="t2")
+        self.assertEqual(self.service.jobs, [], "non-adoptable mandatory conflict must not stage")
+
 
 class _Context:
     def __init__(self, settings):
@@ -438,8 +516,20 @@ class RegistrationTests(HermesHomeTestCase):
         )
         self.assertTrue(status["enabled"])
         self.assertIn(stager.close, context.unload)
+        self.assertFalse(stager.send_descriptions, "default hosted_detail='names' must omit descriptions")
         stager.close()
         self.assertFalse(stager.service.submit("late", lambda: None))
+
+        hermes_switchyard.reset_runtime_status()
+        desc_context = _Context({
+            "automatic_skill_recommendation": True,
+            "predictive_skill_staging": True,
+            "automatic_skill_hosted_detail": "descriptions",
+        })
+        hermes_switchyard.register(desc_context)
+        desc_stager = desc_context.hooks["on_skill_lifecycle"][0].__self__
+        self.assertTrue(desc_stager.send_descriptions)
+        desc_stager.close()
 
     def test_staging_stays_off_without_its_prerequisites(self):
         for settings in (

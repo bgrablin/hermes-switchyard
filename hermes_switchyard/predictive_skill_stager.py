@@ -260,12 +260,14 @@ class PredictiveSkillStager:
         client_factory: Callable[[], Any],
         *,
         enabled: Callable[[], bool] = lambda: True,
+        send_descriptions: bool = True,
         service: AsyncDecisionService | None = None,
         cache: SkillFacetCache | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.client_factory = client_factory
         self.enabled = enabled
+        self.send_descriptions = bool(send_descriptions)
         self.service = (
             service if service is not None
             else AsyncDecisionService(max_workers=1, max_pending=4, ttl_seconds=STAGE_TTL_SECONDS)
@@ -276,27 +278,20 @@ class PredictiveSkillStager:
         self._signals: OrderedDict[str, list[str]] = OrderedDict()
         self._stages: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._turns: OrderedDict[str, tuple[str | None, bool]] = OrderedDict()
-        self._catalog: tuple[tuple[str, str], ...] = ()
+        self._catalogs: OrderedDict[str, tuple[tuple[str, str], ...]] = OrderedDict()
         self._fingerprinting: set[str] = set()
-        self._scanned: OrderedDict[tuple[str, str], tuple[str, str] | None] = OrderedDict()
+        self._invalidation_gen: int = 0
         self._counts = dict.fromkeys(_COUNTERS, 0)
 
-    def _safe_skill(self, candidate: Any) -> tuple[str, str] | None:
-        """Memoized :func:`safe_skill` so a large catalog is scanned once, not every turn."""
-        if not isinstance(candidate, Mapping):
-            return None
-        memo_key = (candidate.get("name"), candidate.get("description", ""))
-        if not all(isinstance(part, str) for part in memo_key):
-            return None
+    def clear_turn(self, session_id: Any, *, drop_stage: bool = False) -> None:
+        """Clear any single-use post_llm_call permit when a turn exits early (platform/override/light)."""
+        session = self._session(session_id)
+        if session is None:
+            return
         with self._lock:
-            if memo_key in self._scanned:
-                return self._scanned[memo_key]
-        result = safe_skill(candidate)
-        with self._lock:
-            self._scanned[memo_key] = result
-            while len(self._scanned) > 2 * MAX_FACET_ENTRIES:
-                self._scanned.popitem(last=False)
-        return result
+            self._turns.pop(session, None)
+            if drop_stage:
+                self._stages.pop(session, None)
 
     def _count(self, name: str) -> None:
         with self._lock:
@@ -376,7 +371,8 @@ class PredictiveSkillStager:
             if session is None or not self._is_enabled():
                 return None
             with self._lock:
-                noted = self._turns.get(session)
+                # Strictly single-use permit so omitted turn_id=None cannot stay sticky across turns.
+                noted = self._turns.pop(session, None)
             # Stage only a turn whose own pre_llm_call routing egress was allowed.
             if noted != (turn_id if isinstance(turn_id, str) else None, True):
                 return None
@@ -385,7 +381,7 @@ class PredictiveSkillStager:
                 return None
             with self._lock:
                 signals = list(self._signals.get(session, ()))
-                catalog = self._catalog
+                catalog = self._catalogs.get(session, ())
             if not catalog:
                 return None
             if self.service.submit(
@@ -443,10 +439,15 @@ class PredictiveSkillStager:
                 "instructions": f"Is the skill {name} relevant to the domain of this session's work?",
                 "criteria": {"true": "The skill fits the session domain", "false": "The skill is off-domain"},
             }
+        skill_rows = (
+            [{"name": name, "description": description} for name, description in ranked]
+            if self.send_descriptions
+            else [{"name": name} for name, _ in ranked]
+        )
         state = {
             "turn_summary": summary,
             "workspace_signals": signals[:MAX_SIGNALS],
-            "skills": [{"name": name, "description": description} for name, description in ranked],
+            "skills": skill_rows,
         }
         answers = self._decide(state, questions)
         if answers is None:
@@ -456,14 +457,13 @@ class PredictiveSkillStager:
         top_skill = picked if isinstance(picked, str) and picked in criteria and picked != NONE_CHOICE else None
         top_fit = _noul(answers, "next_fit") if top_skill else None
         scores = {name: _noul(answers, f"domain_{index}") for index, (name, _) in enumerate(ranked[:MAX_SHORTLIST_SCORES])}
-        # Scored skills Jev called off-domain drop out; unscored lower ranks keep local order.
-        ordered = sorted(range(len(ranked)), key=lambda i: (-(scores.get(ranked[i][0]) or 0.0), i))
-        shortlist = [top_skill] if top_skill else []
-        for i in ordered:
-            name = ranked[i][0]
-            score = scores.get(name)
-            if name != top_skill and (score is None or score >= DOMAIN_MIN_SCORE):
-                shortlist.append(name)
+        # Filter out skills Jev scored off-domain before ranking kept skills by score then local order.
+        kept = [
+            (i, name) for i, (name, _) in enumerate(ranked)
+            if name != top_skill and (scores.get(name) is None or scores[name] >= DOMAIN_MIN_SCORE)
+        ]
+        kept.sort(key=lambda pair: (-(scores.get(pair[1]) or 0.0), pair[0]))
+        shortlist = ([top_skill] if top_skill else []) + [name for _, name in kept]
         shortlist = shortlist[:MAX_SHORTLIST]
         if not shortlist:
             return
@@ -510,12 +510,10 @@ class PredictiveSkillStager:
         batch: list[tuple[str, str]] = []
         with self._lock:
             pending = set(self._fingerprinting)
+            gen = self._invalidation_gen
         for name, description in catalog:
             key = facet_key(name, description)
             if key in pending or self.cache.get(name, description) is not None:
-                continue
-            # Re-scan with the live redactor: the per-turn memo must not outlive a revoked redactor.
-            if safe_skill({"name": name, "description": description}) is None:
                 continue
             batch.append((name, description))
             if len(batch) == FINGERPRINT_BATCH:
@@ -525,13 +523,17 @@ class PredictiveSkillStager:
         keys = {facet_key(name, description) for name, description in batch}
         with self._lock:
             self._fingerprinting |= keys
-        if self.service.submit(("facets", *sorted(keys)), functools.partial(self._fingerprint, batch, keys)):
+        if self.service.submit(
+            ("facets", *sorted(keys)), functools.partial(self._fingerprint, batch, keys, gen)
+        ):
             self._count("fingerprint_jobs")
         else:
             with self._lock:
                 self._fingerprinting -= keys
 
-    def _fingerprint(self, batch: list[tuple[str, str]], keys: set[str]) -> None:
+    def _fingerprint(
+        self, batch: list[tuple[str, str]], keys: set[str], gen: int
+    ) -> None:
         try:
             questions = {
                 f"s{index}_{facet}": {
@@ -542,20 +544,31 @@ class PredictiveSkillStager:
                 for index, (name, _) in enumerate(batch)
                 for facet, text, _ in FACETS
             }
-            state = {"skills": [{"name": name, "description": description} for name, description in batch]}
+            skill_rows = (
+                [{"name": name, "description": description} for name, description in batch]
+                if self.send_descriptions
+                else [{"name": name} for name, _ in batch]
+            )
+            state = {"skills": skill_rows}
             answers = self._decide(state, questions)
             if answers is None:
                 return
             for index, (name, description) in enumerate(batch):
                 vector = [_noul(answers, f"s{index}_{facet}") for facet in FACET_IDS]
-                if all(value is not None for value in vector) and self._is_enabled():
+                with self._lock:
+                    still_valid = self._invalidation_gen == gen
+                if still_valid and all(value is not None for value in vector) and self._is_enabled():
                     self.cache.put(name, description, vector)  # type: ignore[arg-type]
         finally:
             with self._lock:
                 self._fingerprinting -= keys
 
     def invalidate_skill(self, name: Any) -> int:
-        return self.cache.invalidate(name) if isinstance(name, str) and name else 0
+        if not isinstance(name, str) or not name:
+            return 0
+        with self._lock:
+            self._invalidation_gen += 1
+        return self.cache.invalidate(name)
 
     def on_skill_lifecycle(self, action: Any = None, skill_name: Any = None, **_: Any) -> None:
         """Drop a skill's fingerprints when Hermes reports it created, edited, or removed."""
@@ -598,10 +611,17 @@ class PredictiveSkillStager:
             return fallback
         pool = routing_candidate_pool(user_message, candidates)
         by_name = {item["name"]: item for item in pool if isinstance(item, Mapping) and isinstance(item.get("name"), str)}
-        catalog = tuple(skill for skill in map(self._safe_skill, pool) if skill is not None)
-        with self._lock:
-            self._catalog = catalog
-        self._schedule_fingerprints(catalog)
+        # Re-scan with the live redactor every turn (never memoize across redactor revocations),
+        # and exclude Switchyard's bundled operations skill from future-turn staging catalogs.
+        catalog = tuple(skill for skill in map(safe_skill, pool) if skill is not None)
+        stage_catalog = tuple(item for item in catalog if item[0] != "hermes-switchyard-operations")
+        if session is not None:
+            with self._lock:
+                self._catalogs.pop(session, None)
+                self._catalogs[session] = stage_catalog
+                while len(self._catalogs) > MAX_SESSIONS:
+                    self._catalogs.popitem(last=False)
+        self._schedule_fingerprints(stage_catalog)
         if session is None:
             return fallback
         with self._lock:

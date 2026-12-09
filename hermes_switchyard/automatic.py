@@ -28,6 +28,7 @@ or hosted selection and suppress routing with zero provider requests.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import os
@@ -2372,6 +2373,10 @@ def build_pre_llm_call_hook(
             kanban_worker=detect_kanban_worker(environ if environ is not None else os.environ),
         )
         if not route_turn:
+            session_key_early = session_id if isinstance(session_id, str) and session_id else None
+            if predictive_stager is not None and session_key_early is not None:
+                with contextlib.suppress(Exception):
+                    predictive_stager.clear_turn(session_key_early, drop_stage=True)
             result = {
                 "status": "abstained",
                 "selected": None,
@@ -2491,6 +2496,9 @@ def build_pre_llm_call_hook(
             if early_reason is not None and not _looks_like_explicit_skill_request(
                 user_message
             ):
+                if predictive_stager is not None and session_key is not None:
+                    with contextlib.suppress(Exception):
+                        predictive_stager.clear_turn(session_key)
                 # Same light path as recommend(); empty candidates never reached.
                 # Explicit-use phrasing falls through so discover + override run.
                 result = recommender.recommend(
@@ -2552,32 +2560,14 @@ def build_pre_llm_call_hook(
         )
         override_pool = _merge_override_candidate_pools(candidates, registry_for_override)
         turn_catalog["names"] = _candidate_names(override_pool)
-        # Opt-in predictive stage from the previous turn: a local read, never a Jev call.
-        stage_mode, stage_skill, stage_pool = "fallback", None, None
-        if (
-            predictive_stager is not None
-            and session_key is not None
-            and recommender.routing_mode == "hosted_sanitized"
-        ):
-            try:
-                policy = turn_egress_policy if turn_egress_policy is not None else egress_policy
-                stage_mode, stage_skill, stage_pool = predictive_stager.resolve_for_turn(
-                    session_key,
-                    user_message,
-                    candidates,
-                    turn_id=turn_id,
-                    egress_allowed=bool(
-                        recommender.public_or_sanitized_data_ack
-                        and (policy is None or evaluate_turn_egress_policy(policy).allowed)
-                    ),
-                )
-            except Exception:  # noqa: BLE001 -- staging never breaks routing
-                logger.debug("predictive skill stage was not read", exc_info=True)
-                stage_mode, stage_skill, stage_pool = "fallback", None, None
-        # Explicit skill instructions win before any local/hosted selection so a
-        # determined turn never pays for a hosted Jev request.
+        # Explicit skill instructions win before any local/hosted selection or
+        # predictive staging so a determined turn never pays for a hosted Jev request
+        # or consumes a staged next-turn candidate.
         override = _explicit_skill_override(user_message, override_pool)
         if override is not None:
+            if predictive_stager is not None and session_key is not None:
+                with contextlib.suppress(Exception):
+                    predictive_stager.clear_turn(session_key)
             result = {
                 "status": "abstained",
                 "selected": None,
@@ -2639,7 +2629,39 @@ def build_pre_llm_call_hook(
             recommender.adoption_capable = _any_candidate_adoptable(
                 candidates, mandatory_skills
             )
-        if stage_mode == "zero_rtt" and isinstance(stage_skill, str) and stage_skill:
+        # Opt-in predictive stage from the previous turn: runs after platform,
+        # light-turn, explicit-override, and mandatory-skill gates.
+        filtered_candidates = routing_candidate_pool(user_message, candidates)
+        stage_mode, stage_skill, stage_pool = "fallback", None, None
+        if (
+            predictive_stager is not None
+            and session_key is not None
+            and recommender.routing_mode == "hosted_sanitized"
+        ):
+            try:
+                policy = turn_egress_policy if turn_egress_policy is not None else egress_policy
+                adoptable = consumer_mode != "load" or recommender.adoption_capable
+                stage_mode, stage_skill, stage_pool = predictive_stager.resolve_for_turn(
+                    session_key,
+                    user_message,
+                    candidates,
+                    turn_id=turn_id,
+                    egress_allowed=bool(
+                        route_turn
+                        and adoptable
+                        and recommender.public_or_sanitized_data_ack
+                        and (policy is None or evaluate_turn_egress_policy(policy).allowed)
+                    ),
+                )
+            except Exception:  # noqa: BLE001 -- staging never breaks routing
+                logger.debug("predictive skill stage was not read", exc_info=True)
+                stage_mode, stage_skill, stage_pool = "fallback", None, None
+        if (
+            stage_mode == "zero_rtt"
+            and isinstance(stage_skill, str)
+            and stage_skill
+            and (consumer_mode != "load" or recommender.adoption_capable)
+        ):
             # The staged skill was chosen off-path after the previous turn; this
             # turn makes no Jev request. The receipt records a local selection.
             result = {
@@ -2651,7 +2673,7 @@ def build_pre_llm_call_hook(
                 "routing_status": "local_selection",
                 "routing_reason": "predictive_stage_hit",
                 "hosted_attempted": False,
-                "candidate_count": len(candidates) if isinstance(candidates, (list, tuple)) else 0,
+                "candidate_count": len(filtered_candidates),
                 "candidates_considered": [stage_skill],
                 "cache_hit": False,
                 "request_count": 0,
