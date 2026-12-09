@@ -1,0 +1,167 @@
+"""Offline checks for the hermetic Phase 4 A/B suites. Dry-run only; no live provider is called."""
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+
+from evaluation.benchmark import phase4_ab as p4
+from hermes_switchyard.predictive_projection import schema_for_tool
+from hermes_switchyard.speculative_verification import parse_recipes
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - PyYAML ships with Hermes
+    yaml = None
+
+
+def run_dry(*extra: str, runner=None) -> tuple[int, dict | None, str]:
+    with tempfile.TemporaryDirectory() as temp:
+        out, err = Path(temp) / "report.json", io.StringIO()
+        with redirect_stderr(err):
+            code = p4.main(["--dry-run", "--output", str(out), *extra], runner=runner)
+        return code, json.loads(out.read_text(encoding="utf-8")) if out.exists() else None, err.getvalue()
+
+
+class DryRunReportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.code, cls.report, cls.err = run_dry("--suite", "all")
+
+    def results(self, suite):
+        return {item["arm"]: item for item in self.report["results"][suite]["results"]}
+
+    def test_report_is_synthetic_and_covers_every_suite(self):
+        self.assertEqual(self.code, 0, self.err)
+        self.assertTrue(self.report["synthetic"])
+        self.assertEqual(self.report["evidence"], "synthetic_pipeline_check")
+        self.assertEqual(set(self.report["results"]), set(p4.SUITES))
+        self.assertEqual(self.report["planned_turns"], 24 + 6 + 6 + 16)
+        self.assertNotIn("offline-only-placeholder", json.dumps(self.report))
+
+    def test_stock_arms_get_only_the_provider_credential(self):
+        for suite in ("projection", "cohort", "speculative"):
+            arms = self.results(suite)
+            self.assertEqual(arms["stock"]["credential_names"], ["NOUS_API_KEY"])
+            self.assertTrue(all("TYPESAFE_API_KEY" in item["credential_names"]
+                                for name, item in arms.items() if name != "stock"))
+
+    def test_projection_arm_projects_through_the_real_projector(self):
+        arms = self.results("projection")
+        for name in ("stock", "switchyard-off"):
+            self.assertEqual(arms[name]["projection"]["hits"], 0)
+            self.assertEqual(arms[name]["summary"]["turns"], 8)
+        projected = arms["switchyard-projection"]["projection"]
+        self.assertEqual((projected["calls"], projected["hits"]), (4, 4))
+        self.assertLess(projected["projected_chars"], projected["raw_chars"] * 0.7)
+        self.assertEqual(arms["switchyard-projection"]["summary"]["fact_recall"]["score"], 1.0)
+
+    def test_cohort_and_speculative_record_their_signals(self):
+        for item in self.results("cohort").values():
+            self.assertEqual(item["summary"]["tool_calls"], {"delegate_task": 3})
+            self.assertEqual(item["summary"]["fact_recall"]["total"], 9)
+        for item in self.results("speculative").values():
+            self.assertEqual(item["calc_pass_rate"], 1.0)
+            self.assertEqual(item["summary"]["tool_calls"]["terminal"], 3)
+            self.assertIsNotNone(item["summary"]["terminal_ms_median"])
+
+    def test_effort_warm_runs_abba_behind_a_warm_prefix(self):
+        effort = self.report["results"]["effort-warm"]
+        self.assertEqual(effort["abba"]["order"], ["A", "B", "B", "A"])
+        self.assertGreaterEqual(effort["spec_chars"] // 4, 16_000)
+        self.assertEqual(effort["arms"]["effort-on"]["turns"], 8)
+        self.assertTrue(effort["arms"]["effort-on"]["warm_cache_latched"])
+        self.assertFalse(effort["arms"]["effort-off"]["warm_cache_latched"])
+        self.assertEqual(len(effort["blocks"][0]["wire_efforts_per_turn"]), 4)
+
+
+class FixtureTests(unittest.TestCase):
+    def test_issue_payload_is_projectable_and_sized(self):
+        payload = json.loads(p4.issue_payload())
+        self.assertTrue(35_000 <= len(p4.issue_payload()) <= 45_000)
+        self.assertEqual(len(payload["items"]), 25)
+        self.assertEqual(schema_for_tool("github_list_issues"), "github_items_v1")
+        comments = json.dumps(payload["items"][7]["comments"])
+        self.assertIn(p4.release(7), comments)
+
+    def test_bench_plugin_registers_one_tool_in_the_shared_toolset(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = p4.install_bench_tools(Path(temp), 0.0)
+            spec = importlib.util.spec_from_file_location("phase4_bench_probe", target / "__init__.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            calls = []
+            module.register(type("Ctx", (), {"register_tool": lambda self, **kw: calls.append(kw)})())
+            self.assertEqual([call["name"] for call in calls], ["github_list_issues"])
+            self.assertEqual(calls[0]["toolset"], p4.BENCH_TOOLSET)
+            self.assertEqual(calls[0]["handler"]({"repo": p4.REPO_NAME}), p4.issue_payload())
+        for arm in p4.projection_arms():
+            self.assertIn(p4.BENCH_TOOLSET, arm.toolsets)
+
+    def test_speculative_workspace_bug_recipes_and_fix(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws = Path(temp)
+            p4.write_speculative_workspace(ws, "t0", 0.0)
+            self.assertFalse(p4.calc_tests_pass(ws))
+            settings = p4.speculative_arms()[1].settings
+            recipes = parse_recipes(settings["speculative_verification_recipes"], ws)
+            self.assertEqual([(r.id, r.command, r.argv[0]) for r in recipes],
+                             [("unit", "python3 test_calc.py", sys.executable),
+                              ("lint", "python3 check_style.py", sys.executable)])
+            calc = ws / "calc.py"
+            calc.write_text(calc.read_text(encoding="utf-8").replace("(len(values) + 1)", "len(values)"),
+                            encoding="utf-8")
+            self.assertTrue(p4.calc_tests_pass(ws))
+
+    @unittest.skipIf(yaml is None, "PyYAML unavailable")
+    def test_configs_use_the_hermes_schema(self):
+        ws = Path(tempfile.gettempdir()) / "phase4-ws"
+
+        def config(arm):
+            return yaml.safe_load(p4.render_config(arm, workspace=ws, provider="nous", model="m", max_turns=6))
+        stock, cohort = (config(arm) for arm in p4.cohort_arms("nous", "m", 6))
+        self.assertFalse(stock["security"]["allow_lazy_installs"])
+        self.assertEqual(stock["plugins"]["enabled"], ["e2e-observer", "phase4-bench-tools"])
+        self.assertNotIn("entries", stock["plugins"])
+        self.assertEqual(stock["delegation"]["backend"], "default")
+        self.assertEqual((stock["agent"]["max_turns"], stock["model"]), (6, {"default": "m", "provider": "nous"}))
+        settings = cohort["plugins"]["entries"]["hermes-switchyard"]["settings"]
+        self.assertTrue(settings["cohort_delegation_routing"] and settings["public_or_sanitized_data_ack"])
+        routes = cohort["delegation"]["backends"]["switchyard-cohort"]["routes"]
+        self.assertEqual([(r["tier"], r["reasoning_effort"]) for r in routes], [("fast", "low"), ("deep", "high")])
+        spec = config(p4.speculative_arms()[1])["plugins"]["entries"]["hermes-switchyard"]["settings"]
+        self.assertEqual(spec["speculative_verification_root"], str(ws))
+        self.assertFalse(config(p4.EFFORT_ARMS["A"])["plugins"]["entries"]["hermes-switchyard"]["settings"][
+            "adaptive_reasoning_effort"])
+
+
+class CliAndValidityTests(unittest.TestCase):
+    def test_live_requires_ack_and_modes_are_exclusive(self):
+        for argv in (["--live"], ["--dry-run", "--live", "--public-synthetic-ack"], []):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                p4.parse_args(argv)
+        self.assertEqual(p4.parse_args(["--dry-run"]).model, "openai/gpt-6.2-sol")
+
+    def test_a_live_feature_arm_without_enabled_status_is_invalid(self):
+        class NotEnabled(p4.DryRunner):
+            synthetic = False
+
+            def switchyard_status(self, home):
+                return {"cohort_delegation_routing": {"enabled": False}}
+        code, report, err = run_dry("--suite", "cohort", runner=NotEnabled())
+        self.assertEqual((code, report), (1, None))
+        self.assertIn("cohort_delegation_routing is not enabled", err)
+
+    def test_tool_messages_join_results_to_their_calls(self):
+        messages = [{"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "terminal"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "ok"}, {"role": "assistant", "content": "x"}]
+        self.assertEqual(p4.tool_messages(messages), [["terminal", "ok"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

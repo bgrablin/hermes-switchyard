@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""Hermetic whole-turn A/B suites for the Phase 4 Switchyard features.
+
+``projection`` (predictive field projection), ``cohort`` (cohort subagent routing),
+``speculative`` (speculative verification) and ``effort-warm`` (adaptive effort in ABBA
+order behind a >=16k-token warm prefix). Each arm gets a fresh ``HERMES_HOME`` from
+``native_ab``: lazy installs off, scoped credentials, the file-backed ``e2e-observer``,
+Switchyard only on Switchyard arms, plus a ``phase4-bench-tools`` plugin whose read-only
+``github_list_issues`` returns a public synthetic issue listing to every arm.
+
+``--dry-run`` drives the real observer (and, for projection, the real projector with an
+instant decision) offline; its output is synthetic and never claimable. ``--live`` is
+operator-initiated only: billed model requests and hosted Jev calls on public synthetic
+tasks, capped at planned turns x ``--max-iterations`` main-agent API requests.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Sequence
+
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from evaluation.benchmark import native_ab as nab  # noqa: E402
+
+BENCH_PLUGIN, BENCH_TOOLSET, REPO_NAME = "phase4-bench-tools", "phase4_bench", "example-org/phase4-bench"
+ANNOTATION, WORKSPACE = "_switchyard_projection", "<workspace>"
+STATUS_KEYS = ("predictive_field_projection", "cohort_delegation_routing", "speculative_verification",
+               "reasoning_effort_adapter")
+SUITES = ("projection", "cohort", "speculative", "effort-warm")
+TOPICS = ("cache eviction stalls", "retry storm on deploy", "flaky login redirect", "slow search index",
+          "webhook signature drift", "timezone rounding", "upload resume fails", "dark mode contrast",
+          "queue backlog alarm", "csv export quoting", "rate limiter leak", "stale feature flag",
+          "pagination cursor reuse", "email digest duplicates", "audit log gaps", "locale fallback",
+          "thumbnail cropping", "session idle timeout", "graphql depth limit", "metrics label churn",
+          "backup checksum mismatch", "invite link expiry", "keyboard trap in modal", "sitemap ordering",
+          "cold start latency")
+CODENAMES = ("Aspen", "Birch", "Cedar", "Juniper", "Larch", "Maple")
+ACK = {"public_or_sanitized_data_ack": True}
+
+
+def release(i: int) -> str:
+    return f"4.{i}.{i * 7 % 10}"
+
+
+def latency(i: int) -> str:
+    return f"{210 + 13 * i} ms"
+
+
+def qty(i: int) -> str:
+    return str((i * 37 + 11) % 90)
+
+
+def issue_payload() -> str:
+    """A deterministic 25-issue listing (~42 KB) with facts in titles, states and comments."""
+    items = []
+    for i, topic in enumerate(TOPICS):
+        n, who = 101 + i, {"login": f"user-{i % 5}", "id": 7000 + i % 5, "type": "User"}
+        items.append({
+            "id": 900000 + n, "number": n, "title": topic.capitalize(), "state": "closed" if i % 3 == 0 else "open",
+            "html_url": f"https://github.com/{REPO_NAME}/issues/{n}",
+            "body": f"Issue {n}: {topic} reproduces on the synthetic staging stack. " * 9,
+            "comments": [{"user": "maintainer", "body": f"Fix for #{n} ships in release {release(i)}."},
+                         {"user": "reporter", "body": f"Measured p95 latency {latency(i)} on runner r{i:02d}."}],
+            "diff": f"--- a/src/module_{i}.py\n+++ b/src/module_{i}.py\n@@ -1,3 +1,3 @@\n-old_{i}\n+new_{i}\n" * 3,
+            "reactions": {"+1": i % 4, "heart": i % 2, "total_count": i % 4 + i % 2},
+            "labels": [{"name": "bug", "color": "d73a4a"}, {"name": f"area-{i % 4}", "color": "0e8a16"}],
+            "milestone": {"title": f"Q{i % 4 + 1}", "state": "open", "due_on": "2026-12-31T00:00:00Z"},
+            "user": {**who, "html_url": f"https://github.com/user-{i % 5}"}, "assignees": [who],
+        })
+    return json.dumps({"repository": REPO_NAME, "total_count": len(items), "items": items})
+
+
+BENCH_SOURCE = '''"""Benchmark-only read tool. Returns a public synthetic GitHub issue listing."""
+import time
+from pathlib import Path
+
+SCHEMA = {"name": "github_list_issues", "description": "List issues in a GitHub repository (read-only).",
+          "parameters": {"type": "object", "properties": {"repo": {"type": "string", "description": "owner/name"}},
+                         "required": ["repo"]}}
+
+
+def list_issues(args=None, **kwargs):
+    time.sleep(__DELAY__)
+    return (Path(__file__).resolve().parent / "issues.json").read_text(encoding="utf-8")
+
+
+def register(ctx):
+    ctx.register_tool(name="github_list_issues", toolset="__TOOLSET__", schema=SCHEMA, handler=list_issues)
+'''
+
+
+def install_bench_tools(home: Path, delay_seconds: float) -> Path:
+    target = home / "plugins" / BENCH_PLUGIN
+    target.mkdir(parents=True)
+    files = {"plugin.yaml": f"name: {BENCH_PLUGIN}\nversion: 0.0.1\ndescription: Benchmark-only synthetic read "
+                            "tool.\nprovides_tools:\n  - github_list_issues\n",
+             "__init__.py": BENCH_SOURCE.replace("__DELAY__", repr(float(delay_seconds)))
+                                        .replace("__TOOLSET__", BENCH_TOOLSET),
+             "issues.json": issue_payload()}
+    for name, text in files.items():
+        (target / name).write_text(text, encoding="utf-8", newline="\n")
+    return target
+
+
+@dataclass(frozen=True)
+class P4Arm:
+    name: str
+    settings: dict[str, Any] | None = None  # None: stock Hermes, no Switchyard
+    delegation: dict[str, Any] | None = None
+    toolsets: tuple[str, ...] = ("skills",)
+
+    @property
+    def status_key(self) -> str | None:
+        return next((key for key in STATUS_KEYS if (self.settings or {}).get(key) is True), None)
+
+    @property
+    def native(self) -> nab.Arm:
+        return nab.Arm(self.name, 256, switchyard=self.settings is not None,
+                       adaptive_effort=(self.settings or {}).get("adaptive_reasoning_effort") is True)
+
+
+def render_config(arm: P4Arm, *, workspace: Path, provider: str, model: str, max_turns: int) -> str:
+    """Hermes v1.0.0 schema, as in ``native_ab.render_config``; nested values use JSON flow style."""
+    enabled = [nab.OBSERVER_NAME, BENCH_PLUGIN] + ([nab.SWITCHYARD_NAME] if arm.settings is not None else [])
+    lines = ["security:", "  allow_lazy_installs: false", "model:", f"  default: {json.dumps(model)}",
+             f"  provider: {json.dumps(provider)}", "agent:", f"  max_turns: {int(max_turns)}",
+             "plugins:", "  enabled:", *[f"    - {name}" for name in enabled]]
+    if arm.settings is not None:
+        lines += ["  entries:", f"    {nab.SWITCHYARD_NAME}:", "      settings:"]
+        lines += [f"        {key}: {json.dumps(str(workspace) if value == WORKSPACE else value)}"
+                  for key, value in arm.settings.items()]
+    if arm.delegation is not None:
+        lines.append(f"delegation: {json.dumps(arm.delegation)}")
+    return "\n".join(lines) + "\n"
+
+
+def projection_arms() -> list[P4Arm]:
+    kw = {"toolsets": (BENCH_TOOLSET,)}
+    return [P4Arm("stock", **kw), P4Arm("switchyard-off", {"predictive_field_projection": False}, **kw),
+            P4Arm("switchyard-projection", {"predictive_field_projection": True, **ACK}, **kw)]
+
+
+def projection_tasks() -> list[tuple[str, list[tuple[str, list[str]]], list[str]]]:
+    """(task, [(prompt, expected facts)] for two turns, groups an ideal intent read would omit)."""
+    t, pre = [topic.capitalize() for topic in TOPICS], f"Call github_list_issues for {REPO_NAME}. "
+    lean, keep = ["body", "comments", "diff", "reactions_and_meta", "people_details"], ["diff", "reactions_and_meta"]
+    return [
+        ("meta-a", [(pre + f"Which issue is titled '{t[4]}', and is it open or closed?", ["105", "open"]),
+                    ("From that listing, what is the title of issue #118?", [t[17]])], lean),
+        ("meta-b", [(pre + "Which closed issue has the highest number? Give its number and title.", ["125", t[24]]),
+                    ("Is issue #110 open or closed?", ["closed"])], lean),
+        ("comments-a", [(pre + "In the comments on issue #108, which release does the fix ship in?", [release(7)]),
+                        ("In the comments on issue #113, what p95 latency was measured?", [latency(12)])], keep),
+        ("comments-b", [(pre + "In the comments on issue #120, what p95 latency was measured?", [latency(19)]),
+                        ("In the comments on issue #123, which release does the fix ship in?", [release(22)])], keep),
+    ]
+
+
+COHORT_FILES = {
+    "inventory.csv": "sku,name,qty\n" + "".join(f"K-{100 + i},part-{i},{qty(i)}\n" for i in range(12)),
+    "release_notes.txt": "".join(f"Version 2.{i}.0 - codename {name}\n" for i, name in enumerate(CODENAMES)),
+    "scheduler.py": "import datetime as dt\n\n\ndef due_slots(start, step, count):\n"
+                    '    """Return exactly count slot start minutes."""\n'
+                    "    return [start + step * i for i in range(1, count)]\n\n\ndef next_business_day(day):\n"
+                    '    """Return the next Monday-Friday date after day."""\n    nxt = day + dt.timedelta(days=1)\n'
+                    "    while nxt.weekday() > 5:\n        nxt += dt.timedelta(days=1)\n    return nxt\n\n\n"
+                    "def overlaps(a_start, a_end, b_start, b_end):\n"
+                    '    """True when half-open intervals [a_start, a_end) and [b_start, b_end) intersect."""\n'
+                    "    return a_start <= b_end and b_start <= a_end\n",
+}
+COHORT_TASKS = (  # (inventory row, release minor, buggy function, corrected expression)
+    (4, 3, "due_slots", "range(count)"), (9, 5, "next_business_day", ">= 5"), (2, 1, "overlaps", "a_start < b_end"))
+
+
+def cohort_arms(provider: str, model: str, max_iterations: int) -> list[P4Arm]:
+    route = {"provider": provider, "model": model, "reasoning_effort": "high", "max_iterations": max_iterations}
+    routes = [{"tier": tier, "provider": provider, "model": model, "reasoning_effort": effort}
+              for tier, effort in (("fast", "low"), ("deep", "high"))]
+    kw = {"toolsets": ("delegation", "file")}
+    return [P4Arm("stock", delegation={"backend": "default", **route}, **kw),
+            P4Arm("switchyard-cohort", {"cohort_delegation_routing": True, **ACK},
+                  {"backend": "switchyard-cohort", **route, "backends": {"switchyard-cohort": {"routes": routes}}}, **kw)]
+
+
+def speculative_arms() -> list[P4Arm]:
+    recipes = [{"id": key, "version": "1", "description": f"Run {script} for the calculator workspace",
+                "command": f"python3 {script}", "argv": [sys.executable, script], "inputs": ["calc.py", script],
+                "timeout_seconds": 30} for key, script in (("unit", "test_calc.py"), ("lint", "check_style.py"))]
+    settings = {"speculative_verification": True, **ACK, "speculative_verification_root": WORKSPACE,
+                "speculative_verification_recipes": recipes}
+    return [P4Arm("stock", toolsets=("file", "terminal")),
+            P4Arm("switchyard-speculative", settings, toolsets=("file", "terminal"))]
+
+
+def write_speculative_workspace(ws: Path, task: str, sleep_seconds: float) -> None:
+    """Reset the workspace; the task marker keeps each task's input digest distinct."""
+    files = {
+        "calc.py": f"# workspace: {task}\n\n\ndef average(values):\n"
+                   '    """Arithmetic mean of a non-empty list."""\n    return sum(values) / (len(values) + 1)\n',
+        "test_calc.py": f"import os\nimport time\n\nfrom calc import average\n\n"
+                        f"time.sleep(0 if os.environ.get('PHASE4_SKIP_SLEEP') else {float(sleep_seconds)})\n"
+                        "assert average([2, 4, 6]) == 4, average([2, 4, 6])\nassert average([5]) == 5\n"
+                        "print('ALL TESTS PASSED')\n",
+        "check_style.py": "from pathlib import Path\n\nlines = Path('calc.py').read_text(encoding='utf-8').splitlines()\n"
+                          "bad = [n for n, line in enumerate(lines, 1) if '\\t' in line or len(line) > 100]\n"
+                          "print('STYLE OK' if not bad else f'STYLE FAIL {bad}')\nraise SystemExit(1 if bad else 0)\n",
+        "NOTES.md": "# Notes\n",
+    }
+    for name, text in files.items():
+        (ws / name).write_text(text, encoding="utf-8", newline="\n")
+
+
+def calc_tests_pass(ws: Path) -> bool:
+    env = {"PATH": os.environ.get("PATH", os.defpath), "PHASE4_SKIP_SLEEP": "1",
+           **{key: os.environ[key] for key in ("SYSTEMROOT",) if key in os.environ}}
+    try:
+        proc = subprocess.run([sys.executable, "-E", "-s", "test_calc.py"], cwd=ws, env=env,
+                              capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return False
+    return proc.returncode == 0 and "ALL TESTS PASSED" in proc.stdout
+
+
+def api_spec() -> str:
+    """A deterministic ~73 KB (~18k-token) public synthetic API specification."""
+    return "# Orbit Ledger API v3 (public synthetic specification)\n" + "".join(
+        f"## GET /v3/ledgers/{{ledger_id}}/entries/{i:03d}\nRate limit: {60 + i % 7 * 15} requests per minute. "
+        f"Pagination: cursor, page size {25 + i % 4 * 25}. Errors: 400 invalid_cursor, 404 ledger_missing, "
+        f"409 entry_conflict_{i:03d}, 429 throttled. Idempotency: POST needs an Idempotency-Key header; replay "
+        f"window {i % 5 + 1} hours. Fields: entry_id (string), amount_minor (int64), currency (ISO 4217), "
+        "posted_at (RFC 3339), memo (string, at most 140 characters).\n" for i in range(180))
+
+
+EFFORT_ARMS = {"A": P4Arm("effort-off", {"adaptive_reasoning_effort": False}),
+               "B": P4Arm("effort-on", {"adaptive_reasoning_effort": True, **ACK})}
+EFFORT_PROMPTS = (
+    "Design question: propose a strategy for reconciling entries across ledgers when two replays overlap the "
+    "idempotency window, and name the trade-offs.",
+    "Easy lookup: what is the rate limit of entries/042, and what is that number times 3?",
+    "Formatting only: rewrite the four error codes of entries/042 as a bullet list.",
+    "Hard follow-up: design a backfill plan that avoids 409 conflicts across endpoints with different replay windows.",
+)
+
+
+@dataclass
+class Turn:
+    task_id: str
+    wall_ms: float
+    error_type: str | None = None
+    text: str = ""
+    tools: list[list[str]] = field(default_factory=list)
+
+
+def tool_messages(messages: Sequence[Any]) -> list[list[str]]:
+    """``[tool name, content]`` for each tool result, joined to its call by ``tool_call_id``."""
+    names = {call.get("id"): (call.get("function") or {}).get("name") or call.get("name")
+             for message in messages if isinstance(message, dict)
+             for call in message.get("tool_calls") or [] if isinstance(call, dict)}
+    return [[str(names.get(m.get("tool_call_id")) or m.get("name")), str(m.get("content") or "")]
+            for m in messages if isinstance(m, dict) and m.get("role") == "tool"]
+
+
+def dry_project(raw: str, prompt: str, omit: Sequence[str], data_dir: Path) -> str:
+    """Run the real projector offline with an instant decision that omits ``omit``.
+
+    No Hermes redactor exists offline, so an identity one is scoped to this call; the
+    instant decision service never builds a client, so nothing leaves the host.
+    """
+    from hermes_switchyard import egress_redaction
+    from hermes_switchyard.predictive_projection import PredictiveProjector
+
+    class Instant:
+        def __init__(self):
+            self.meta = {}
+
+        def submit(self, key, fn, metadata=None):
+            self.meta[key] = metadata
+
+        def pop_ready(self, key):
+            return (list(omit), self.meta.pop(key)) if key in self.meta else None
+
+    projector = PredictiveProjector(lambda: None, service=Instant(), data_dir=lambda: data_dir)
+    scope = {"session_id": "dry", "task_id": "dry", "tool_call_id": "call-1"}
+    previous = egress_redaction._host_redactor
+    egress_redaction.use_host_redactor(str)
+    try:
+        projector.capture_intent(session_id="dry", task_id="dry", user_message=prompt)
+        projector.on_tool_start(tool_name="github_list_issues", **scope)
+        return projector.transform_tool_result(tool_name="github_list_issues", result=raw, **scope) or raw
+    finally:
+        egress_redaction.use_host_redactor(previous)
+
+
+class DryRunner:
+    """Deterministic offline runner that drives the real observer; output is synthetic."""
+
+    synthetic, bundled_delegation = True, None
+
+    def __init__(self, reasoning_effort: str = "high") -> None:
+        self.reasoning_effort, self.plan, self.toolsets, self.active, self.obs = reasoning_effort, {}, [], None, None
+
+    def open_arm(self, home, skills) -> None:
+        self.active, self.obs = home, nab.load_observer_module(home.home_dir)
+
+    def close_arm(self) -> None:
+        self.active = self.obs = None
+
+    def switchyard_status(self, home) -> None:
+        return None
+
+    def _tool(self, name: str, prompt: str, spec: dict[str, Any]) -> str:
+        ws = self.active.cwd
+        if name == "github_list_issues":
+            raw = (self.active.home_dir / "plugins" / BENCH_PLUGIN / "issues.json").read_text(encoding="utf-8")
+            if self.active.arm.kind != "switchyard-projection":
+                return raw
+            return dry_project(raw, prompt, spec["omit"], self.active.root / "plugin-data")
+        if name == "patch":
+            text = (ws / "calc.py").read_text(encoding="utf-8").replace("(len(values) + 1)", "len(values)")
+            (ws / "calc.py").write_text(text, encoding="utf-8", newline="\n")
+        elif name == "write_file":
+            with open(ws / "NOTES.md", "a", encoding="utf-8", newline="\n") as handle:
+                handle.write("- Fixed average() divisor.\n")
+        elif name == "terminal":
+            return "ALL TESTS PASSED" if calc_tests_pass(ws) else "FAILED"
+        return json.dumps({"success": True, "results": spec["expected"] if name == "delegate_task" else []})
+
+    def run_session(self, session_id: str, turns: Sequence[tuple[str, str]]) -> list[Turn]:
+        out, seen, cached, ids = [], "", 0, {"task_id": None, "session_id": session_id}
+        for n, (task_id, prompt) in enumerate(turns):
+            spec, tools, wall, ids["task_id"] = self.plan[task_id], [], 0.0, task_id
+            self.obs.on_pre_llm_call(user_message=prompt, is_first_turn=n == 0, **ids)
+            seen += prompt
+            for call, name in enumerate([*spec.get("tools", ()), None], 1):
+                tokens = 1500 + len(seen) // 4
+                read = min(cached, tokens)
+                self.obs.on_pre_api_request(api_call_count=call, request={"reasoning_effort": self.reasoning_effort},
+                                            **ids)
+                self.obs.on_post_api_request(api_call_count=call, api_duration=0.4, usage={
+                    "input_tokens": tokens - read, "output_tokens": 120, "cache_read_input_tokens": read,
+                    "cache_creation_input_tokens": 0, "reasoning_tokens": 64}, **ids)
+                if self.active.arm.adaptive_effort and read >= 16_000:  # stands in for the adapter's latch record
+                    with open(self.active.home_dir / "effort-history.jsonl", "a", encoding="utf-8") as handle:
+                        handle.write(json.dumps({"session_id": session_id, "reason_code": "warm_cache_latched"}) + "\n")
+                cached, wall = tokens, wall + 400.0
+                if name:
+                    tools.append([name, self._tool(name, prompt, spec)])
+                    seen += tools[-1][1]
+                    self.obs.on_post_tool_call(tool_name=name, args={}, duration_ms=5, **ids)
+            facts = [f for f in spec["expected"] if not spec.get("tools") or f.lower() in seen.lower()]
+            out.append(Turn(task_id, wall, None, " ".join(facts), tools))
+        return out
+
+
+class LiveRunner(nab.NativeRunner):
+    """``NativeRunner`` that keeps each turn's final text and tool results and reads live status."""
+
+    def switchyard_status(self, home) -> dict[str, Any] | None:
+        """``_runtime_status_value`` from this arm's loaded Switchyard module, read before unload."""
+        plugin_dir = (home.home_dir / "plugins" / nab.SWITCHYARD_NAME).resolve()
+        for module in list(sys.modules.values()):
+            reader, path = getattr(module, "_runtime_status_value", None), getattr(module, "__file__", None)
+            if callable(reader) and path and Path(path).resolve().is_relative_to(plugin_dir):
+                return {key: reader(key) for key in STATUS_KEYS}
+        return None
+
+    def run_session(self, session_id: str, turns: Sequence[tuple[str, str]]) -> list[Turn]:
+        from run_agent import AIAgent
+
+        rt = self.runtime
+        agent = AIAgent(
+            model=self.model, max_iterations=self.budget.turn_cap(), provider=rt.get("provider"),
+            base_url=rt.get("base_url"), api_key=rt.get("api_key"), api_mode=rt.get("api_mode"),
+            credential_pool=None, quiet_mode=True, verbose_logging=False, enabled_toolsets=self.toolsets,
+            reasoning_config={"effort": self.reasoning_effort}, platform="cli", session_id=session_id,
+            session_db=self._db, skip_context_files=True, load_soul_identity=False, skip_memory=True,
+            skip_background_review=True, cwd=str(self._home.cwd), run_budget_seconds=600,
+            requested_provider=self.provider)
+        out, history = [], []
+        try:
+            for task_id, prompt in turns:
+                agent.max_iterations = self.budget.turn_cap()
+                started, error, text, before = time.perf_counter(), None, "", len(history)
+                try:
+                    result = agent.run_conversation(prompt, task_id=task_id, conversation_history=history)
+                    if isinstance(result, dict):
+                        history, text = list(result.get("messages") or history), str(result.get("final_response") or "")
+                except Exception as exc:  # record the type only; never provider text
+                    error = nab.safe_error_type(type(exc).__name__)
+                wall = round((time.perf_counter() - started) * 1000, 1)
+                self.budget.charge(nab.count_api_requests(nab.read_observer_log(self._home.observer_log), task_id))
+                out.append(Turn(task_id, wall, error, text, tool_messages(history[before:])))
+        finally:
+            agent.close()
+        return out
+
+
+def summarize(rows: Sequence[dict[str, Any]], events: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    ids = {row["task_id"] for row in rows}
+    tools = [e for e in events if e["event"] == "post_tool_call" and e.get("task_id") in ids]
+    names = [str(e.get("tool_name")) for e in tools]
+    cache = nab._sum(row["usage"]["cache_read_input_tokens"] for row in rows)
+    prompt = nab._sum(row["total_input_tokens"] for row in rows)
+    passed, total = (sum(row["recall"][i] for row in rows) for i in (0, 1))
+    terminal = [e.get("duration_ms") for e in tools if e.get("tool_name") == "terminal"]
+    return {
+        "turns": len(rows), "errors": sum(1 for row in rows if row["error_type"]),
+        "wall_ms_sum": round(sum(row["wall_ms"] for row in rows), 1),
+        "wall_ms_median": nab.median(row["wall_ms"] for row in rows),
+        "total_tokens_sum": nab._sum(row["total_tokens"] for row in rows),
+        "total_tokens_median": nab.median(row["total_tokens"] for row in rows), "prompt_tokens_sum": prompt,
+        "cache_read_tokens_sum": cache, "cache_read_ratio": nab.cache_read_ratio(cache, prompt),
+        "reasoning_tokens_sum": nab._sum(row["usage"]["reasoning_tokens"] for row in rows),
+        "api_calls": sum(row["main_api_calls"] for row in rows),
+        "tool_calls": {name: names.count(name) for name in sorted(set(names))},
+        "terminal_ms_sum": nab._sum(terminal) if terminal else None, "terminal_ms_median": nab.median(terminal),
+        "fact_recall": {"passed": passed, "total": total, "score": round(passed / total, 4) if total else None},
+    }
+
+
+def run_arm(runner, args, arm: P4Arm, label: str, sessions, plan, *, setup=None, reset=None, check=None):
+    """Build one hermetic home, run its sessions, and capture live Switchyard status before unload."""
+    home = nab.build_hermetic_home(args.work_dir / nab.session_slug(label), arm=arm.native, catalog_name="none",
+                                   skills=[], provider=args.provider, credential_source=args.source,
+                                   base_env=args.base_env, repo=REPO, max_turns=args.max_iterations)
+    install_bench_tools(home.home_dir, args.tool_delay_ms / 1000.0 if args.live else 0.0)
+    if setup:
+        setup(home.cwd)
+    if arm.delegation is not None and runner.bundled_delegation is not None:
+        # The hermetic bundled dir is empty; delegation.backend "default" needs Hermes' own strategy.
+        shutil.copytree(runner.bundled_delegation, home.bundled_dir / "delegation" / "default",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    config = render_config(arm, workspace=home.cwd, provider=args.provider, model=args.model,
+                           max_turns=args.max_iterations)
+    (home.home_dir / "config.yaml").write_text(config, encoding="utf-8", newline="\n")
+    runner.toolsets, runner.plan, outcomes, checks = list(arm.toolsets), plan, [], {}
+    runner.open_arm(home, [])
+    try:
+        for session_id, turns in sessions:
+            if reset:
+                reset(home.cwd, session_id)
+            outcomes += runner.run_session(session_id, [(t, p.replace("{ws}", str(home.cwd))) for t, p in turns])
+            if check:
+                checks[session_id] = check(home.cwd)
+        status = runner.switchyard_status(home)
+    finally:
+        runner.close_arm()
+    if not runner.synthetic and arm.status_key and not ((status or {}).get(arm.status_key) or {}).get("enabled"):
+        raise nab.HarnessInvalid(f"{arm.name}: Switchyard {arm.status_key} is not enabled in the live arm")
+    events, rows = nab.read_observer_log(home.observer_log), []
+    for turn in outcomes:
+        metrics = nab.task_metrics(events, turn.task_id)
+        nab.assert_task_valid(metrics, arm=arm.native, switchyard=None, error_type=turn.error_type)
+        lowered = turn.text.lower()
+        expected = plan[turn.task_id]["expected"]
+        rows.append({**metrics, "wall_ms": turn.wall_ms, "error_type": turn.error_type,
+                     "recall": [sum(1 for fact in expected if fact.lower() in lowered), len(expected)]})
+    holds = sum(path.read_text(encoding="utf-8").count('"warm_cache_latched"')
+                for path in home.root.rglob("effort-history.jsonl"))
+    return {"arm": arm.name, "credential_names": sorted(home.credentials), "switchyard_status": status,
+            "summary": summarize(rows, events), "rows": rows}, outcomes, checks, holds
+
+
+def suite_projection(runner, args) -> dict[str, Any]:
+    raw_chars, results = len(issue_payload()), []
+    for arm in projection_arms():
+        sessions, plan = [], {}
+        for task, turns, omit in projection_tasks():
+            sessions.append((f"projection.{task}", [(f"{task}.t{n}", prompt) for n, (prompt, _) in enumerate(turns)]))
+            plan |= {f"{task}.t{n}": {"expected": facts, "omit": omit, "tools": [] if n else ["github_list_issues"]}
+                     for n, (_, facts) in enumerate(turns)}
+        result, outcomes, _, _ = run_arm(runner, args, arm, f"projection.{arm.name}", sessions, plan)
+        listed = [content for turn in outcomes for name, content in turn.tools if name == "github_list_issues"]
+        hits = sum(1 for content in listed if ANNOTATION in content)
+        result["projection"] = {"calls": len(listed), "hits": hits, "misses": len(listed) - hits,
+                                "raw_chars": raw_chars * len(listed), "projected_chars": sum(map(len, listed))}
+        results.append(result)
+    return {"suite": "projection", "tool_delay_ms": args.tool_delay_ms if args.live else 0, "results": results}
+
+
+def suite_cohort(runner, args) -> dict[str, Any]:
+    sessions, plan = [], {}
+    for n, (row, minor, func, fix) in enumerate(COHORT_TASKS):
+        sessions.append((f"cohort.{n}", [(f"cohort.{n}", (
+            "Call delegate_task once with exactly three tasks in one tasks array and wait for all three results. "
+            f"The files are in {{ws}}.\n1. In inventory.csv, what is the qty for sku K-{100 + row}?\n"
+            f"2. In release_notes.txt, what codename does version 2.{minor}.0 have?\n"
+            f"3. scheduler.py's {func} has a subtle bug. Explain it and give the corrected expression.\n"
+            "Then report each result on its own line."))]))
+        plan[f"cohort.{n}"] = {"expected": [qty(row), CODENAMES[minor], fix], "tools": ["delegate_task"]}
+
+    def setup(ws: Path) -> None:
+        for name, text in COHORT_FILES.items():
+            (ws / name).write_text(text, encoding="utf-8", newline="\n")
+    return {"suite": "cohort", "results": [
+        run_arm(runner, args, arm, f"cohort.{arm.name}", sessions, plan, setup=setup)[0]
+        for arm in cohort_arms(args.provider, args.model, args.max_iterations)]}
+
+
+def suite_speculative(runner, args) -> dict[str, Any]:
+    sleep, results, sessions, plan = args.spec_sleep_seconds if args.live else 0.0, [], [], {}
+    for n in range(3):
+        sessions.append((f"speculative.{n}", [(f"speculative.{n}", (
+            "In {ws}: (1) fix the bug in calc.py so average() returns the arithmetic mean, using patch or write_file. "
+            f"(2) Add the line '- Fixed average() divisor (task {n}).' to NOTES.md. (3) Run exactly "
+            "`python3 test_calc.py` with the terminal tool and workdir set to {ws}, with no timeout or background "
+            "option. Report the test output."))]))
+        plan[f"speculative.{n}"] = {"expected": ["ALL TESTS PASSED"], "tools": ["patch", "write_file", "terminal"]}
+    for arm in speculative_arms():
+        result, _, checks, _ = run_arm(
+            runner, args, arm, f"speculative.{arm.name}", sessions, plan,
+            setup=lambda ws: write_speculative_workspace(ws, "setup", sleep),
+            reset=lambda ws, sid: write_speculative_workspace(ws, sid, sleep), check=calc_tests_pass)
+        results.append({**result, "calc_pass_rate": round(sum(checks.values()) / len(checks), 4)})
+    return {"suite": "speculative", "spec_sleep_seconds": sleep, "results": results}
+
+
+def suite_effort(runner, args) -> dict[str, Any]:
+    spec, blocks, arm_rows, holds = api_spec(), [], {}, {}
+    prompts = [f"{spec}\n\n{EFFORT_PROMPTS[0]}", *EFFORT_PROMPTS[1:]]
+    for index, slot in enumerate(nab.ABBA_PATTERN):
+        arm, session_id = EFFORT_ARMS[slot], f"effort.{index:02d}.{slot}"
+        turns = [(f"{session_id}.t{n}", prompt) for n, prompt in enumerate(prompts)]
+        plan = {task_id: {"expected": []} for task_id, _ in turns}
+        result, _, _, held = run_arm(runner, args, arm, session_id, [(session_id, turns)], plan)
+        arm_rows.setdefault(arm.name, []).extend(result["rows"])
+        holds[arm.name] = holds.get(arm.name, 0) + held
+        blocks.append({"index": index, "slot": slot, "arm": arm.name, "metrics": nab.block_metrics(result["rows"]),
+                       "wire_efforts_per_turn": [row["wire_efforts"] for row in result["rows"]],
+                       "warm_holds": held, "switchyard_status": result["switchyard_status"]})
+    arms = {name: {**summarize(rows, []), "warm_holds": holds[name], "warm_cache_latched": holds[name] > 0}
+            for name, rows in arm_rows.items()}
+    return {"suite": "effort-warm", "spec_chars": len(spec), "blocks": blocks, "arms": arms,
+            "abba": nab.summarize_abba(blocks)}
+
+
+RUNNERS = {"projection": suite_projection, "cohort": suite_cohort, "speculative": suite_speculative,
+           "effort-warm": suite_effort}
+PLANNED_TURNS = {"projection": 3 * 4 * 2, "cohort": 2 * 3, "speculative": 2 * 3, "effort-warm": 4 * 4}
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Hermetic Phase 4 whole-turn A/B suites.")
+    parser.add_argument("--suite", choices=(*SUITES, "all"), default="all")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true", help="deterministic offline runner; no network or model calls")
+    mode.add_argument("--live", action="store_true", help="operator-invoked billed model requests and hosted Jev calls")
+    parser.add_argument("--public-synthetic-ack", action="store_true")
+    parser.add_argument("--provider", default="nous", choices=sorted(nab.PROVIDER_CREDENTIALS))
+    parser.add_argument("--model", default="openai/gpt-6.2-sol")
+    parser.add_argument("--reasoning-effort", default="high")
+    parser.add_argument("--max-iterations", type=int, default=6, help="main-agent API iterations per prompt turn")
+    parser.add_argument("--tool-delay-ms", type=int, default=450, help="projection: live github_list_issues delay")
+    parser.add_argument("--spec-sleep-seconds", type=float, default=2.5, help="speculative: live test_calc.py sleep")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    if args.max_iterations < 1 or args.tool_delay_ms < 0 or args.spec_sleep_seconds < 0:
+        parser.error("--max-iterations must be positive and delays non-negative")
+    if args.live and not args.public_synthetic_ack:
+        parser.error("--live requires --public-synthetic-ack")
+    return args
+
+
+def _live_runner(args: argparse.Namespace, turns: int) -> tuple[LiveRunner, dict[str, str]]:
+    native, source = nab._live_runner(argparse.Namespace(
+        provider=args.provider, model=args.model, reasoning_effort=args.reasoning_effort,
+        max_iterations=args.max_iterations, max_turns=turns))
+    from hermes_cli.plugins import get_bundled_plugins_dir
+
+    runner = LiveRunner(model=args.model, provider=args.provider, runtime=native.runtime,
+                        max_api_calls=native.budget.total, reasoning_effort=args.reasoning_effort,
+                        max_iterations=args.max_iterations)
+    default = Path(get_bundled_plugins_dir()) / "delegation" / "default"
+    runner.bundled_delegation = default if (default / "plugin.yaml").is_file() else None
+    return runner, source
+
+
+def main(argv: Sequence[str] | None = None, *, runner=None) -> int:
+    args = parse_args(argv)
+    suites = SUITES if args.suite == "all" else (args.suite,)
+    turns = sum(PLANNED_TURNS[name] for name in suites)
+    try:
+        if args.dry_run:
+            runner = runner or DryRunner(args.reasoning_effort)
+            source = dict.fromkeys({*nab.PROVIDER_CREDENTIALS[args.provider], *nab.JEV_CREDENTIALS},
+                                   "offline-only-placeholder")
+        else:
+            runner, source = _live_runner(args, turns)
+        with tempfile.TemporaryDirectory(prefix="phase4-ab-") as temp:
+            args.work_dir, args.source, args.base_env = Path(temp), source, dict(os.environ)
+            results = {name: RUNNERS[name](runner, args) for name in suites}
+    except (nab.HarnessInvalid, nab.ValidityError) as exc:
+        print(f"phase4_ab: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    synthetic = bool(runner.synthetic)
+    report = {
+        "schema_version": nab.SCHEMA_VERSION, "mode": "synthetic" if synthetic else "live", "synthetic": synthetic,
+        "evidence": "synthetic_pipeline_check" if synthetic else "live_measurement_unreviewed",
+        "provider": args.provider, "model": args.model, "reasoning_effort": args.reasoning_effort,
+        "max_iterations": args.max_iterations, "planned_turns": turns, "results": results,
+        "harness_sha256": nab._sha256(Path(__file__)), "plugin_source_hash": nab.plugin_source_hash(REPO),
+    }
+    if getattr(runner, "budget", None) is not None:
+        report["live_budget"] = runner.budget.as_dict()
+    text = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if args.output:
+        nab.write_report_atomic(args.output, text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
