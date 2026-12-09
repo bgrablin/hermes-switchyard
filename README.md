@@ -2,7 +2,7 @@
 
 Version: 0.6.2
 
-**Switchyard gives [Hermes Agent](https://github.com/NousResearch/hermes-agent) a fast helper model ([Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev)) for small multiple-choice and yes/no decisions, enforces limits you control on your own machine, and keeps a local receipt of every call.**
+**Switchyard gives [Hermes Agent](https://github.com/NousResearch/hermes-agent) a fast helper model ([Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev)) for small multiple-choice and yes/no decisions, enforces limits you control on your own machine, and records local receipts for automatic routing and adaptive-effort decisions.**
 
 During a conversation, an AI agent faces small logistical choices: *Which installed skill fits this task? Does "thanks!" really need maximum thinking effort? Which link on this public documentation page should I click next?* Asking a large frontier model to stop and deliberate over every small routing step wastes tokens and time. Switchyard hands those bounded questions to **Jev** — a fast decision model that answers in a few hundred milliseconds — then checks the answer against local rules before acting.
 
@@ -114,7 +114,7 @@ It prints `"status": "passed"` only after Jev responds.
 
 Assistant replies stay completely clean — Switchyard never tacks `Reasoning: …` footer lines onto Hermes' answers.
 
-Instead, whenever you use Switchyard or opt into adaptive effort / skill routing, you can inspect every decision locally from inside chat or your terminal:
+Instead, when you opt into adaptive reasoning effort or automatic skill routing, you can inspect recorded decisions locally from inside chat or your terminal (explicit decision tools such as `jev_assess` return their result directly and do not write a routing receipt for `hermes switchyard receipt`):
 
 ```text
 /switchyard effort status
@@ -162,7 +162,7 @@ Jev runs on an external service (TypeSafe or OpenRouter). **On a default install
 
 ### Built-in local safeguards (and their honest limits)
 
-- **Smart local skips:** Simple greetings/thanks, unmistakable coding or debugging prompts (tracebacks, unified diffs, multi-file refactors), explicit skill names you mention yourself, and warm `>= 16k`-token prompt-cache holds are decided right on your machine with **zero** Jev calls.
+- **Smart local skips:** Simple greetings/thanks, unmistakable coding or debugging prompts (tracebacks, unified diffs, multi-file refactors), and warm `>= 16k`-token prompt-cache holds are decided right on your machine with **zero** Jev calls. Explicit skill names you mention yourself skip skill routing with no Jev call; adaptive effort can still call Jev for those turns.
 - **Confidentiality banner check:** When Hermes supplies no per-turn egress policy, Switchyard runs a local check first and keeps messages marked `proprietary`, `company/employer/client confidential`, or carrying a standalone `Confidential` banner on your machine. (If Hermes explicitly supplies an allow envelope for the turn, Hermes' policy governs.)
 - **Missing-scrubber fallback:** If an older host lacks Hermes' secret scrubber, skill routing stays local and adaptive effort sends only message *shape* (length buckets and simple flags — zero text).
 - **Local-only helpers:** `consequential_tool_gate`, `repeated_output_compaction`, `retrieved_screen_enabled`, `browser_plan_cache`, `lint-skills`, and `scan-catalog` run strictly on your machine and never call Jev.
@@ -227,7 +227,7 @@ Single-task or >16-task calls, control actions (`list`/`steer`/`stop`/`continue`
 
 ### Speculative verification (experimental opt-in)
 
-Enable this only for a workspace you control with trusted, deterministic test or lint checks. Each recipe declares its exact foreground `terminal` command, equivalent `argv` list, and relative workspace input globs; background runs execute in a private temporary copy of those inputs with a reduced environment (note: they still run under your host user account — the snapshot is not an OS security sandbox):
+Enable this only for a workspace you control with trusted, deterministic test or lint checks. Each recipe declares its exact foreground `terminal` command, equivalent `argv` list, and relative workspace input globs covering **every workspace file the check depends on** (source files, tests, fixtures, and config dependencies) so background snapshots contain all required inputs and cache identity tracks every change; background runs execute in a private temporary copy of those inputs with a reduced environment (note: they still run under your host user account — the snapshot is not an OS security sandbox):
 
 ```yaml
 speculative_verification: true
@@ -239,7 +239,7 @@ speculative_verification_recipes:
     description: Run the workspace unit tests
     command: python -m unittest discover -s tests
     argv: [python, -m, unittest, discover, -s, tests]
-    inputs: ["src/**/*.py", "tests/**/*.py"]
+    inputs: ["src/**/*.py", "tests/**/*.py", "tests/fixtures/**"]
 ```
 
 A foreground `terminal` call reuses a cached background run only when it passes an explicit absolute `workdir` matching `speculative_verification_root`, the command matches the recipe verbatim (ignoring outer whitespace), no non-recipe `terminal` command has dirtied that session's shell state, and every declared input file and execution digest still match. Any cache miss runs through normal Hermes `terminal` dispatch immediately without waiting.
@@ -362,7 +362,7 @@ More diagnostics (including `--browser` startup probes and Windows PowerShell qu
 - **Zero duplicate skill refetches:** `0.0%` refetch rate (`0/48` pre-loaded turns across all five Switchyard routing arms).
 - **Opt-in skill routing (`hosted_detail: descriptions`):** Beat stock Hermes v1.0.0 on the 72-skill `large-72` suite (**−18.4%** main-model API calls, **−11.2%** total tokens vs. `stock@60`, **−10.5%** median wall time, tied recall `17/19`), while staying mixed on aggregate wall time in the 247-skill `coding_context: focus` workspace (`scaled-247`) despite saving a full round-trip on 9 single-skill tasks.
 - **Opt-in adaptive reasoning effort:** Passed all 3 ABBA gates on short `< 16k` sessions (**−9.8%** median wall time, **−47.7%** median reasoning tokens), but failed on `>= 16k` warm-cache sessions (`effort-warm`) where even a single upward `low → high` raise invalidated the ~22K-token provider prompt cache (`−6.14 pp` cache-read ratio, `+26.7%` tokens, `+22.4%` wall time).
-- **Off-critical-path synthetic Phase 4 pilots:** Predictive field projection cut tokens **−59.3%** and median wall time **−38.3%** on ~42 KB GitHub issue listings (`10/10` recall); speculative verification hit `3/3` background caches at its `4.0 s` deadline, cutting `terminal` duration **−99.7%** (`2,796 → 9.0 ms`) and verify-turn median wall time **−47.3%**; and cohort subagent routing cut median join time **−17.4%** across 18 subagents on same-model effort tiers.
+- **Off-critical-path synthetic Phase 4 pilots:** Predictive field projection cut tokens **−59.3%** and median wall time **−38.3%** on ~42 KB GitHub issue listings (`10/10` recall); speculative verification hit `3/3` background caches at its `4.0 s` deadline, cutting `terminal` duration **−99.7%** (`2,796 → 9.0 ms`) and verify-turn median wall time **−47.3%**; and cohort subagent routing cut median wall time **−17.4%** across 18 subagents on same-model effort tiers, while total wall time rose **+15.6%** (driven by upstream retries on one batch).
 - **Single-turn text microbenchmarks (35 live Jev 1.13 calls):** `12/12` single-skill picks (vs. `7/12` lexical), `5/5` multi-skill sets, `3/3` model route recommendations, and `3/3` typed assessments. All automatic and background features remain opt-in (`default: false`) until broader workloads clear default-on promotion. Full tables, caveats, and reproduction commands: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#proven-vs-stock-hermes-v100-live-whole-turn-ab).
 
 ## Learn more
