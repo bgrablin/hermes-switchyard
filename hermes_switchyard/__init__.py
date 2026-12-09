@@ -148,7 +148,7 @@ def _publish_runtime_status(
             "model_route_adapter": _RUNTIME_STATUS.get("model_route_adapter"),
             "reasoning_effort_adapter": _RUNTIME_STATUS.get("reasoning_effort_adapter"),
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
-            "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
+            "predictive_field_projection": _runtime_status_value("predictive_field_projection"),
             "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
             "speculative_verification": _runtime_status_value("speculative_verification"),
             "predictive_skill_staging": _runtime_status_value("predictive_skill_staging"),
@@ -1079,7 +1079,7 @@ def _cli_handler(args):
             "model_route_adapter": _RUNTIME_STATUS.get("model_route_adapter"),
             "reasoning_effort_adapter": _RUNTIME_STATUS.get("reasoning_effort_adapter"),
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
-            "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
+            "predictive_field_projection": _runtime_status_value("predictive_field_projection"),
             "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
             "speculative_verification": _runtime_status_value("speculative_verification"),
             "predictive_skill_staging": _runtime_status_value("predictive_skill_staging"),
@@ -1734,6 +1734,10 @@ def register(ctx):
                     on_unload(projector.service.shutdown)
                 except Exception:  # noqa: BLE001 -- unload callback is optional
                     pass
+        if projector is not None:
+            _LIVE_STATUS_READERS["predictive_field_projection"] = projector.status
+        else:
+            _LIVE_STATUS_READERS.pop("predictive_field_projection", None)
         _RUNTIME_STATUS["predictive_field_projection"] = projector.status() if projector else {"enabled": False}
         if pruning or stuck or projector:
             def transform_result(**kwargs):

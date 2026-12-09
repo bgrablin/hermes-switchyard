@@ -298,6 +298,33 @@ def _text_of(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+def _resolve_tool_call_name(name: str, raw_args: Any) -> str:
+    """Resolve Hermes deferred ``tool_call`` carrier names to their single target tool name."""
+    if name != "tool_call":
+        return name
+    parsed = raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+        except ValueError:
+            return name
+    if isinstance(parsed, dict):
+        calls = parsed.get("calls")
+        if isinstance(calls, str):
+            try:
+                calls = json.loads(calls)
+            except ValueError:
+                calls = None
+        if isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict):
+            target = calls[0].get("name")
+            if isinstance(target, str) and target.strip():
+                return target.strip()
+        target = parsed.get("name")
+        if isinstance(target, str) and target.strip():
+            return target.strip()
+    return name
+
+
 def tool_messages(messages: Sequence[Any]) -> list[list[str]]:
     """``[tool name, content]`` for each tool result across Chat and Responses message shapes."""
     names: dict[str, str] = {}
@@ -305,16 +332,20 @@ def tool_messages(messages: Sequence[Any]) -> list[list[str]]:
         if not isinstance(message, dict):
             continue
         if message.get("type") == "function_call" and message.get("call_id") and message.get("name"):
-            names[str(message["call_id"])] = str(message["name"])
+            names[str(message["call_id"])] = _resolve_tool_call_name(
+                str(message["name"]), message.get("arguments"),
+            )
         for call in message.get("tool_calls") or ():
             if isinstance(call, dict):
                 cid, fn = call.get("id") or call.get("call_id"), call.get("function")
                 name = (fn.get("name") if isinstance(fn, dict) else None) or call.get("name")
+                raw_args = (fn.get("arguments") if isinstance(fn, dict) else None) or call.get("arguments")
             else:
                 cid, fn = getattr(call, "id", None) or getattr(call, "call_id", None), getattr(call, "function", None)
                 name = getattr(fn, "name", None) or getattr(call, "name", None)
+                raw_args = getattr(fn, "arguments", None) or getattr(call, "arguments", None)
             if cid and name:
-                names[str(cid)] = str(name)
+                names[str(cid)] = _resolve_tool_call_name(str(name), raw_args)
     out: list[list[str]] = []
     for m in messages:
         if not isinstance(m, dict):

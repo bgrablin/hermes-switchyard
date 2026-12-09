@@ -288,18 +288,28 @@ class PredictiveProjector:
         self._eligible_turns: OrderedDict[tuple[str, ...], int] = OrderedDict()
         # scope -> (turn, call hashes projected this turn, call hashes projected the turn before).
         self._projected: OrderedDict[tuple[str, ...], tuple[str, dict[str, None], dict[str, None]]] = OrderedDict()
+        self._counts = dict.fromkeys((
+            "eligible_calls", "hits", "misses", "saved_bytes", "jev_calls", "jev_errors", "archives_written",
+        ), 0)
+
+    def _count(self, key: str, delta: int = 1) -> None:
+        with self._lock:
+            self._counts[key] += delta
 
     @staticmethod
     def _scope(session_id: Any, task_id: Any) -> tuple[str, ...] | None:
         return OutputCompactionGuard._scope(session_id, task_id)
 
     def status(self) -> dict[str, Any]:
+        with self._lock:
+            counts = dict(self._counts)
         return {
-            "enabled": True,
+            "enabled": bool(self.enabled()),
             "hooks": ["pre_llm_call", "on_tool_start", "transform_tool_result"],
             "schemas": sorted(SCHEMAS),
             "omit_threshold": self.omit_threshold,
             "min_bytes": self.min_bytes,
+            **counts,
         }
 
     def capture_intent(self, session_id: Any = "", task_id: Any = None, user_message: Any = "", **_: Any) -> None:
@@ -379,6 +389,7 @@ class PredictiveProjector:
                     self._calls.move_to_end((*scope, turn_key, tool_call_id))
                     while len(self._calls) > MAX_TRACKED_CALLS:
                         self._calls.popitem(last=False)
+                self._counts["eligible_calls"] += 1
             if intent is not None:
                 self._submit(scope, intent, version)
         except Exception:  # noqa: BLE001 -- an observer must never affect the tool
@@ -392,8 +403,12 @@ class PredictiveProjector:
         try:
             if not self.enabled():
                 return {} if version == PREWARM else []
+            self._count("jev_calls")
             with request_budget_scope(client, max_requests=1, deadline_seconds=self.deadline_seconds):
                 response = client.decide(state, QUESTIONS[version], public_or_sanitized_data_ack=True)
+        except Exception:
+            self._count("jev_errors")
+            raise
         finally:
             client.close()
         answers = response.get("answers")
@@ -471,6 +486,7 @@ class PredictiveProjector:
             return None
         policy = self._policy(scope, intent_hash, version)
         if policy is None:
+            self._count("misses")
             return None
         data = json.loads(result, object_pairs_hook=_unique_object)
         if isinstance(data, dict) and (
@@ -532,6 +548,10 @@ class PredictiveProjector:
         if saved_bytes < MIN_SAVED_BYTES or not self._archive(archive_path, result):
             return None
         self._seen(scope, turn_key, call_hash, record=True)
+        with self._lock:
+            self._counts["hits"] += 1
+            self._counts["saved_bytes"] += saved_bytes
+            self._counts["archives_written"] += 1
         return text
 
     def _prepare_archive_path(self, artifact_id: str) -> Path | None:

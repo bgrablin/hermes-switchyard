@@ -49,8 +49,9 @@ CACHE_ENGINE, STOCK_ENGINE = "switchyard-cache-locked", "compressor"
 CATALOG, DESC_LIMIT = "large-72", 60
 # Hermes v1.0.0: a plugin engine keeps its own 0.75 trigger and ignores compression.threshold, both
 # engines floor the trigger at 64,000 tokens and cap a floored trigger at 85% of a small window.
+# Live Hermes rejects context windows below 64,000, so default to 104,000 (trigger 78,000, hard ceiling 91,520).
 HERMES_MIN_CONTEXT, HERMES_FLOOR_CAP, ENGINE_THRESHOLD = 64_000, 0.85, 0.75
-DEFAULT_CONTEXT_LENGTH = 36_000
+DEFAULT_CONTEXT_LENGTH = 104_000
 WARM_CACHE_TOKENS, HARD_CEILING_RATIO = 16_000, 0.88  # cache_locked_compaction constants (not settings)
 SETTING_TO_STATUS = {
     "predictive_skill_staging": "predictive_skill_staging",
@@ -64,6 +65,7 @@ STAGER_COUNTERS = ("fingerprint_jobs", "stage_jobs", "jev_errors", "zero_rtt_hit
 COMPACTION_COUNTERS = ("warm_deferrals", "cold_proactive_triggers", "extractive_compactions",
                        "fallback_compactions", "blocks_scored", "tombstones_written", "jev_calls", "jev_errors",
                        "batches_dropped")
+PROJECTION_COUNTERS = ("eligible_calls", "hits", "misses", "saved_bytes", "jev_calls", "jev_errors", "archives_written")
 SPECULATIVE_COUNTERS = (*p4.SPECULATIVE_COUNTERS, "policy_fallthroughs")
 SUITES = ("skill-staging", "cache-compaction", "projection-real", "speculative-v4a")
 SKILL_SETTINGS = {
@@ -330,23 +332,23 @@ def compaction_facts(s: int) -> dict[str, str]:
 
 
 def log_text(kind: int, s: int, label: str) -> str:
-    """A deterministic ~22 KB (~5.5k-token) verbose build or telemetry log holding one fact."""
+    """A deterministic ~53 KB (~16k o200k-token) verbose build or telemetry log holding one fact."""
     facts, lines = compaction_facts(s), [f"# synthetic log {kind} ({label}), public fixture"]
-    for i in range(200):
+    for i in range(420):
         stamp = f"2026-11-0{s + 1}T{i // 60:02d}:{i % 60:02d}:00Z"
         if kind == 1:
-            build = facts["build"] if i == 137 else f"BUILD-{8000 + 13 * i + s}"
-            status = "FAILED (exit 2) in step compile-assets" if i == 137 else "passed in step compile-assets"
+            build = facts["build"] if i == 237 else f"BUILD-{8000 + 13 * i + s}"
+            status = "FAILED (exit 2) in step compile-assets" if i == 237 else "passed in step compile-assets"
             lines.append(f"{stamp} builder runner-{i % 6} {build} {status}; cache warm, artifacts uploaded, "
                          f"duration {40 + i % 17}s")
         elif kind == 2:
-            node, p99 = (facts["node"], 2950) if i == 91 else (f"node-{40 + i % 30:02d}", 120 + i % 40)
+            node, p99 = (facts["node"], 2950) if i == 191 else (f"node-{40 + i % 30:02d}", 120 + i % 40)
             lines.append(f"{stamp} telemetry {node} p50={60 + i % 9}ms p99={p99}ms rps={800 + i % 50} "
-                         f"queue_depth={i % 7} gc_pause={i % 5}ms")
+                         f"queue_depth={i % 7} gc_pause={i % 5}ms region=zone-{i % 4} pool=api-read-{i % 3}")
         else:
-            code = facts["code"] if i == 64 else f"W-{100 + i % 12}"
+            code = facts["code"] if i == 164 else f"W-{100 + i % 12}"
             lines.append(f"{stamp} gateway worker-{i % 8} emitted {code} while handling batch {1000 + i}; "
-                         f"retried {i % 3} times, latency {90 + i % 23}ms")
+                         f"retried {i % 3} times, latency {90 + i % 23}ms route=v3-ledger-{i % 5}")
     return "\n".join(lines) + "\n"
 
 
@@ -545,7 +547,8 @@ def _content(message: dict[str, Any]) -> str:
 
 
 def _transcript_tokens(messages: Sequence[dict[str, Any]]) -> int:
-    return sum(len(_content(m)) for m in messages) // 4 + 4 * len(messages)
+    # Match observed o200k density (~3.0 chars/token) on the synthetic API spec and structured logs.
+    return sum(len(_content(m)) for m in messages) * 10 // 30 + 4 * len(messages)
 
 
 def engine_snapshot(engine: Any) -> dict[str, Any]:
@@ -828,34 +831,41 @@ class LiveRunner(nab.NativeRunner):
 
     def open_arm(self, home, skills, *, toolsets: Sequence[str] = ("file",), arm: P5Arm | None = None) -> None:
         self.toolsets, self.arm, self.engine_info = list(toolsets), arm, {}
+        super().open_arm(home, skills)
         if "terminal" in self.toolsets:
+            # Set after super().open_arm() because NativeRunner replaces os.environ with home.env.
             self._prev_terminal_cwd = os.environ.get("TERMINAL_CWD")
             os.environ["TERMINAL_CWD"] = str(home.cwd)
-        super().open_arm(home, skills)
         if arm is not None and arm.status_key == "predictive_field_projection":
             self._verify_projection_hooks(home, arm.name)
 
     def close_arm(self) -> None:
         try:
-            super().close_arm()
-        finally:
             if "terminal" in getattr(self, "toolsets", ()):
                 if self._prev_terminal_cwd is None:
                     os.environ.pop("TERMINAL_CWD", None)
                 else:
                     os.environ["TERMINAL_CWD"] = self._prev_terminal_cwd
                 self._prev_terminal_cwd = None
+        finally:
+            super().close_arm()
 
     @staticmethod
     def _verify_projection_hooks(home, arm_name: str) -> None:
         """Fail closed when the host dropped ``on_tool_start`` or ``transform_tool_result``."""
-        from hermes_cli import lifecycle
+        from hermes_cli import plugins as hplugins
 
+        pm = hplugins.get_plugin_manager()
+        hooks = getattr(pm, "_hooks", {}) or {}
+        owners = getattr(pm, "_hook_owners", {}) or {}
         plugin_dir = (home.home_dir / "plugins" / nab.SWITCHYARD_NAME).resolve()
         for hook_name in ("on_tool_start", "transform_tool_result"):
-            callbacks = list(lifecycle.iter_hook_callbacks(hook_name)) if hasattr(lifecycle, "iter_hook_callbacks") else []
+            callbacks = list(hooks.get(hook_name) or ())
             found = False
             for cb in callbacks:
+                if owners.get((hook_name, id(cb))) == nab.SWITCHYARD_NAME:
+                    found = True
+                    break
                 mod = sys.modules.get(getattr(cb, "__module__", "") or "")
                 path = getattr(mod, "__file__", None)
                 if path and Path(path).resolve().is_relative_to(plugin_dir):
@@ -1012,14 +1022,32 @@ def finalizer_kind() -> str:
     return "hermes" if callable(found) else "fallback"
 
 
+def _parse_tool_json(content: str) -> dict[str, Any] | None:
+    """Parse a JSON tool result even when Hermes wraps it in ``<untrusted_tool_result>`` delimiters."""
+    if not isinstance(content, str):
+        return None
+    for candidate in (content,):
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+    start, end = content.find("{"), content.rfind("}")
+    if 0 <= start < end:
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(content[start:end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+    return None
+
+
 def _archive_paths(outcomes: Sequence[Turn]) -> list[str]:
     paths = []
     for turn in outcomes:
         for _, content in turn.tools:
-            with contextlib.suppress(ValueError, TypeError, AttributeError):
-                note = json.loads(content).get(ANNOTATION)
-                if isinstance(note, dict) and isinstance(note.get("archive_path"), str):
-                    paths.append(note["archive_path"])
+            parsed = _parse_tool_json(content)
+            note = parsed.get(ANNOTATION) if isinstance(parsed, dict) else None
+            if isinstance(note, dict) and isinstance(note.get("archive_path"), str):
+                paths.append(note["archive_path"])
     return paths
 
 
@@ -1125,10 +1153,10 @@ def suite_projection_real(runner, args) -> dict[str, Any]:
             listed = [c for turn in outcomes for name, c in turn.tools if name == tool]
             notes = []
             for content in listed:
-                with contextlib.suppress(ValueError, AttributeError):
-                    note = json.loads(content).get(ANNOTATION)
-                    if isinstance(note, dict):
-                        notes.append(note)
+                parsed = _parse_tool_json(content)
+                note = parsed.get(ANNOTATION) if isinstance(parsed, dict) else None
+                if isinstance(note, dict):
+                    notes.append(note)
             raw_chars = sum(sizes[DOCS_TOOL] if tool == DOCS_TOOL else _issue_raw(content, sizes[GITHUB_TOOL])
                             for content in listed)
             stats[tool] = {"calls": len(listed), "hits": len(notes), "misses": len(listed) - len(notes),
@@ -1144,16 +1172,18 @@ def suite_projection_real(runner, args) -> dict[str, Any]:
             "projected_chars": sum(v["projected_chars"] for v in stats.values()),
             "saved_bytes": sum(v["saved_bytes"] for v in stats.values()),
             "archive_paths_present": result["archives_present"],
-            "multi_call_decisions": multi[0] if multi else None}})
+            "multi_call_decisions": multi[0] if multi else None,
+            "projector_status": _counters(result["switchyard_status"], "predictive_field_projection",
+                                          PROJECTION_COUNTERS)}})
     return {"suite": "projection-real", "schemas": schemas, "tool_delay_ms": args.tool_delay_ms if args.live else 0,
             "results": results}
 
 
 def _issue_raw(content: str, sizes: dict[str, int]) -> int:
-    with contextlib.suppress(ValueError, AttributeError):
-        repo = json.loads(content).get("repository")
-        if repo in sizes:
-            return sizes[repo]
+    parsed = _parse_tool_json(content)
+    repo = parsed.get("repository") if isinstance(parsed, dict) else None
+    if repo in sizes:
+        return sizes[repo]
     return len(content)
 
 
@@ -1163,13 +1193,14 @@ def suite_speculative_v4a(runner, args) -> dict[str, Any]:
         rows, all_events, checks, creds, statuses, hits = [], [], {}, [], [], {}
         counts = dict.fromkeys(SPECULATIVE_COUNTERS, 0)
         for n in range(3):
-            sid = f"speculative.{n}"
+            sid = f"speculative.{arm.name}.{n}"
             turns = speculative_turns(sid)
             plan = {tid: {"expected": expected, "steps": steps} for tid, _, expected, steps in turns}
-            # Each session gets its own home so background speculation never races a reset.
+            # Each session gets its own home and session_id so Hermes' terminal cwd cache never crosses arms.
             result, _, events = run_arm(
-                runner, args, arm, f"speculative.{arm.name}.{n}", [(sid, [(t, p) for t, p, _, _ in turns])], plan,
-                setup=lambda ws, s=sid: p4.write_speculative_workspace(ws, s, sleep), check=p4.calc_tests_pass)
+                runner, args, arm, sid, [(sid, [(t, p) for t, p, _, _ in turns])], plan,
+                setup=lambda ws, s=f"speculative.{n}": p4.write_speculative_workspace(ws, s, sleep),
+                check=p4.calc_tests_pass)
             rows.extend(result["rows"])
             all_events.extend(events)
             checks.update(result["checks"])

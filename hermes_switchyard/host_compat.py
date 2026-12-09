@@ -280,7 +280,7 @@ def terminal_backend_is_local(task_id: Any = None) -> bool:
 
 
 def scope_terminal_cwd() -> tuple[bool, str | None]:
-    """Return ``(ok, expanded_cwd)`` from Hermes' scope-aware ``TERMINAL_CWD``.
+    """Return ``(ok, expanded_cwd)`` from Hermes' session/scope terminal cwd.
 
     Returns ``(False, None)`` under a terminal policy refusal so callers never fall back
     to the launch process's ambient environment or working directory.
@@ -293,6 +293,14 @@ def scope_terminal_cwd() -> tuple[bool, str | None]:
             return False, None
     else:
         raw = os.environ.get("TERMINAL_CWD", "")
+    session_reader = host_attr("agent.runtime_cwd", "scoped_session_cwd")
+    if callable(session_reader):
+        try:
+            scoped = session_reader()
+        except Exception:  # noqa: BLE001 -- drifted seam: fall through to TERMINAL_CWD
+            scoped = ""
+        if isinstance(scoped, str) and scoped.strip() and scoped.strip() not in {".", "auto", "cwd"}:
+            return True, os.path.expanduser(scoped.strip())
     if not isinstance(raw, str):
         return True, None
     stripped = raw.strip()
