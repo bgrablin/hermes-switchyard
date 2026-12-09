@@ -147,7 +147,7 @@ class ToolsetExposureReportTests(unittest.TestCase):
         secret_stub.start()
         self.addCleanup(secret_stub.stop)
         self.hermes = _StandInHermes()
-        self.context = _PluginContext(self.hermes)
+        self.context = _PluginContext(self.hermes, {"computer_use_enabled": True})
         hermes_switchyard.register(self.context)
 
     def report(self, pin=None):
@@ -159,10 +159,34 @@ class ToolsetExposureReportTests(unittest.TestCase):
     def test_registered_tools_match_the_manifest_and_the_documented_toolsets(self):
         self.assertEqual(set(self.context.toolsets), _manifest_tools())
         self.assertEqual(self.context.toolsets, TOOL_TOOLSETS)
-        self.assertEqual(TOOL_TOOLSETS["jev_computer_use"], COMPUTER_USE_TOOLSET)
         for name, toolset in TOOL_TOOLSETS.items():
+            self.assertEqual(toolset, PLUGIN_TOOLSET, name)
+        self.assertEqual(hermes_switchyard.REQUIRED_SESSION_TOOLSETS, (PLUGIN_TOOLSET,))
+
+    def test_computer_use_is_hidden_until_opted_in_and_never_blocks_readiness(self):
+        hermes_switchyard.reset_runtime_status()
+        self.hermes = _StandInHermes()
+        hermes_switchyard.register(_PluginContext(self.hermes))
+        report = self.report(PLUGIN_TOOLSET)
+        state = report["tools"]["jev_computer_use"]
+        self.assertIs(state["registered"], True)
+        self.assertEqual(state["registry_toolset"], PLUGIN_TOOLSET)
+        self.assertIs(state["callable"], False)
+        self.assertEqual(state["reason"], "opt_in_disabled")
+        for name, other in report["tools"].items():
             if name != "jev_computer_use":
-                self.assertEqual(toolset, PLUGIN_TOOLSET, name)
+                self.assertIs(other["callable"], True, name)
+        self.assertEqual(self.status(report), "ready")
+        self.assertEqual(self.status(report, credential=False), "credential_required")
+        # Another tool problem still outranks the opted-out computer use tool.
+        self.assertEqual(self.status(self.report("terminal")), "tools_not_callable")
+
+    def test_a_computer_use_pin_alone_exposes_no_switchyard_tool(self):
+        report = self.report(COMPUTER_USE_TOOLSET)
+        for name, state in report["tools"].items():
+            self.assertIs(state["callable"], False, name)
+            self.assertEqual(state["reason"], "toolset_not_selected", name)
+        self.assertEqual(self.status(report), "tools_not_callable")
 
     def test_selecting_both_toolsets_makes_every_tool_registered_and_callable(self):
         report = self.report(f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}")
@@ -312,27 +336,30 @@ class ToolsetExposureReportTests(unittest.TestCase):
 
 
     def test_a_globally_disabled_toolset_is_not_callable_even_when_it_is_pinned(self):
+        self.hermes.disabled = [PLUGIN_TOOLSET]
+        report = self.report(f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}")
+        for name, state in report["tools"].items():
+            self.assertIs(state["registered"], True, name)
+            self.assertIs(state["callable"], False, name)
+            self.assertEqual(state["reason"], "toolset_disabled", name)
+        self.assertEqual(report["selection"]["disabled_toolsets"], [PLUGIN_TOOLSET])
+        self.assertEqual(self.status(report), "tools_not_callable")
+
+    def test_disabling_hermes_computer_use_toolset_leaves_jev_computer_use_callable(self):
         self.hermes.disabled = [COMPUTER_USE_TOOLSET]
         report = self.report(f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}")
-        state = report["tools"]["jev_computer_use"]
-        self.assertIs(state["registered"], True)
-        self.assertIs(state["callable"], False)
-        self.assertEqual(state["reason"], "toolset_disabled")
-        for name, other in report["tools"].items():
-            if name != "jev_computer_use":
-                self.assertIs(other["callable"], True, name)
-        self.assertEqual(report["selection"]["disabled_toolsets"], [COMPUTER_USE_TOOLSET])
-        self.assertEqual(self.status(report), "tools_not_callable")
+        self.assertTrue(all(state["callable"] is True for state in report["tools"].values()))
+        self.assertEqual(self.status(report), "ready")
 
     def test_suppression_outranks_a_missing_selection(self):
         # Adding the toolset to the pin cannot help while the configured list names it.
         self.hermes.disabled = [PLUGIN_TOOLSET]
         report = self.report("terminal")
         self.assertEqual(report["tools"]["jev_assess"]["reason"], "toolset_disabled")
-        self.assertEqual(report["tools"]["jev_computer_use"]["reason"], "toolset_not_selected")
+        self.assertEqual(report["tools"]["jev_computer_use"]["reason"], "toolset_disabled")
 
     def test_the_default_selection_honors_the_disabled_list_too(self):
-        self.hermes.disabled = [COMPUTER_USE_TOOLSET]
+        self.hermes.disabled = [PLUGIN_TOOLSET]
         state = self.report(None)["tools"]["jev_computer_use"]
         self.assertIs(state["callable"], False)
         self.assertEqual(state["reason"], "toolset_disabled")
@@ -511,17 +538,26 @@ class StatusCommandTests(unittest.TestCase):
             self.assertEqual(state["expected_toolset"], TOOL_TOOLSETS[name], name)
 
     def test_json_status_is_ready_for_the_documented_composition(self):
-        code, output = self.run_status(json_output=True, toolsets=f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}")
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(output)["status"], "ready")
+        for settings in ({}, {"computer_use_enabled": True}):
+            with self.subTest(settings=settings):
+                self.register_with(settings)
+                code, output = self.run_status(json_output=True, toolsets=PLUGIN_TOOLSET)
+                self.assertEqual(code, 0)
+                payload = json.loads(output)
+                self.assertEqual(payload["status"], "ready")
+                self.assertIs(
+                    payload["tool_exposure"]["tools"]["jev_computer_use"]["callable"], bool(settings)
+                )
 
     def test_text_status_names_each_failing_tool_and_its_reason(self):
         code, output = self.run_status(json_output=False, toolsets="terminal")
         self.assertEqual(code, 0)
         self.assertNotIn("Hermes Switchyard: ready", output)
         for name in TOOL_TOOLSETS:
-            self.assertRegex(output, rf"{name}: registered but NOT in the session's callable catalog \(toolset_not_selected\)")
-        self.assertIn(COMPUTER_USE_TOOLSET, output)
+            self.assertRegex(
+                output, rf"{name}: registered but NOT in the session's callable catalog \(toolset_not_selected\)"
+            )
+        self.assertIn("computer_use_enabled", output)
         self.assertIn(PLUGIN_TOOLSET, output)
 
     def test_text_status_keeps_the_credential_hint_alongside_a_tool_problem(self):
@@ -721,8 +757,12 @@ class RealHermesExposureTests(unittest.TestCase):
 
     def run_hermes(self, *, pin=None, catalog_pins=(), catalog_default=False, credential=False,
                    settings=None, extra_config="", shadows=(), command=None, expect_exit=0,
-                   parse_status=True, home=None, retain_home=False, catalog_error=False):
+                   parse_status=True, home=None, retain_home=False, catalog_error=False,
+                   computer_use=True):
         """Run a hermes switchyard command for real and return plugin/Hermes answers.
+
+        ``computer_use`` opts in to ``jev_computer_use`` so every tool can reach the catalog;
+        pass False to check a default install.
 
         When ``retain_home`` is true, the disposable HERMES_HOME is retained until test cleanup and returned as ``.home`` so a follow-up call can pass ``home=`` and reuse it.
         When ``home`` is provided, the existing profile is reused (plugin files not rewritten).
@@ -745,6 +785,7 @@ class RealHermesExposureTests(unittest.TestCase):
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
                 )
                 config = "plugins:\n  enabled:\n    - hermes-switchyard\n"
+                settings = {**({"computer_use_enabled": "true"} if computer_use else {}), **(settings or {})}
                 if settings:
                     config += "  entries:\n    hermes-switchyard:\n      settings:\n"
                     config += "".join(f"        {key}: {value}\n" for key, value in settings.items())
@@ -842,6 +883,18 @@ class RealHermesExposureTests(unittest.TestCase):
             self.assertEqual(state["registry_toolset"], toolset, name)
         self.assertEqual(set(outcome.registry), _manifest_tools())
 
+    def test_a_default_install_hides_jev_computer_use_and_is_ready(self):
+        outcome = self.run_hermes(pin=PLUGIN_TOOLSET, catalog_pins=(PLUGIN_TOOLSET,), credential=True,
+                                  computer_use=False)
+        catalog = set(outcome.catalogs[PLUGIN_TOOLSET]["tools"])
+        self.assert_status_agrees_with_hermes(outcome.status, catalog)
+        self.assertNotIn("jev_computer_use", catalog)
+        self.assertEqual(outcome.registry["jev_computer_use"], {"toolset": PLUGIN_TOOLSET})
+        state = outcome.status["tool_exposure"]["tools"]["jev_computer_use"]
+        self.assertIs(state["registered"], True)
+        self.assertEqual(state["reason"], "opt_in_disabled")
+        self.assertEqual(outcome.status["status"], "ready")
+
     def test_check_exit_codes_propagate_through_the_native_cli(self):
         pin = f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}"
         cases = (
@@ -865,7 +918,6 @@ class RealHermesExposureTests(unittest.TestCase):
     def test_explicit_toolset_pins_match_hermes_own_catalog(self):
         pins = (
             "terminal",
-            COMPUTER_USE_TOOLSET,
             PLUGIN_TOOLSET,
             f"{COMPUTER_USE_TOOLSET},terminal",
             f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}",
@@ -906,10 +958,10 @@ class RealHermesExposureTests(unittest.TestCase):
         self.assertEqual(selection["enabled_toolsets"], outcome.catalogs["default"]["toolsets"])
         self.assert_status_agrees_with_hermes(outcome.status, set(outcome.catalogs["default"]["tools"]))
 
-    def test_a_saved_toolset_list_that_declined_computer_use_is_reported(self):
+    def test_a_saved_toolset_list_that_declined_the_plugin_toolset_is_reported(self):
         offered = "browser, clarify, code_execution, computer_use, connections, cronjob, delegation, file, " \
                   "image_gen, memory, session_search, skills, terminal, todo, tts, vision, web"
-        saved = offered.replace("computer_use, ", "").replace(", image_gen", ", hermes_switchyard, image_gen")
+        saved = offered
         extra = (
             f"platform_toolsets:\n  cli: [{saved}]\n"
             f"known_builtin_toolsets:\n  cli: [{offered}]\n"
@@ -918,12 +970,13 @@ class RealHermesExposureTests(unittest.TestCase):
         outcome = self.run_hermes(catalog_default=True, credential=True, extra_config=extra)
         catalog = set(outcome.catalogs["default"]["tools"])
         self.assert_status_agrees_with_hermes(outcome.status, catalog)
-        if "jev_computer_use" in catalog:
-            self.skipTest("this Hermes build keeps computer_use enabled for a saved list that declined it")
+        if catalog & set(TOOL_TOOLSETS):
+            self.skipTest("this Hermes build keeps hermes_switchyard enabled for a saved list that declined it")
         tools = outcome.status["tool_exposure"]["tools"]
-        self.assertIs(tools["jev_computer_use"]["registered"], True)
-        self.assertIs(tools["jev_computer_use"]["callable"], False)
-        self.assertEqual(tools["jev_computer_use"]["reason"], "toolset_not_selected")
+        for name in TOOL_TOOLSETS:
+            self.assertIs(tools[name]["registered"], True, name)
+            self.assertIs(tools[name]["callable"], False, name)
+            self.assertEqual(tools[name]["reason"], "toolset_not_selected", name)
         self.assertEqual(outcome.status["status"], "tools_not_callable")
 
     def test_a_registration_another_owner_already_holds_is_a_registration_failure(self):
@@ -943,7 +996,7 @@ class RealHermesExposureTests(unittest.TestCase):
         outcome = self.run_hermes(pin=pin, catalog_pins=(pin,), credential=True, settings={"jev_provider": "not-a-provider"})
         catalog = set(outcome.catalogs[pin]["tools"])
         self.assert_status_agrees_with_hermes(outcome.status, catalog)
-        decision_tools = [name for name, toolset in TOOL_TOOLSETS.items() if toolset == PLUGIN_TOOLSET]
+        decision_tools = [name for name in TOOL_TOOLSETS if name != "jev_computer_use"]
         if catalog & set(decision_tools):
             self.skipTest("the invalid provider setting did not hide the decision tools in this Hermes build")
         tools = outcome.status["tool_exposure"]["tools"]
@@ -962,24 +1015,22 @@ class RealHermesExposureTests(unittest.TestCase):
 
 
     def test_a_globally_disabled_toolset_is_not_reported_callable_even_when_pinned(self):
-        pin = f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}"
-        extra = f"agent:\n  disabled_toolsets: [{COMPUTER_USE_TOOLSET}]\n"
+        pin = f"terminal,{PLUGIN_TOOLSET}"
+        extra = f"agent:\n  disabled_toolsets: [{PLUGIN_TOOLSET}]\n"
         outcome = self.run_hermes(pin=pin, catalog_pins=(pin,), credential=True, extra_config=extra)
-        self.assertEqual(outcome.disabled, [COMPUTER_USE_TOOLSET], "Hermes did not read the configured suppression list")
+        self.assertEqual(outcome.disabled, [PLUGIN_TOOLSET], "Hermes did not read the configured suppression list")
         catalog = set(outcome.catalogs[pin]["tools"])
         self.assert_status_agrees_with_hermes(outcome.status, catalog)
-        if "jev_computer_use" in catalog:
+        if catalog & set(TOOL_TOOLSETS):
             self.skipTest("this Hermes build does not subtract agent.disabled_toolsets from a pinned selection")
         exposure = outcome.status["tool_exposure"]
-        self.assertEqual(exposure["selection"]["disabled_toolsets"], [COMPUTER_USE_TOOLSET])
-        state = exposure["tools"]["jev_computer_use"]
-        self.assertIs(state["registered"], True)
-        self.assertIs(state["callable"], False)
-        self.assertEqual(state["reason"], "toolset_disabled")
+        self.assertEqual(exposure["selection"]["disabled_toolsets"], [PLUGIN_TOOLSET])
+        for name in TOOL_TOOLSETS:
+            state = exposure["tools"][name]
+            self.assertIs(state["registered"], True, name)
+            self.assertIs(state["callable"], False, name)
+            self.assertEqual(state["reason"], "toolset_disabled", name)
         self.assertEqual(outcome.status["status"], "tools_not_callable")
-        for name, toolset in TOOL_TOOLSETS.items():
-            if toolset == PLUGIN_TOOLSET:
-                self.assertIs(exposure["tools"][name]["callable"], True, name)
 
     def test_readiness_follows_the_key_of_the_provider_the_configured_route_uses(self):
         pin = f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}"
@@ -1007,12 +1058,10 @@ class RealHermesExposureTests(unittest.TestCase):
         self.assertIsInstance(ensure.payload, dict)
         self.assertTrue(ensure.payload.get("ok"), ensure.payload)
         cli = (ensure.platform_toolsets or {}).get("cli") or []
-        self.assertIn(COMPUTER_USE_TOOLSET, cli)
         self.assertIn(PLUGIN_TOOLSET, cli)
         # Seeded composite must keep ordinary CLI capabilities, not only the two required names.
         self.assertGreaterEqual(len(cli), 3, cli)
         default = ensure.catalogs["default"]["toolsets"]
-        self.assertIn(COMPUTER_USE_TOOLSET, default)
         self.assertIn(PLUGIN_TOOLSET, default)
         # Reuse the same profile so status observes the persisted composition.
         status = self.run_hermes(
@@ -1035,9 +1084,9 @@ class ToolsetCompositionTests(unittest.TestCase):
         info = hermes_switchyard._toolset_composition()
         self.assertEqual(
             info["required_for_full_surface"],
-            [COMPUTER_USE_TOOLSET, PLUGIN_TOOLSET],
+            [PLUGIN_TOOLSET],
         )
-        self.assertEqual(info["jev_computer_use_requires"], [COMPUTER_USE_TOOLSET])
+        self.assertEqual(info["jev_computer_use_requires"], [PLUGIN_TOOLSET])
         self.assertEqual(info["decision_tools_require"], [PLUGIN_TOOLSET])
         self.assertIn("Plugin Doctor", info["plugin_doctor"])
         self.assertIn("callable exposure", info["plugin_doctor"])
@@ -1061,10 +1110,10 @@ class ToolsetCompositionTests(unittest.TestCase):
         ):
             result = hermes_switchyard.ensure_platform_toolsets()
         self.assertTrue(result["ok"])
-        self.assertEqual(sorted(result["added"]), ["cli:computer_use", "cli:hermes_switchyard"])
+        self.assertEqual(sorted(result["added"]), ["cli:hermes_switchyard"])
         self.assertEqual(
             holder["config"]["platform_toolsets"]["cli"],
-            ["terminal", "browser", "computer_use", "hermes_switchyard"],
+            ["terminal", "browser", "hermes_switchyard"],
         )
         with mock.patch.dict(
             "sys.modules",
@@ -1075,7 +1124,7 @@ class ToolsetCompositionTests(unittest.TestCase):
         self.assertEqual(again["added"], [])
         self.assertEqual(
             holder["config"]["platform_toolsets"]["cli"],
-            ["terminal", "browser", "computer_use", "hermes_switchyard"],
+            ["terminal", "browser", "hermes_switchyard"],
         )
 
     def test_ensure_seeds_platform_default_when_cli_key_absent(self):
@@ -1105,14 +1154,14 @@ class ToolsetCompositionTests(unittest.TestCase):
         self.assertEqual(result["seeded_platforms"], ["cli"])
         self.assertEqual(
             holder["config"]["platform_toolsets"]["cli"],
-            ["terminal", "file", "web", "computer_use", "hermes_switchyard"],
+            ["terminal", "file", "web", "hermes_switchyard"],
         )
 
 
     def test_ensure_seed_probe_ignores_disabled_toolsets(self):
         holder = {
             "config": {
-                "agent": {"disabled_toolsets": ["web", "computer_use"]},
+                "agent": {"disabled_toolsets": ["web", "hermes_switchyard"]},
             }
         }
         probed = {}
@@ -1145,10 +1194,10 @@ class ToolsetCompositionTests(unittest.TestCase):
         self.assertIsNone(probed.get("disabled"))
         self.assertEqual(
             holder["config"]["platform_toolsets"]["cli"],
-            ["terminal", "file", "web", "computer_use", "hermes_switchyard"],
+            ["terminal", "file", "web", "hermes_switchyard"],
         )
         self.assertEqual(holder["config"]["agent"]["disabled_toolsets"], ["web"])
-        self.assertEqual(result["cleared_suppressions"], ["computer_use"])
+        self.assertEqual(result["cleared_suppressions"], ["hermes_switchyard"])
 
 
     def test_ensure_fails_when_broad_suppression_remains(self):
@@ -1172,7 +1221,7 @@ class ToolsetCompositionTests(unittest.TestCase):
             result = hermes_switchyard.ensure_platform_toolsets()
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason"], "required_toolsets_suppressed")
-        self.assertEqual(result["suppressed_required_toolsets"], ["computer_use", "hermes_switchyard"])
+        self.assertEqual(result["suppressed_required_toolsets"], ["hermes_switchyard"])
         self.assertEqual(result["suppression_entries"], ["all"])
         self.assertEqual(result["detail"], "disabled_by:all")
         fake_config.save_config.assert_not_called()
@@ -1274,19 +1323,21 @@ class ToolsetCompositionTests(unittest.TestCase):
         self.assertEqual(result["focus_override"]["source"], "coding_posture")
         self.assertIn("focus", result["focus_override"]["note"].lower())
 
-    def test_computer_use_pin_exposes_jev_computer_use_without_decision_tools(self):
-        hermes_switchyard.reset_runtime_status()
-        hermes = _StandInHermes()
-        ctx = _PluginContext(hermes)
-        with mock.patch.object(hermes_switchyard, "_secret", return_value=""):
-            hermes_switchyard.register(ctx)
-        report = hermes_switchyard._tool_exposure_report(
-            COMPUTER_USE_TOOLSET, seams=hermes.seams()
-        )
-        self.assertIs(report["tools"]["jev_computer_use"]["registered"], True)
-        self.assertIs(report["tools"]["jev_computer_use"]["callable"], True)
-        self.assertIs(report["tools"]["jev_assess"]["callable"], False)
-        self.assertEqual(report["tools"]["jev_assess"]["reason"], "toolset_not_selected")
+    def test_plugin_pin_exposes_jev_computer_use_only_when_opted_in(self):
+        for enabled in (False, True):
+            with self.subTest(computer_use_enabled=enabled):
+                hermes_switchyard.reset_runtime_status()
+                hermes = _StandInHermes()
+                ctx = _PluginContext(hermes, {"computer_use_enabled": enabled})
+                with mock.patch.object(hermes_switchyard, "_secret", return_value=""):
+                    hermes_switchyard.register(ctx)
+                report = hermes_switchyard._tool_exposure_report(PLUGIN_TOOLSET, seams=hermes.seams())
+                state = report["tools"]["jev_computer_use"]
+                self.assertIs(state["registered"], True)
+                self.assertIs(state["callable"], enabled)
+                self.assertEqual(state["reason"], None if enabled else "opt_in_disabled")
+                self.assertIs(report["tools"]["jev_assess"]["callable"], True)
+                hermes_switchyard.reset_runtime_status()
 
     def test_ensure_toolsets_json_failure_returns_nonzero(self):
         args = SimpleNamespace(switchyard_command="ensure-toolsets", json_output=True)

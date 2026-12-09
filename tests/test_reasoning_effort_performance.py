@@ -270,7 +270,7 @@ class PooledClientTests(unittest.TestCase):
         with mock.patch.object(
             adapter, "probe_llm_request_middleware_seam", return_value={"available": True, "can_apply": True}
         ):
-            receipt = adapter.register_reasoning_effort_adapter(context, client_factory=TextJev)
+            receipt = adapter.register_reasoning_effort_adapter(context, enabled=True, client_factory=TextJev)
         controller = adapter.register_reasoning_effort_adapter.last_controller
         self.assertTrue(receipt["client_pool_close_registered"])
         self.assertEqual(context.unload, [controller.close])

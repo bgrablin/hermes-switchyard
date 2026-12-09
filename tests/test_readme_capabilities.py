@@ -23,6 +23,7 @@ PLUGIN_MANIFEST = ROOT / "plugin.yaml"
 
 # Small counts only. A count outside this map fails the test instead of guessing.
 _NUMBER_WORDS = {
+    0: "zero",
     1: "one",
     2: "two",
     3: "three",
@@ -143,8 +144,8 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
         decision = _NUMBER_WORDS[
             sum(
                 1
-                for toolset in TOOL_TOOLSETS.values()
-                if toolset == "hermes_switchyard"
+                for name, toolset in TOOL_TOOLSETS.items()
+                if toolset == "hermes_switchyard" and name != "jev_computer_use"
             )
         ]
         hooks = _manifest_list("provides_hooks")
@@ -181,9 +182,14 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
     def test_enabled_registration_matches_the_manifest_in_both_directions(self):
         # Hermes `plugins validate` fails when registration adds a hook that
         # plugin.yaml does not declare. A source text search cannot see that, so
-        # run the real register() with the default install settings.
+        # run the real register() with every opt-in hook feature enabled.
         context = _RecordingContext(
-            {"consequential_tool_gate", "repeated_output_compaction"}
+            {
+                "adaptive_reasoning_effort",
+                "automatic_skill_recommendation",
+                "consequential_tool_gate",
+                "repeated_output_compaction",
+            }
         )
         with tempfile.TemporaryDirectory(prefix="switchyard-manifest-home-") as home:
             with mock.patch.dict(os.environ, {"HERMES_HOME": home}):
@@ -251,7 +257,7 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
         )
 
     def test_settings_text_discloses_adaptive_effort_message_egress(self):
-        # Default-on adaptive effort sends bounded clean current-message text to
+        # Opt-in adaptive effort sends bounded clean current-message text to
         # Jev. The settings UI text must say so and name the opt-out, and the
         # stated bound must be the real bound.
         limit = f"{MAX_TASK_CHARS:,}"
@@ -273,6 +279,7 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
             )
             self.assertIn("Set false", text, f"{name} does not name its opt-out")
         self.assertIn("privacy opt-out", effort)
+        self.assertIn("Opt-in (default off)", effort)
         self.assertIn("adaptive effort", ack)
 
     def test_declared_hooks_and_middleware_are_registered_in_the_source(self):

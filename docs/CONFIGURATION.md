@@ -1,6 +1,6 @@
 # Configuration reference
 
-Every Switchyard setting, grouped by feature, with its default and what it does in plain language. The defaults are good for most people. You only need this page when you want to change something.
+Every Switchyard setting, grouped by feature, with its default and what it does in plain language. Clean installs keep background hooks, `llm_request` middleware, and `jev_computer_use` off so nothing adds latency or invalidates prompt caches unless you opt in.
 
 ## How to change a setting
 
@@ -28,12 +28,12 @@ An empty string (`""`) or empty list (`[]`) means "nothing configured." The defa
 
 | I want to… | Setting | Value |
 | --- | --- | --- |
-| Keep automatic skill routing on my machine | `automatic_skill_routing_mode` | `local_only` |
-| Get skill suggestions without auto-loading | `automatic_skill_consumer_mode` | `advisory` |
-| Turn automatic skill routing off entirely | `automatic_skill_recommendation` | `false` |
-| Stop sending message text for effort decisions | `adaptive_reasoning_effort` | `false` |
-| Always use my `/reasoning` level (no lowering) | `adaptive_reasoning_effort_mode` | `pinned` |
-| Hide the `Reasoning: …` line under replies | `adaptive_reasoning_effort_receipt_mode` | `off` |
+| Opt into automatic skill routing | `automatic_skill_recommendation` | `true` |
+| Keep opted-in skill routing on my machine | `automatic_skill_routing_mode` | `local_only` |
+| Get opted-in skill suggestions without auto-loading | `automatic_skill_consumer_mode` | `advisory` |
+| Opt into adaptive reasoning effort | `adaptive_reasoning_effort` | `true` |
+| Always use my `/reasoning` level when effort is enabled | `adaptive_reasoning_effort_mode` | `pinned` |
+| Opt into `jev_computer_use` | `computer_use_enabled` | `true` |
 | Use a specific Jev provider | `jev_provider` | `typesafe` or `openrouter` |
 
 ## Provider and connection
@@ -48,27 +48,27 @@ API keys are **not** stored in `config.yaml`. Save `TYPESAFE_API_KEY` or `OPENRO
 
 ## Adaptive reasoning effort
 
-Lets Jev lower your `/reasoning` level on routine turns. Full guide: [ADAPTIVE-REASONING-EFFORT.md](ADAPTIVE-REASONING-EFFORT.md).
+**Opt-in (default off).** Lets Jev lower your `/reasoning` level on routine turns. **Performance warning:** enabling registers `llm_request` middleware on every model call and changing effort across turns can invalidate warm provider prompt caches. Full guide: [ADAPTIVE-REASONING-EFFORT.md](ADAPTIVE-REASONING-EFFORT.md).
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `adaptive_reasoning_effort` | `true` | Master switch. `false` turns the feature off and sends no message text to Jev for it. |
-| `adaptive_reasoning_effort_mode` | `auto` | Starting mode for new sessions. `auto` may lower effort; `pinned` always sends your level. Change the current session with `/switchyard effort auto` or `/switchyard effort pin`. |
+| `adaptive_reasoning_effort` | `false` | Opt-in master switch. When `false` (default), registers no `llm_request` middleware and sends no message text to Jev. |
+| `adaptive_reasoning_effort_mode` | `auto` | Starting mode for new sessions when adaptive effort is enabled. `auto` may lower effort; `pinned` always sends your level. Change the current session with `/switchyard effort auto` or `/switchyard effort pin`. |
 | `adaptive_reasoning_effort_exclude_models` | `["typesafe/jev-router*"]` | Model name patterns (case-insensitive wildcards such as `"typesafe/jev-router*"`, `"*astra*"`) the feature never touches and never calls Jev for. Setting an explicit list (including `[]` to include every model) replaces the default. |
-| `adaptive_reasoning_effort_allow_raise` | `false` | When `true`, effort may go **one** level above your cap while the latest tool call has failed. |
-| `adaptive_reasoning_effort_step_adaptation` | `true` | In long turns, allows a few extra checks after routine read-only tool calls (at most one level below your cap). `false` means one decision per turn. |
-| `adaptive_reasoning_effort_receipt_mode` | `auto` | The `Reasoning: …` line under replies. `auto` shows it when Switchyard decided something, `always` also shows pinned or pass-through turns, and `off` hides it. The legacy values `work` and `on` mean `auto`. |
+| `adaptive_reasoning_effort_allow_raise` | `false` | Opt-in. When `true`, effort may go **one** level above your cap while the latest tool call has failed (changing effort can invalidate warm prompt caches). |
+| `adaptive_reasoning_effort_step_adaptation` | `false` | Opt-in. When `true`, allows extra mid-turn checks after routine read-only tool calls (at most one level below your cap), adding mid-turn Jev calls and potential cache invalidation. `false` (default) makes one decision per turn. |
+| `adaptive_reasoning_effort_receipt_mode` | `auto` | Retained for compatibility (`auto`, `always`, `off`). Switchyard no longer appends `Reasoning: …` lines to replies (`transform_llm_output` is not registered); inspect decisions with `/switchyard effort status` or `summary`. |
 | `adaptive_reasoning_effort_receipt_line` | `true` | Legacy on/off version of the setting above (`true` → `auto`, `false` → `off`). |
 | `adaptive_reasoning_effort_deadline_seconds` | `0.4` | How long to wait for Jev, from 0.1 to 1.5 seconds. On timeout, your level is sent unchanged. |
 | `adaptive_reasoning_effort_default` | `medium` | Deprecated and unused since 0.5.4. |
 
 ## Automatic skill routing: everyday settings
 
-Picks and loads a matching skill at the start of a turn. Full guides: [setup](AUTOMATIC-SETUP.md) and [how it works](AUTOMATIC-INTEGRATION.md).
+**Opt-in (default off).** When enabled, picks and loads a matching skill at the start of a turn. **Performance warning:** adds blocking pre-LLM discovery and Jev network latency before first token on non-light turns. Full guides: [setup](AUTOMATIC-SETUP.md) and [how it works](AUTOMATIC-INTEGRATION.md).
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `automatic_skill_recommendation` | `true` | Master switch for automatic skill routing. |
+| `automatic_skill_recommendation` | `false` | Opt-in master switch for automatic skill routing. When `false` (default), registers no skill-routing hooks and makes no Jev calls. |
 | `automatic_skill_routing_mode` | `hosted_sanitized` | `hosted_sanitized` may ask Jev: after a local privacy scan when Hermes supplies no policy for the turn, or directly (redacted, not re-scanned) when Hermes authorizes the text. `local_only` uses only on-device matching, and `off` disables routing. |
 | `automatic_skill_consumer_mode` | `load` | `load` loads the chosen skill through Hermes' normal loader. `advisory` only adds a suggestion to the context, and never calls Jev. |
 | `automatic_skill_public_or_sanitized_data_ack` | `true` | Your standing agreement that turns sent for hosted routing are public or sanitized. `false` stops hosted routing. This is not a data classifier. |
@@ -86,7 +86,7 @@ You rarely need these. Thresholds are local policy values, not calibrated probab
 | --- | --- | --- |
 | `automatic_skill_jev_mode` | `always` | `always` asks Jev on every eligible turn. `uncertain_only` asks only when local matching is unsure, which saves latency but loses some accuracy. |
 | `automatic_skill_honor_no_skill_gate` | `false` | When `true`, skip Jev in `always` mode when the request shares almost no words with any skill. |
-| `automatic_skill_early_light_bypass_before_discover` | `false` | Run the light-turn check before reading the skill catalog. This saves a little work on greetings. |
+| `automatic_skill_early_light_bypass_before_discover` | `true` | Run the light-turn check before reading the skill catalog, so greetings skip discovery when automatic routing is opted in. |
 | `automatic_skill_local_threshold` | `0.2` | Minimum local word-overlap score for a local pick (0–1). |
 | `automatic_skill_local_margin` | `0.05` | How far the top local pick must beat the runner-up (0–1). |
 | `automatic_skill_cache_seconds` | `30.0` | How long a recommendation is cached in memory (0–300 s). |
@@ -112,10 +112,11 @@ Finds an exact passage in a named file before Hermes' first model call. Off by d
 
 ## Computer use
 
-Settings for `jev_computer_use`. Guide: [DOM-BROWSER-BACKEND.md](DOM-BROWSER-BACKEND.md).
+**Opt-in (default off).** Settings for `jev_computer_use` (under the `hermes_switchyard` toolset). Guide: [DOM-BROWSER-BACKEND.md](DOM-BROWSER-BACKEND.md).
 
 | Key | Default | What it does |
 | --- | --- | --- |
+| `computer_use_enabled` | `false` | Opt-in switch. When `true` (and after starting a fresh session), offers `jev_computer_use` under `hermes_switchyard` and adds its system-prompt guidance. Performance note: adds the tool schema and system-prompt section to every turn while enabled. |
 | `browser_executable` | `""` | Absolute path to a Chromium-family browser. Empty means auto-discover (Chrome, Chromium, Edge, and so on). |
 | `computer_max_steps` | `100` | Maximum actions per computer-use run. A call can ask for fewer. |
 
@@ -157,7 +158,7 @@ All six runtime switches default to `false` and add no listeners when off. Guide
 | Key | Default | What it does |
 | --- | --- | --- |
 | `public_or_sanitized_data_ack` | `true` | Your standing agreement that inputs to Jev tools and adaptive effort are public or sanitized. `false` refuses all Jev tool calls and stops adaptive effort from sending message text. A caller can also refuse a single call. |
-| `defer_switchyard_tool_schemas` | `false` | Experimental. When `true`, hides the six decision-tool descriptions from the main model. They are kept when you explicitly ask for one, when the conversation already used one, or when a tool choice is forced. Automatic features keep working. Leave this off unless you understand the trade-off. |
+| `defer_switchyard_tool_schemas` | `false` | Experimental opt-in. When `true`, registers `llm_request` middleware (Hermes deep-copies requests per middleware) to hide the six decision-tool descriptions on turns that will not use them. Toggling tool schemas mid-session can invalidate provider prompt caches. Leave off unless you understand the trade-off. |
 
 ## Settings that do not exist
 

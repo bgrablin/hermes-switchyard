@@ -63,6 +63,7 @@ def _load_hook(loaded):
         return f"LOADED SKILL: {name}"
 
     hook = build_pre_llm_call_hook(
+        enabled=True,
         configured_candidates=_CANDIDATES,
         routing_mode="local_only",
         consumer_mode="load",
@@ -112,6 +113,7 @@ class ReceiptWriteIsolationTests(unittest.TestCase):
             return f"LOADED SKILL: {name}"
 
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=[
                 {"name": "docker-management", "description": "Manage Docker containers and Compose services."},
                 {"name": "network-printer-operations", "description": "Operate network printers and scanners."},
@@ -334,6 +336,7 @@ class ReceiptWriteIsolationTests(unittest.TestCase):
 
     def test_advisory_hook_reports_persist_failure(self):
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=_CANDIDATES, routing_mode="local_only", consumer_mode="advisory"
         )
         assert hook is not None

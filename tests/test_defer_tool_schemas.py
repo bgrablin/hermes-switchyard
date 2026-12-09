@@ -419,7 +419,7 @@ class ProviderBoundaryTests(unittest.TestCase):
                 self.hook_callbacks = []
 
             def get_config(self, key, default=None):
-                if key == "defer_switchyard_tool_schemas":
+                if key in {"defer_switchyard_tool_schemas", "adaptive_reasoning_effort"}:
                     return True
                 return default
 

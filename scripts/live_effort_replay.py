@@ -272,6 +272,7 @@ def main(argv: list[str] | None = None) -> int:
                 "plugins:\n  enabled: [hermes-switchyard]\n  entries:\n    hermes-switchyard:\n      settings:\n"
                 f"        jev_provider: {args.provider}\n"
                 "        automatic_skill_recommendation: false\n"
+                "        adaptive_reasoning_effort: true\n"
                 "        adaptive_reasoning_effort_allow_raise: false\n"
                 "        adaptive_reasoning_effort_deadline_seconds: 1.5\n", encoding="utf-8")
             bundled = work / "bundled"

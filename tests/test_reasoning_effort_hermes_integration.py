@@ -569,7 +569,8 @@ class InstalledHermesEffortIntegrationTests(unittest.TestCase):
                 shutil.copyfile(source, target)
             (home / "config.yaml").write_text(
                 "plugins:\n  enabled: [hermes-switchyard]\n  entries:\n    hermes-switchyard:\n"
-                "      settings:\n        automatic_skill_recommendation: false\n"
+                "      settings:\n        adaptive_reasoning_effort: true\n"
+                "        automatic_skill_recommendation: false\n"
                 "        jev_provider: openrouter\n", encoding="utf-8",
             )
             bundled = workspace / "bundled"

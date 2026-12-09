@@ -55,6 +55,7 @@ class _IsolatedHome(unittest.TestCase):
     @staticmethod
     def build_hook():
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=CANDIDATES,
             routing_mode="local_only",
             consumer_mode="load",

@@ -199,6 +199,7 @@ class AutomaticRoutingDeadlineTests(unittest.TestCase):
             return _selection_response("docker-management")
 
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=[
                 {"name": "docker-management", "description": "Docker"},
                 {"name": "printer", "description": "Printers"},

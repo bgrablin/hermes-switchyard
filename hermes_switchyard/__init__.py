@@ -64,23 +64,23 @@ _UNREGISTERED_RUNTIME_STATUS = {
 _RUNTIME_STATUS = dict(_UNREGISTERED_RUNTIME_STATUS)
 
 # A session exposes a tool only when the toolset it is registered under is selected for that
-# session. jev_computer_use rides Hermes' computer_use toolset; every other tool lives on the
-# plugin's own toolset. A toolset pin that omits either one drops that group of tools.
+# session. Every tool lives on the plugin's own toolset, so Hermes tool_search can defer
+# jev_computer_use with the decision tools; a direct-surface toolset is never deferred.
+# jev_computer_use dispatches Hermes' computer_use tool through the registry for desktop runs.
 COMPUTER_USE_TOOLSET = "computer_use"
 PLUGIN_TOOLSET = "hermes_switchyard"
 TOOL_TOOLSETS = {
     "jev_assess": PLUGIN_TOOLSET,
-    "jev_computer_use": COMPUTER_USE_TOOLSET,
+    "jev_computer_use": PLUGIN_TOOLSET,
     "jev_skill_select": PLUGIN_TOOLSET,
     "jev_skill_select_many": PLUGIN_TOOLSET,
     "jev_model_route": PLUGIN_TOOLSET,
     "jev_model_route_approved": PLUGIN_TOOLSET,
     "jev_session_search_rerank": PLUGIN_TOOLSET,
 }
-# Sessions that advertise Switchyard computer use need both toolsets selected.
-# Plugin Doctor / plugin-enable only toggles one plugin toolset key
-# (hermes_switchyard); computer_use must also be selected for jev_computer_use.
-REQUIRED_SESSION_TOOLSETS = (COMPUTER_USE_TOOLSET, PLUGIN_TOOLSET)
+# Plugin Doctor / plugin-enable toggles the plugin toolset key (hermes_switchyard), which
+# carries every Switchyard tool, including jev_computer_use when computer_use_enabled is true.
+REQUIRED_SESSION_TOOLSETS = (PLUGIN_TOOLSET,)
 
 # Handlers this process passed to ctx.register_tool, by tool name. Comparing them with the
 # Hermes registry separates "this plugin called register_tool" from "Hermes holds this
@@ -341,7 +341,7 @@ def _toolset_composition() -> dict[str, Any]:
     """Describe required toolset composition and Doctor vs callable boundaries."""
     return {
         "required_for_full_surface": list(REQUIRED_SESSION_TOOLSETS),
-        "jev_computer_use_requires": [COMPUTER_USE_TOOLSET],
+        "jev_computer_use_requires": [PLUGIN_TOOLSET],
         "decision_tools_require": [PLUGIN_TOOLSET],
         "plugin_doctor": (
             "Hermes Plugin Doctor reports discovery, import, and registration only; "
@@ -349,7 +349,7 @@ def _toolset_composition() -> dict[str, Any]:
             "`hermes switchyard status --json` (optionally with --toolsets) for that."
         ),
         "windows_pin_example": (
-            'powershell: hermes -t "computer_use,hermes_switchyard" chat'
+            'powershell: hermes -t "hermes_switchyard" chat'
         ),
         "coding_focus_note": (
             "When agent.coding_context is focus, no-pin CLI sessions use coding_selection "
@@ -875,7 +875,25 @@ def _tool_exposure_report(requested_toolsets: Any = None, *, seams: SimpleNamesp
             tool["callable"] = name in catalog
             if tool["registered"] is True and tool["callable"] is False:
                 tool["reason"] = _exposure_failure_reason(seams, entry, selection, name)
+                if (
+                    name == "jev_computer_use"
+                    and tool["reason"] == "availability_check_failed"
+                    and _computer_use_opted_out()
+                    and sys.platform in {"win32", "darwin", "linux"}
+                ):
+                    tool["reason"] = "opt_in_disabled"
     return report
+
+
+def _computer_use_opted_out() -> bool:
+    """Return True when computer_use_enabled is off, so a hidden jev_computer_use is expected."""
+    reader = _ROUTE_STATUS.get("computer_use_enabled")
+    if reader is None:
+        return False
+    try:
+        return reader() is not True
+    except Exception:  # noqa: BLE001 -- an unreadable setting is reported as a normal exposure failure
+        return False
 
 
 def _effective_provider() -> str | None:
@@ -942,7 +960,7 @@ def _overall_status(
     states = list(exposure["tools"].values())
     if any(state["registered"] is False for state in states):
         return "tools_not_registered"
-    if any(state["callable"] is False for state in states):
+    if any(state["callable"] is False and state["reason"] != "opt_in_disabled" for state in states):
         return "tools_not_callable"
     if not _credential_ready(credential_presence, effective_provider):
         return "credential_required"
@@ -965,6 +983,7 @@ _EXPOSURE_ADVICE = {
         "explicit --toolsets pin; remove it from that list or enable it in `hermes tools`."
     ),
     "availability_check_failed": "its availability check returned false.",
+    "opt_in_disabled": "computer_use_enabled is false (opt-in); set it to true and start a fresh session to offer it.",
     "not_in_catalog": "its toolset is selected and its check passes, but Hermes still left it out.",
 }
 
@@ -1099,7 +1118,7 @@ def _cli_handler(args):
         print(
             "Toolset composition: full surface needs "
             + " + ".join(composition["required_for_full_surface"])
-            + "; jev_computer_use alone needs computer_use."
+            + "; jev_computer_use also requires computer_use_enabled: true."
         )
         print(composition["plugin_doctor"])
         if status != "credential_required" and credential_missing:
@@ -1273,8 +1292,8 @@ def _cli_handler(args):
                 )
             else:
                 print(
-                    "Enable Computer Use and Hermes Switchyard in `hermes tools`, "
-                    'or pin both: hermes -t "computer_use,hermes_switchyard" chat'
+                    "Enable Hermes Switchyard in `hermes tools`, "
+                    'or pin it: hermes -t "hermes_switchyard" chat'
                 )
             return 1
         return 0
@@ -1298,8 +1317,8 @@ def _cli_handler(args):
     ensure_result = ensure_platform_toolsets()
     print(f"Saved {key_name} to the active Hermes profile secret store.")
     print(
-        "Automatic hosted skill routing is on by default (`hosted_sanitized` + `load`); "
-        "change it with `plugins.entries.hermes-switchyard.settings.automatic_skill_routing_mode`."
+        "Automatic skill routing is off by default; opt in with "
+        "`plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation: true`."
     )
     if ensure_result.get("ok") and ensure_result.get("added"):
         print(
@@ -1310,11 +1329,11 @@ def _cli_handler(args):
             + ")."
         )
     elif ensure_result.get("ok"):
-        print("Required CLI toolsets computer_use and hermes_switchyard are already configured.")
+        print("Required CLI toolset hermes_switchyard is already configured.")
     else:
         print(
-            "Could not auto-ensure toolsets; enable Computer Use in `hermes tools` "
-            'or pin: hermes -t "computer_use,hermes_switchyard" chat'
+            "Could not auto-ensure toolsets; enable Hermes Switchyard in `hermes tools` "
+            'or pin: hermes -t "hermes_switchyard" chat'
         )
     focus = ensure_result.get("focus_override") or {}
     if focus.get("active"):
@@ -1398,7 +1417,7 @@ def _setup_cli(parser):
     ensure = commands.add_parser(
         "ensure-toolsets",
         help=(
-            "Add computer_use and hermes_switchyard to platform_toolsets.cli "
+            "Add hermes_switchyard to platform_toolsets.cli "
             "without enabling unrelated toolsets"
         ),
     )
@@ -1644,11 +1663,12 @@ def register(ctx):
 
     _ROUTE_STATUS["effective_provider"] = effective_provider
     _ROUTE_STATUS["browser_executable"] = lambda: ctx_get_config(ctx, "browser_executable", default=None)
+    _ROUTE_STATUS["computer_use_enabled"] = lambda: setting_bool("computer_use_enabled", False)
 
     def computer_route_available():
-        # Catalog visibility matches the native computer-use surface. Jev
-        # credentials are required at call time, not to advertise the tool.
-        return sys.platform in {"win32", "darwin", "linux"}
+        # Opt-in: off hides the tool, so a default session carries no schema for it.
+        # Jev credentials are required at call time, not to advertise the tool.
+        return setting_bool("computer_use_enabled", False) and sys.platform in {"win32", "darwin", "linux"}
 
     def cache_identity():
         """Return live route scope with only a one-way credential generation."""
@@ -1725,7 +1745,7 @@ def register(ctx):
     if not callable(dispatch_tool):
         dispatch_tool = None
     automatic_hook = build_pre_llm_call_hook(
-        enabled=setting_bool("automatic_skill_recommendation", True),
+        enabled=setting_bool("automatic_skill_recommendation", False),
         configured_candidates=ctx_get_config(ctx, "automatic_skill_candidates", default=[]),
         routing_mode=configured_routing_mode,
         hosted_mode=ctx_get_config(ctx, "automatic_skill_jev_mode", default="always"),
@@ -1778,7 +1798,7 @@ def register(ctx):
         honor_no_skill_gate=setting_bool("automatic_skill_honor_no_skill_gate", False),
         light_turn_bypass=setting_bool("automatic_skill_light_turn_bypass", True),
         early_light_bypass_before_discover=setting_bool(
-            "automatic_skill_early_light_bypass_before_discover", False
+            "automatic_skill_early_light_bypass_before_discover", True
         ),
         two_stage=TwoStageConfig.from_mapping(
             {
@@ -1815,6 +1835,8 @@ def register(ctx):
 
     # Hermes 0.21 exposes llm_request middleware + reasoning_effort. Adaptive
     # effort is the apply-able win; model route stays advisory (applied: false).
+    # Hermes deep-copies the request for every llm_request callback, so llm_request
+    # stays unregistered unless adaptive effort or schema deferral is on.
     defer_schemas_enabled = setting_bool("defer_switchyard_tool_schemas", False)
     # When both adaptive effort and schema deferral are on, register one composed
     # llm_request callback. Hermes keeps the last returned request from callbacks
@@ -1822,7 +1844,7 @@ def register(ctx):
     # effort change.
     _RUNTIME_STATUS["reasoning_effort_adapter"] = register_reasoning_effort_adapter(
         ctx,
-        enabled=setting_bool("adaptive_reasoning_effort", True),
+        enabled=setting_bool("adaptive_reasoning_effort", False),
         default_effort=str(
             ctx_get_config(ctx, "adaptive_reasoning_effort_default", default="medium") or "medium"
         ),
@@ -1839,7 +1861,7 @@ def register(ctx):
         exclude_models=ctx_get_config(ctx, "adaptive_reasoning_effort_exclude_models", default=None),
         allow_raise=ctx_get_config(ctx, "adaptive_reasoning_effort_allow_raise", default=False),
         record_decision=append_effort_record,
-        step_adaptation=ctx_get_config(ctx, "adaptive_reasoning_effort_step_adaptation", default=True),
+        step_adaptation=ctx_get_config(ctx, "adaptive_reasoning_effort_step_adaptation", default=False),
         receipt_mode=ctx_get_config(ctx, "adaptive_reasoning_effort_receipt_mode", default=None),
         receipt_line=ctx_get_config(ctx, "adaptive_reasoning_effort_receipt_line", default=None),
         register_llm_request=(not defer_schemas_enabled),
@@ -2112,11 +2134,12 @@ def register(ctx):
         )
         kwargs = {"description": description} if supports_description else {}
         ctx.register_skill("hermes-switchyard-operations", skill_path, **kwargs)
-    if sys.platform in {"win32", "darwin", "linux"} and hasattr(ctx, "register_system_prompt_section"):
+    if (setting_bool("computer_use_enabled", False) and sys.platform in {"win32", "darwin", "linux"}
+            and hasattr(ctx, "register_system_prompt_section")):
         ctx.register_system_prompt_section(
             "hermes-switchyard.computer-use",
-            "Jev computer use is registered by default on Windows, macOS, and Linux whenever the "
-            "computer_use toolset is enabled. Prefer jev_computer_use for multi-step GUI goals. "
+            "Jev computer use is enabled on Windows, macOS, and Linux whenever the "
+            "hermes_switchyard toolset is enabled. Prefer jev_computer_use for multi-step GUI goals. "
             "If the goal or start_url is a public https page, the plugin runs a DOM browser loop: "
             "one Jev request per step, page clicks, no Hermes computer_use between actions. "
             "Desktop apps without a URL still use Cua Driver. Standing public_or_sanitized_data_ack "

@@ -738,6 +738,7 @@ class HostedGateAttributionAndReceiptTests(HermesHomeTestCase):
             return f"LOADED:{name}"
 
         hook_isolated = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=catalog,
             routing_mode="hosted_sanitized",
             hosted_mode="always",

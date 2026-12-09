@@ -1,17 +1,16 @@
 # Adaptive reasoning effort
 
-**In short:** you set `/reasoning` to the most effort you're willing to pay for. On each turn, Switchyard asks whether that much is really needed. Saying "thanks!" doesn't need `high` effort, but "deploy to prod" does. When a lower level is enough, Switchyard sends the lower level, which saves tokens and time. A short line under the reply tells you what happened:
+**Opt-in (default off).** When enabled (`adaptive_reasoning_effort: true`), you set `/reasoning` to the most effort you're willing to pay for, and Switchyard asks whether each turn really needs that much. Saying "thanks!" doesn't need `high` effort, while "deploy to prod" does. Inspect decisions anytime with `/switchyard effort status`, `/switchyard effort summary`, or `hermes switchyard stats` (Switchyard does not append `Reasoning: …` lines to assistant replies).
 
-```text
-Reasoning: high→low · 180 ms
-```
+> **Performance trade-off:** Enabling adaptive effort registers `llm_request` middleware on every model call, adds up to the Jev deadline (0.4 s default) before dispatch on non-trivial turns, and **changing effort across turns can invalidate warm provider prompt caches** on routes that key caches on reasoning/effort parameters. Leave it off unless you want that trade-off.
 
 The rules:
 
 - **Your level is the cap.** Switchyard can go lower, never higher, unless you explicitly allow one step up after a failed tool call (`adaptive_reasoning_effort_allow_raise`).
+- **One decision per turn by default.** Mid-turn step adaptation (`adaptive_reasoning_effort_step_adaptation`) is also off by default.
 - **Easy turns are decided locally.** Greetings and thanks need no Jev call at all.
 - **When in doubt, your level wins.** On a timeout, error, invalid answer, or privacy refusal, your level goes out unchanged.
-- **It's on by default.** Turn it off with `adaptive_reasoning_effort: false`, or pin a session with `/switchyard effort pin`.
+- **Opt in when you want it.** Enable with `hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort true` and start a fresh session. Once adaptive effort is enabled, use `/switchyard effort pin` to lock a single session to your `/reasoning` level without disabling the setting globally.
 
 It needs Hermes 0.21.4 or newer. New to these terms? See the [Concepts primer](CONCEPTS.md).
 
@@ -24,9 +23,7 @@ It needs Hermes 0.21.4 or newer. New to these terms? See the [Concepts primer](C
 /switchyard effort summary           just the session summary
 /switchyard effort pin               always send your /reasoning level in this session
 /switchyard effort auto              let Switchyard lower effort again
-/switchyard effort receipt auto      show the receipt line when Switchyard decided something (default)
-/switchyard effort receipt always    also show it on pinned or pass-through turns
-/switchyard effort receipt off       never show it
+/switchyard effort receipt auto|always|off  compatibility setting (no reply lines are appended)
 ```
 
 `auto` uses your current level as the new cap. Commands act on the session where you run them. If you run one before the session's first model request, it applies from the first message.
@@ -38,50 +35,28 @@ Two numbers matter, and they show up in different places:
 | Where | What it shows |
 | --- | --- |
 | Status bar and `/reasoning` | Your chosen level, the **cap**. It doesn't change when effort is lowered. |
-| Receipt line and `/switchyard effort status` | The level actually **sent** on that turn, with a plain-language reason. |
+| `/switchyard effort status` and `summary` | The level actually **sent** on each turn, with a plain-language reason and session counters. |
 
 This release doesn't sync the TUI status chip to the sent level. The status bar always shows the cap.
 
-### Reading the receipt line
+### Inspecting decisions (no reply lines appended)
 
-```text
-Reasoning: high→low · 180 ms                                 Jev lowered effort; the call took 180 ms
-Reasoning: high→low · local decision                         lowered on your machine, no Jev call
-Reasoning: high→low · 180 ms · ~1.2k reasoning tokens saved (est.)
-Reasoning: kept at high — consequential request · 210 ms     Jev judged this one important
-Reasoning: high→low · 190 ms · 2 cached                      later requests in the turn reused the choice
-Reasoning: high→low · 170 ms · shape only (message text not sent)
-Reasoning: high · pinned
-Reasoning: not adapted — host sent no effort · no Jev call
-Reasoning: not adapted — this level cannot be adapted on this route · no Jev call
-```
+Switchyard no longer registers `transform_llm_output` and does **not** append `Reasoning: …` lines to assistant replies. Keep replies clean and use `/switchyard effort status`, `/switchyard effort summary`, or `hermes switchyard stats` instead.
 
-"Kept" lines give a plain reason:
+Plain-language reasons reported in `status`:
 
-- consequential request
-- after a tool failure
-- after a write
-- change request
-- cloud unavailable
-- invalid cloud answer
-- cloud over budget
-- cloud decision (Jev picked your level)
+- `local decision` (lowered on your machine, no Jev call)
+- `consequential request`
+- `after a tool failure`
+- `after a write`
+- `change request`
+- `cloud unavailable`
+- `invalid cloud answer`
+- `cloud over budget`
+- `cloud decision` (Jev picked your level)
+- `shape only (message text not sent)` (metadata-only fallback when Hermes' egress redactor is unavailable)
 
-### When the line appears
-
-| Mode | Shows the line when… |
-| --- | --- |
-| `auto` (default) | Switchyard changed effort, or made or reused a decision (cloud, local, or cached). Also once per turn when every request passed through because the host sent no effort or the level can't be adapted on this route. |
-| `always` | All of the above, plus pinned and other pass-through turns where the sent level is known. Unsupported routes stay quiet. |
-| `off` | Never. |
-
-A route-only turn (`no_host_effort` or `no_room`) shows one `not adapted` line in `auto` and `always`. Switchyard doesn't invent a level or call Jev for it, and if both reasons apply, the line names both. A turn that included a user-selected bypass isn't route-only.
-
-Pinned sessions and excluded models stay quiet in auto. In always, they show a receipt only when Hermes supplied an effort level. Disabled adaptation, unsupported routes, and pinned sessions without an effort level stay quiet in both modes.
-
-The receipt command **saves** your choice to `adaptive_reasoning_effort_receipt_mode`, so it survives restarts. Legacy `receipt work` and `receipt on` mean `auto`. The line is produced by Hermes' `transform_llm_output` hook.
-
-The line becomes part of the reply you see, and current Hermes stores it, so `/resume` shows it too. Before each request, Switchyard strips these lines from earlier replies, so the model never sees them. That covers both the current `Reasoning: …` format and the older `switchyard: effort …` format; other text is untouched. Delegated and background turns never get a line. If adding the line fails, the reply goes out unchanged.
+`/switchyard effort receipt auto|always|off` still saves `adaptive_reasoning_effort_receipt_mode` for compatibility (legacy `work`/`on` map to `auto`), without appending lines to replies. While adaptive-effort middleware is active (`adaptive_reasoning_effort: true`), Switchyard strips legacy persisted `Reasoning: …` and `switchyard: effort …` lines from older session histories before outbound model requests so the model never sees them; other text is untouched. Under the middleware-free default (`adaptive_reasoning_effort: false`), no request middleware runs and resumed older histories are sent unmodified.
 
 ### Session summary
 
@@ -255,7 +230,7 @@ Limits on step asks:
 
 After a write tool, the next request goes back to your level with no Jev call (`kept_requested_after_write`). Set `adaptive_reasoning_effort_step_adaptation` to `false` for one decision per turn.
 
-**Messages are never rewritten,** so Hermes' prompt cache stays valid. Only request-scoped effort fields change.
+**Normal messages are never rewritten, but prompt caches can still miss.** Only request-scoped effort (or OpenRouter Claude `verbosity`) fields change (aside from stripping legacy persisted Switchyard receipt lines from older histories when adaptive-effort middleware is active) — however, providers that include reasoning/effort parameters in their prompt-cache key can invalidate a warm cache when effort shifts between turns or steps.
 
 **Delegated tasks keep their own state.** A subagent or background fork that shares the session ID but runs under a different task ID gets its own level, model, mode, cached choice, and tool outcomes. It never changes the foreground cap or mode, and `/switchyard effort` neither reads nor changes it.
 
@@ -271,13 +246,13 @@ After a write tool, the next request goes back to your level with no Jev call (`
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `adaptive_reasoning_effort` | `true` | `false` turns the feature off. |
-| `adaptive_reasoning_effort_mode` | `auto` | Starting mode for new sessions: `auto` or `pinned`. |
+| `adaptive_reasoning_effort` | `false` | Opt-in master switch. `false` (default) keeps the feature off, sends no message text, and registers no `llm_request` middleware. |
+| `adaptive_reasoning_effort_mode` | `auto` | Starting mode for new sessions when adaptive effort is enabled: `auto` or `pinned`. |
 | `adaptive_reasoning_effort_exclude_models` | `["typesafe/jev-router*"]` | Model name patterns (case-insensitive wildcards, such as `["typesafe/jev-router*", "*astra*"]`) that are never touched and never trigger a Jev call. Defaults to `["typesafe/jev-router*"]` so Switchyard does not stack a second Jev decision in front of OpenRouter's `typesafe/jev-router` (whose handling of client-sent effort is unverified live). Setting this list explicitly replaces the default; set `[]` to include every model. |
-| `adaptive_reasoning_effort_allow_raise` | `false` | When `true`, `auto` may go one level above your level while the latest tool call has failed. It drops back after the next successful tool call or a new turn. |
+| `adaptive_reasoning_effort_allow_raise` | `false` | Opt-in. When `true`, `auto` may go one level above your level while the latest tool call has failed. It drops back after the next successful tool call or a new turn. |
 | `adaptive_reasoning_effort_deadline_seconds` | `0.4` | How long to wait for Jev, from 0.1 to 1.5 s. On timeout, your level is sent unchanged. |
-| `adaptive_reasoning_effort_step_adaptation` | `true` | Allow bounded step-level asks after routine read-only rounds (at most one level below yours). `false` means one decision per turn. |
-| `adaptive_reasoning_effort_receipt_mode` | `auto` | Receipt line: `auto`, `always`, or `off`. Changed by `/switchyard effort receipt …` and saved. Legacy `work`/`on` mean `auto`. |
+| `adaptive_reasoning_effort_step_adaptation` | `false` | Opt-in. When `true`, allows bounded step-level asks after routine read-only rounds (at most one level below yours). `false` (default) makes one decision per turn. |
+| `adaptive_reasoning_effort_receipt_mode` | `auto` | Retained for compatibility (`auto`, `always`, `off`). Switchyard no longer appends receipt lines to replies; inspect via `/switchyard effort status` or `summary`. |
 | `adaptive_reasoning_effort_receipt_line` | `true` | Legacy on/off (`true` → `auto`, `false` → `off`). Prefer `adaptive_reasoning_effort_receipt_mode`. |
 | `adaptive_reasoning_effort_default` | `medium` | Deprecated and unused since 0.5.4. |
 
@@ -310,7 +285,7 @@ No message text is stored.
 - Jev calls per request
 - Jev latency p50/p95
 
-To find the level actually sent, use the receipt line, `/switchyard effort status`, these records, or a request dump. The status bar shows your cap, not the per-turn level.
+To find the level actually sent, use `/switchyard effort status`, `/switchyard effort summary`, these records, or a request dump. The status bar shows your cap, not the per-turn level.
 
 ## Hermes integration point
 

@@ -2123,6 +2123,7 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
         )
         reg = register_reasoning_effort_adapter(
             ctx,
+            enabled=True,
             client_factory=lambda: _NeverClient(),
             exclude_models=None,
         )

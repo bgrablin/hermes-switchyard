@@ -262,6 +262,7 @@ def _load_registered_tools(plugin_root: Path) -> tuple[Any, dict[str, Any], set[
         }],
         "approved_model_registry_version": "offline-fixture-v1",
         "approved_model_registry_valid_until": "2099-12-31T23:59:59Z",
+        "computer_use_enabled": True,
     }
     import hermes_cli.plugins as hermes_plugins
 

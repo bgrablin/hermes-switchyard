@@ -60,7 +60,7 @@ hermes switchyard setup --provider typesafe
 hermes switchyard setup --provider openrouter
 ```
 
-Setup also runs `hermes switchyard ensure-toolsets`, which adds the `computer_use` and `hermes_switchyard` toolsets to your CLI toolset list (`platform_toolsets.cli`) without enabling anything else. If Hermes' coding focus mode (`agent.coding_context: focus`) is active, it takes precedence for sessions started without `-t`. In that case, pin the toolsets with `-t`, or leave focus mode, and confirm with `hermes switchyard status --json` (it reports `source: coding_posture`).
+Setup also runs `hermes switchyard ensure-toolsets`, which adds the `hermes_switchyard` toolset to your CLI toolset list (`platform_toolsets.cli`) without enabling anything else. If Hermes' coding focus mode (`agent.coding_context: focus`) is active, it takes precedence for sessions started without `-t`. In that case, pin `-t hermes_switchyard`, or leave focus mode, and confirm with `hermes switchyard status --json` (it reports `source: coding_posture`).
 
 On Hermes 0.21.6+, you can also save `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` in Desktop **Settings → Plugins** or `hermes plugins config hermes-switchyard` (both write to your profile `.env`, never `config.yaml`). When you save a key outside `setup`, run `hermes switchyard ensure-toolsets` yourself, then start a fresh session (and restart any running gateway).
 
@@ -100,26 +100,26 @@ Two separate facts decide whether a session can use a Switchyard tool:
 
 ### Which toolset holds which tool
 
-- `jev_computer_use` is in the **`computer_use`** toolset, next to Hermes' own `computer_use` tool.
-- `jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, and `jev_session_search_rerank` are in the **`hermes_switchyard`** toolset.
+- All seven Switchyard tools (`jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, `jev_session_search_rerank`, and `jev_computer_use`) live in the **`hermes_switchyard`** toolset.
+- `jev_computer_use` is **opt-in (default off)**: it stays hidden (`reason: opt_in_disabled`) with no system-prompt text until you set `computer_use_enabled: true` and start a fresh session. Desktop runs still dispatch Hermes' own `computer_use` tool.
 
 ### How Hermes picks toolsets for a session
 
-- **No `--toolsets` flag:** Hermes uses its default CLI selection. Under a default configuration, that includes both toolsets. If you saved a toolset list with `hermes tools` that leaves Computer Use off, `jev_computer_use` stays out.
-- **With `--toolsets` / `-t`:** your list **replaces** the defaults. It does not add to them. To get all seven tools, name both:
+- **No `--toolsets` flag:** Hermes uses its default CLI selection. Under a default configuration, that includes `hermes_switchyard`.
+- **With `--toolsets` / `-t`:** your list **replaces** the defaults. It does not add to them. To expose Switchyard tools (including `jev_computer_use` when `computer_use_enabled: true`), name `hermes_switchyard`:
 
   ```text
-  hermes -t computer_use,hermes_switchyard chat
+  hermes -t hermes_switchyard chat
   ```
 
-  In PowerShell, quote the list (`-t "computer_use,hermes_switchyard"`), because an unquoted comma means something else there.
+  In PowerShell, quote multi-toolset lists (for example `-t "hermes_switchyard,terminal"`), because an unquoted comma means something else there.
 - **`agent.disabled_toolsets` always wins.** Hermes subtracts this list from every CLI session, even one with an explicit pin. To undo it, remove the name from `agent.disabled_toolsets` in `config.yaml`, or enable the toolset in `hermes tools`.
 
 ### Checking with `status`
 
 ```text
 hermes switchyard status --json                                    # a session started with no -t flag
-hermes switchyard status --json --toolsets computer_use,terminal   # a session started with that exact pin
+hermes switchyard status --json --toolsets hermes_switchyard       # a session started with that exact pin
 ```
 
 `status` asks Hermes' own catalog builder what a **fresh** session would get. It cannot see inside a session that's already running, so restart after changing anything. Without `--check`, the status report exits with code 0, so read the JSON. `status --json` also includes a `toolset_composition` object that names the required toolsets.
@@ -128,7 +128,7 @@ Use `--check` to set the exit code from the same local-readiness report:
 
 ```text
 hermes switchyard status --check
-hermes switchyard status --json --check --toolsets computer_use,hermes_switchyard
+hermes switchyard status --json --check --toolsets hermes_switchyard
 ```
 
 - **0:** the top-level status is exactly `ready`.
@@ -154,7 +154,7 @@ The top-level `status` field names the **first** problem it found:
 | `tools_not_callable` | Everything is registered, but at least one tool isn't in this session's catalog. | Read that tool's `reason`. |
 | `credential_required` | Tools are fine, but there's no key for the provider Switchyard will actually use (`effective_provider`). A key for the *other* provider doesn't count. | Run `hermes switchyard setup --provider …` for the effective provider, or set `jev_provider` to the provider whose key you have. |
 | `exposure_unverified` | A key exists, but Hermes' registry, catalog, or disabled list couldn't be read, so callability is unknown. | See `tool_exposure.unavailable_reason`. Nothing is assumed to work. |
-| `ready` | Key present, and all seven tools registered and callable. | Nothing. You're set. |
+| `ready` | Key present, and all active tools are registered and callable (`jev_computer_use` reports `opt_in_disabled` when `computer_use_enabled` is `false`). | Nothing. You're set. |
 
 **Which provider is "effective"?** With `jev_provider: auto`, it's TypeSafe if a TypeSafe key exists, otherwise OpenRouter. If you set `jev_provider` or `api_endpoint` explicitly, that wins. `effective_provider` is `null` when the route is invalid or the plugin didn't register in this process; `status` then accepts a key for either provider.
 
@@ -174,6 +174,7 @@ Per-tool `reason` codes:
 | `toolset_not_selected` | exposure | The session's toolsets don't include `registry_toolset`. | Add it to `--toolsets`, or enable it in `hermes tools`. |
 | `toolset_disabled` | exposure | The toolset is in `agent.disabled_toolsets`, which overrides even an explicit pin. This is reported before `toolset_not_selected`, because adding it to `--toolsets` won't help. | Remove it from `agent.disabled_toolsets`, or enable it in `hermes tools`. |
 | `availability_check_failed` | exposure | The toolset is selected, but the tool's own availability check returned false. For decision tools, `jev_provider` or `api_endpoint` is invalid. For `jev_computer_use`, the platform is unsupported. | Fix the setting, then start a fresh session. |
+| `opt_in_disabled` | exposure | `jev_computer_use` is registered under `hermes_switchyard`, on a supported platform, and intentionally hidden because `computer_use_enabled` is `false`. | Leave off unless needed; set `computer_use_enabled: true` and start a fresh session to expose it. |
 | `not_in_catalog` | exposure | Selected and available, yet Hermes still left the tool out. | Open an issue with your `status --json` output. The plugin can't see Hermes' reason. |
 
 If tools go missing after setup, re-run `hermes switchyard ensure-toolsets`.
@@ -210,25 +211,25 @@ All other settings: [Configuration reference](CONFIGURATION.md).
 
 ## Adaptive reasoning effort, briefly
 
-After install, adaptive effort is **on** in `auto` mode:
+Adaptive effort is **opt-in (default off)** because registering `llm_request` middleware adds per-call work and changing effort across turns can invalidate warm provider prompt caches. When you enable `adaptive_reasoning_effort: true` (and start a fresh session), it starts in `auto` mode with one decision per turn (`adaptive_reasoning_effort_step_adaptation` is also off by default):
 
 - **Your `/reasoning` level is the cap.** Jev may pick a lower level for routine steps. It never goes higher unless you enable `adaptive_reasoning_effort_allow_raise`, and then only by one level after a failed tool call.
 - **What Jev sees:** a bounded, scrubbed excerpt of your **current message** only. It never sees history, memory, plugin context, or tool results.
 - **Timing:** Jev gets 0.4 s by default (adjustable from 0.1 to 1.5 s). On timeout or any failure, your level is sent unchanged.
 - **Changing `/reasoning` mid-session** sets a new cap. It does not pin the session.
 - **Excluded models and OpenRouter Claude verbosity:** `adaptive_reasoning_effort_exclude_models` defaults to `["typesafe/jev-router*"]` (set `[]` to include every model). On OpenRouter Chat Completions routes for reasoning-mandatory Claude models (Claude 4.6+, 5, 5.5, Fable/Mythos, and newer), Switchyard reads and rewrites top-level `verbosity` without adding `reasoning` keys (verified offline with synthetic fixtures; no live OpenRouter run yet).
-- **Prompt caching is unaffected:** only the effort (or `verbosity`) field of each request changes, never the messages.
+- **Clean replies, cache trade-off:** Switchyard does not append `Reasoning: …` lines to assistant replies (use `/switchyard effort status` or `summary`). Normal message text is never rewritten (aside from stripping legacy persisted Switchyard receipt lines from older histories while adaptive-effort middleware is active), though changing effort/verbosity parameters can still invalidate warm provider prompt caches.
 
 Session commands:
 
 ```text
-/switchyard effort status | summary | pin | auto | receipt auto|always|off
+/switchyard effort status | summary | pin | auto
 ```
 
 Common settings:
 
 ```text
-hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort false
+hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort true
 hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_mode pinned
 hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_exclude_models '["typesafe/jev-router*", "*astra*"]'
 hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort_allow_raise true
@@ -273,7 +274,7 @@ A Codex login, a different `jev_model`, or a key for the *other* provider won't 
 
 ## Limits
 
-- Automatic skill routing is on by default (`hosted_sanitized` + `load`). It loads at most one accepted skill per turn through Hermes' normal `skill_view` loader. Naming a skill yourself, an abstention, an invalid answer, or a loader rejection all prevent the automatic load. If a framed `SKILL.md` would exceed Hermes' `hooks.output_spill.max_chars` limit (10,000 characters by default), Switchyard sends a short pointer instead and records `load_deferred`; skills that still need setup are not pre-loaded and fall back to advisory context. For more privacy, switch to `local_only` or `advisory`.
+- Automatic skill routing is **opt-in (default off)**. When enabled (`automatic_skill_recommendation: true`), it defaults to `hosted_sanitized` + `load` and loads at most one accepted skill per turn through Hermes' normal `skill_view` loader. Naming a skill yourself, an abstention, an invalid answer, or a loader rejection all prevent the automatic load. If a framed `SKILL.md` would exceed Hermes' `hooks.output_spill.max_chars` limit (10,000 characters by default), Switchyard sends a short pointer instead and records `load_deferred`; skills that still need setup are not pre-loaded and fall back to advisory context. For more privacy when opted in, switch to `local_only` or `advisory`.
 - Switchyard never changes your active Hermes model, never uses provider fallback, and doesn't claim calibrated correctness or independently certify that a GUI task finished.
 - For desktop work, Cua Driver remains Hermes' own executor. Switchyard adds the decision layer on top and does not bypass Cua Driver's approvals or platform limits.
 

@@ -2,9 +2,9 @@
 
 **What it does:** at the start of each turn, Switchyard looks at the skills in your active Hermes profile, works out which one (if any) fits your request, and loads it through Hermes' normal skill loader. You don't have to remember skill names or say "use the docker skill."
 
-**How it decides:** by default it asks Jev, after secret scrubbing. Unless Hermes has already authorized the turn, a local privacy scan runs first. You can switch it to on-device word matching only.
+**How it decides:** once enabled, it defaults to asking Jev after secret scrubbing. Unless Hermes has already authorized the turn, a local privacy scan runs first. You can switch it to on-device word matching only.
 
-**It's on by default.** Once you've installed the plugin and saved a key, there's nothing else to turn on. This page shows how to try it, tune it, make it more private, or turn it off. For the full internals, see [how automatic routing works](AUTOMATIC-INTEGRATION.md).
+**Opt-in (default off).** Automatic skill routing adds blocking pre-LLM discovery and Jev network latency before first token on non-light turns, so clean installs keep it off until you enable `automatic_skill_recommendation: true` and start a fresh session. This page shows how to opt in, try it, tune it, make it more private, or turn it back off. For the full internals, see [how automatic routing works](AUTOMATIC-INTEGRATION.md).
 
 > A recommendation is not proof of quality. It means a skill was chosen and, in `load` mode, loaded. Whether the final answer is good is still up to you to judge.
 
@@ -12,8 +12,10 @@
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `automatic_skill_routing_mode` | `hosted_sanitized` | May ask Jev when the local scan is clean, or when Hermes authorizes the turn |
-| `automatic_skill_consumer_mode` | `load` | Loads the chosen skill (instead of just suggesting it) |
+| `automatic_skill_recommendation` | `false` | Opt-in master switch (off registers no routing hooks and makes no Jev calls) |
+| `automatic_skill_routing_mode` | `hosted_sanitized` | When opted in: may ask Jev when the local scan is clean, or when Hermes authorizes the turn (`status --json` reports these configured settings) |
+| `automatic_skill_consumer_mode` | `load` | When opted in: loads the chosen skill (instead of just suggesting it) |
+| `automatic_skill_early_light_bypass_before_discover` | `true` | When opted in: runs light-turn bypass before reading the skill catalog |
 | `automatic_skill_public_or_sanitized_data_ack` | `true` | Your standing agreement that turns sent to Jev are public or sanitized |
 
 ## 1. Install and enable
@@ -52,9 +54,15 @@ hermes switchyard setup --provider typesafe
 # or: hermes switchyard setup --provider openrouter
 ```
 
-Setup also runs `ensure-toolsets`, so the `computer_use` and `hermes_switchyard` toolsets are available. If another installed plugin claims `hermes switchyard`, run `hermes hermes-switchyard <subcommand>` instead (available in `0.6.1+`).
+Setup also runs `ensure-toolsets`, so the `hermes_switchyard` toolset is available (all seven Switchyard tools live there; `jev_computer_use` also requires `computer_use_enabled: true`). If another installed plugin claims `hermes switchyard`, run `hermes hermes-switchyard <subcommand>` instead (available in `0.6.1+`).
 
-**Start a fresh Hermes process** after installing or changing settings. Sending a new message in an old process isn't enough, because it keeps the old settings.
+**Opt in and start a fresh Hermes process:**
+
+```text
+hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation true
+```
+
+Sending a new message in an old process isn't enough, because it keeps the old settings.
 
 ## 3. Try it
 

@@ -201,7 +201,8 @@ class LiveEffortReplayTests(unittest.TestCase):
             tree = replay.prepare(archive, ROOT, source_sha, home)
             (home / "config.yaml").write_text(
                 "plugins:\n  enabled: [hermes-switchyard]\n  entries:\n    hermes-switchyard:\n"
-                "      settings:\n        jev_provider: openrouter\n"
+                "      settings:\n        adaptive_reasoning_effort: true\n"
+                "        jev_provider: openrouter\n"
                 "        automatic_skill_recommendation: false\n", encoding="utf-8")
             secret_home = work / "synthetic-profile"
             secret_home.mkdir()
