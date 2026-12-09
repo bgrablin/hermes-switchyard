@@ -165,8 +165,9 @@ The complete list of what Switchyard adds to Hermes:
 | Surface | Available now | Default |
 | --- | --- | --- |
 | Tools (7) | `jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, `jev_session_search_rerank`, `jev_computer_use` | Callable when the `hermes_switchyard` toolset is selected (see [Toolsets](#toolsets-and-session-exposure)); `jev_computer_use` also needs `computer_use_enabled: true` |
-| Hooks (7) | `pre_llm_call` (skill routing and effort capture), `post_llm_call` (clears capture), `post_tool_call` (reconsiders effort, notes skill re-fetches), `post_api_request` (token counts); optional `pre_tool_call` (requests approval), `on_tool_start` (experimental opt-in field projection, unmeasured live), and `transform_tool_result` (output handling, stuck advice, and experimental field projection) | All opt-in |
-| Middleware (1) | `llm_request` sets the reasoning effort for each request | Opt-in: registered only when `adaptive_reasoning_effort` or `defer_switchyard_tool_schemas` is `true` (Hermes 0.21.4+) |
+| Hooks (9) | `pre_llm_call` (skill routing and effort capture), `post_llm_call` (clears capture), `post_tool_call` (reconsiders effort, notes skill re-fetches), `post_api_request` (token counts); optional `pre_tool_call` (requests approval), `on_tool_start` (experimental opt-in field projection, unmeasured live), `transform_tool_result` (output handling, stuck advice, and experimental field projection), and `subagent_start` / `subagent_stop` (passive cohort route observations) | All opt-in |
+| Middleware (2) | `llm_request` sets the reasoning effort for each request; `tool_execution` plans cohort routes for a `delegate_task` spawn without changing its arguments | Opt-in: `llm_request` only when `adaptive_reasoning_effort` or `defer_switchyard_tool_schemas` is `true` (Hermes 0.21.4+); `tool_execution` only when `cohort_delegation_routing` is `true` |
+| Cohort subagent routing | The `switchyard-cohort` delegation backend: one bounded Jev call per 2-16 task `delegate_task` spawn, then a local optimizer picks a configured route per task for join time, cost, and repair risk | Experimental opt-in, unmeasured live: `cohort_delegation_routing: true` plus `delegation.backend: switchyard-cohort` with two or more `routes` |
 | CLI | `hermes switchyard setup`, `status`, `test`, `receipt`, `stats`, `guide`, `ensure-toolsets`, `cleanup` (alias: `hermes hermes-switchyard ...` in 0.6.1+ if another plugin claims `switchyard`) | Run when you want |
 | CLI (offline) | `hermes switchyard lint-skills [--json]` flags ambiguous descriptions ([guide](docs/LINT-SKILLS.md)); `hermes switchyard scan-catalog PATH` reviews package/MCP content with hashes and coverage gaps ([guide](docs/FEATURE-EXPANSION.md)) | Explicit only; no network, no edits |
 | Local report | `hermes switchyard wow` and `/switchyard wow` summarize what Switchyard recorded locally, including `recorded_cost` (routing receipts only) and `skills_refetched` ([guide](docs/WOW-LOCAL-REPORT.md)) | Last 7 days; read-only |
@@ -179,7 +180,7 @@ What each tool is for:
 - **`jev_session_search_rerank`** reorders Hermes' past-session search results for recall questions.
 - **`jev_computer_use`** drives a public web page or a desktop app, one Jev decision per step.
 
-`hermes plugins doctor` reports zero hook registrations by default, or one with source prefetch enabled. With the opt-in features on, several handlers share `pre_llm_call`, `post_tool_call`, and `transform_tool_result`. The manifest lists seven distinct hook kinds, including three optional tool hooks (`pre_tool_call`, `on_tool_start`, and `transform_tool_result`).
+`hermes plugins doctor` reports zero hook registrations by default, or one with source prefetch enabled. With the opt-in features on, several handlers share `pre_llm_call`, `post_tool_call`, and `transform_tool_result`. The manifest lists nine distinct hook kinds, including three optional tool hooks (`pre_tool_call`, `on_tool_start`, and `transform_tool_result`) and two optional subagent observers (`subagent_start` and `subagent_stop`).
 
 ### Automatic source prefetch (opt-in pilot)
 

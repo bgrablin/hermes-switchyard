@@ -67,6 +67,7 @@ _UNREGISTERED_RUNTIME_STATUS = {
     "reasoning_effort_adapter": None,
     "defer_tool_schemas": None,
     "predictive_field_projection": None,
+    "cohort_delegation_routing": None,
 }
 _RUNTIME_STATUS = dict(_UNREGISTERED_RUNTIME_STATUS)
 
@@ -135,6 +136,7 @@ def _publish_runtime_status(
             "reasoning_effort_adapter": _RUNTIME_STATUS.get("reasoning_effort_adapter"),
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
             "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
+            "cohort_delegation_routing": _RUNTIME_STATUS.get("cohort_delegation_routing"),
         }
     )
 
@@ -1062,6 +1064,7 @@ def _cli_handler(args):
             "reasoning_effort_adapter": _RUNTIME_STATUS.get("reasoning_effort_adapter"),
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
             "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
+            "cohort_delegation_routing": _RUNTIME_STATUS.get("cohort_delegation_routing"),
             "tool_exposure": exposure,
             "toolset_composition": _toolset_composition(),
         }
@@ -1716,6 +1719,16 @@ def register(ctx):
                     advice = projector.transform_tool_result(**kwargs)
                 return advice
             ctx.register_hook("transform_tool_result", transform_result)
+
+    cohort_status = {"enabled": False}
+    if standing_ack and setting_bool("cohort_delegation_routing", False):
+        from .cohort_routing import CohortRouter, register_cohort_router
+        cohort = CohortRouter(client, enabled=lambda: setting_bool("cohort_delegation_routing", False) and setting_bool("public_or_sanitized_data_ack", True))
+        if register_cohort_router(ctx, cohort):
+            cohort_status = cohort.status()
+        else:
+            cohort_status["reason"] = "host_delegation_provider_unavailable"
+    _RUNTIME_STATUS["cohort_delegation_routing"] = cohort_status
 
     session_search_choice_confidence = _config_float(
         ctx_get_config(ctx, "session_search_rerank_choice_confidence_threshold", default=0.8),

@@ -116,6 +116,9 @@ class _RecordingContext:
     def register_auxiliary_task(self, *_args, **_kwargs):
         pass
 
+    def register_delegation_provider(self, _provider):
+        pass
+
 
 class ReadmeCapabilityInventoryTests(unittest.TestCase):
     def test_toolsets_table_matches_the_registered_tool_mapping(self):
@@ -190,11 +193,13 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
                 "consequential_tool_gate",
                 "repeated_output_compaction",
                 "predictive_field_projection",
+                "cohort_delegation_routing",
             }
         )
-        with tempfile.TemporaryDirectory(prefix="switchyard-manifest-home-") as home:
-            with mock.patch.dict(os.environ, {"HERMES_HOME": home}):
-                register(context)
+        with tempfile.TemporaryDirectory(prefix="switchyard-manifest-home-") as home, mock.patch.dict(
+            os.environ, {"HERMES_HOME": home}
+        ), mock.patch("hermes_switchyard.cohort_routing.host_attr", return_value=object):
+            register(context)
         for kind, key, registered in (
             ("hook", "provides_hooks", context.hooks),
             ("middleware", "provides_middleware", context.middleware),
