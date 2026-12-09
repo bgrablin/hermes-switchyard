@@ -16,12 +16,18 @@ Optional and drifting Hermes host seams (``agent.*``, ``tools.*``, ``hermes_cli.
 Private host helpers get a named wrapper here that also absorbs signature drift:
 ``_get_platform_tools``, ``_doctor_runtime`` and ``_reasoning_fields``.
 ``tests/test_host_compat.py`` rejects private host imports anywhere else.
+The public ``ContextEngine`` base and built-in ``ContextCompressor`` are reached
+through :func:`context_engine_base` / :func:`context_compressor_base` /
+:func:`build_fallback_compressor`, which degrade to an offline stand-in or None
+when Hermes is not installed. :func:`host_cache_phase` reads the prompt-cache clock.
 """
 
 from __future__ import annotations
 
+import copy
 import importlib
 import inspect
+from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
 
@@ -204,6 +210,134 @@ def ctx_get_config(ctx: Any, key: str, default: Any = None) -> Any:
     if key in settings:
         return settings[key]
     return default
+
+
+class FallbackContextEngine(ABC):
+    """Offline stand-in for Hermes' public ``agent.context_engine.ContextEngine``.
+
+    Used only when Hermes is not importable (unit tests, packaging checks), so a
+    context engine module still imports. It mirrors the public attributes and
+    default methods the host reads; it is never registered with a live host.
+    """
+
+    last_prompt_tokens: int = 0
+    last_completion_tokens: int = 0
+    last_total_tokens: int = 0
+    threshold_tokens: int = 0
+    context_length: int = 0
+    compression_count: int = 0
+    threshold_percent: float = 0.75
+    protect_first_n: int = 3
+    protect_last_n: int = 6
+    emit_automatic_compaction_status: bool = True
+
+    @abstractmethod
+    def update_from_response(self, usage: dict[str, Any]) -> None: ...
+
+    @abstractmethod
+    def should_compress(self, prompt_tokens: int | None = None) -> bool: ...
+
+    def should_compress_info(self, prompt_tokens: int | None = None) -> tuple[bool, str | None]:
+        return self.should_compress(prompt_tokens), None
+
+    @abstractmethod
+    def compress(
+        self, messages: list[dict[str, Any]], current_tokens: int | None = None,
+        focus_topic: str | None = None, force: bool = False, memory_context: str = "",
+    ) -> list[dict[str, Any]]: ...
+
+    def on_turn_complete(self, messages: list[dict[str, Any]], usage: dict[str, Any] | None = None,
+                         **kwargs: Any) -> None:
+        return None
+
+    def on_session_start(self, session_id: str, **kwargs: Any) -> None:
+        return None
+
+    def on_session_end(self, session_id: str, messages: list[dict[str, Any]]) -> None:
+        return None
+
+    def on_session_reset(self) -> None:
+        self.last_prompt_tokens = 0
+        self.last_completion_tokens = 0
+        self.last_total_tokens = 0
+        self.compression_count = 0
+
+    def get_status(self) -> dict[str, Any]:
+        last_prompt = max(self.last_prompt_tokens, 0)
+        return {
+            "last_prompt_tokens": last_prompt,
+            "threshold_tokens": self.threshold_tokens,
+            "context_length": self.context_length,
+            "usage_percent": min(100, last_prompt / self.context_length * 100) if self.context_length else 0,
+            "compression_count": self.compression_count,
+        }
+
+    def clone_for_agent(self) -> Any:
+        return copy.deepcopy(self)
+
+    def update_model(self, model: str, context_length: int, base_url: str = "", api_key: str = "",
+                     provider: str = "", api_mode: str = "") -> None:
+        self.context_length = context_length
+        self.threshold_tokens = int(context_length * self.threshold_percent)
+
+
+def context_engine_base() -> type:
+    """Return Hermes' public ``ContextEngine`` ABC, or :class:`FallbackContextEngine` offline."""
+    base = host_attr("agent.context_engine", "ContextEngine")
+    return base if isinstance(base, type) else FallbackContextEngine
+
+
+def context_compressor_base() -> type:
+    """Return Hermes' built-in ``ContextCompressor`` class, else :func:`context_engine_base`.
+
+    Subclassing the stock compressor keeps its zero-LLM ``prune_tool_results_only``, session
+    lifecycle and anti-thrash state; hosts without it get the plain engine base.
+    """
+    base = host_attr("agent.context_compressor", "ContextCompressor")
+    return base if isinstance(base, type) else context_engine_base()
+
+
+def host_cache_phase(source: Any) -> str | None:
+    """``"warm"`` / ``"cold"`` from Hermes' ``agent.prompt_cache_clock``, or None when it cannot say.
+
+    ``source`` is a ``CacheWindow`` (or its dict payload) or an agent the clock can read.
+    Only the clock's certain verdicts count; an unknown window, a missing seam or any
+    host error returns None so the caller keeps its own estimate.
+    """
+    if source is None:
+        return None
+    warm = host_attr("agent.prompt_cache_clock", "cache_certainly_warm")
+    cold = host_attr("agent.prompt_cache_clock", "cache_certainly_cold")
+    if not callable(warm) or not callable(cold):
+        return None
+    try:
+        window = source
+        if not isinstance(source, dict) and not hasattr(source, "guaranteed_until"):
+            reader = host_attr("agent.prompt_cache_clock", "cache_window")
+            window = reader(source) if callable(reader) else None
+        if window is None:
+            return None
+        if warm(window):
+            return "warm"
+        if cold(window):
+            return "cold"
+    except Exception:  # noqa: BLE001 -- clock drift or storage errors: no verdict
+        return None
+    return None
+
+
+def build_fallback_compressor(**kwargs: Any) -> Any | None:
+    """Build Hermes' built-in ``ContextCompressor`` with the keywords this Hermes accepts.
+
+    Returns None when Hermes is not installed or the compressor cannot be built.
+    """
+    compressor = host_attr("agent.context_compressor", "ContextCompressor")
+    if not callable(compressor):
+        return None
+    try:
+        return _call_with_supported_kwargs(compressor, **kwargs)
+    except Exception:  # noqa: BLE001 -- drifted constructor or missing model metadata
+        return None
 
 
 def register_auxiliary_task(ctx: Any, key: str, **kwargs: Any) -> bool:
