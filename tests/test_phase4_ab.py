@@ -67,6 +67,8 @@ class DryRunReportTests(unittest.TestCase):
             self.assertEqual(item["summary"]["tool_calls"], {"delegate_task": 3})
             self.assertEqual(item["summary"]["fact_recall"]["total"], 9)
             self.assertEqual(item["subagents"]["api_calls"], 9)
+            self.assertEqual(item["subagents"]["distinct_child_tasks"], 9)
+            self.assertGreater(item["subagents"]["api_duration_ms_sum"], 0)
             self.assertGreater(item["combined"]["total_tokens_sum"], item["summary"]["total_tokens_sum"])
         self.assertEqual(cohort["stock"]["subagents"]["wire_efforts"], {"high": 9})
         self.assertEqual(cohort["switchyard-cohort"]["subagents"]["wire_efforts"], {"low": 6, "high": 3})
@@ -194,6 +196,35 @@ class CliAndValidityTests(unittest.TestCase):
             {"role": "assistant", "content": "x"},
         ]
         self.assertEqual(p4.tool_messages(messages), [["terminal", "ok"], ["github_list_issues", "{\"items\": []}"]])
+
+    def test_fact_recalled_rejects_negations_partial_numbers_and_half_overlap_fix(self):
+        self.assertFalse(p4.fact_recalled("Issue #110 is not closed; it is open.", "closed"))
+        self.assertTrue(p4.fact_recalled("Issue #110 is closed, not open.", "closed"))
+        self.assertFalse(p4.fact_recalled("The quantity is 169.", "69"))
+        self.assertTrue(p4.fact_recalled("SKU K-104 qty: 69.", "69"))
+        overlap_fact = p4.COHORT_TASKS[2][3]
+        self.assertFalse(p4.fact_recalled("return a_start < b_end and b_start <= a_end", overlap_fact))
+        self.assertTrue(p4.fact_recalled("return a_start < b_end and b_start < a_end", overlap_fact))
+
+    def test_cohort_rejects_skipped_delegation_and_effort_warm_checks_observed_prefix(self):
+        class DirectCohort(p4.DryRunner):
+            def run_session(self, session_id, turns, *, plan):
+                stripped = {k: {**v, "tools": []} for k, v in plan.items()}
+                return super().run_session(session_id, turns, plan=stripped)
+
+        code, report, err = run_dry("--suite", "cohort", runner=DirectCohort())
+        self.assertEqual((code, report), (1, None))
+        self.assertIn("skipped delegation", err)
+
+        class ColdEffort(p4.DryRunner):
+            def _tool(self, name, prompt, spec):
+                return "short excerpt" if name == "read_file" else super()._tool(name, prompt, spec)
+
+        code, report, err = run_dry("--suite", "effort-warm", runner=ColdEffort())
+        self.assertEqual(code, 0, err)
+        gate = report["results"]["effort-warm"]["abba"]["gate"]
+        self.assertEqual(gate["status"], "inconclusive")
+        self.assertTrue(any("warm-prefix threshold" in reason for reason in gate["reasons"]))
 
 
 if __name__ == "__main__":

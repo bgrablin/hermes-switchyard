@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,7 +35,7 @@ if str(REPO) not in sys.path:
 from evaluation.benchmark import native_ab as nab  # noqa: E402
 
 BENCH_PLUGIN, BENCH_TOOLSET, REPO_NAME = "phase4-bench-tools", "phase4_bench", "example-org/phase4-bench"
-ANNOTATION, WORKSPACE = "_switchyard_projection", "<workspace>"
+ANNOTATION, WORKSPACE, WARM_PREFIX_TOKENS = "_switchyard_projection", "<workspace>", 16_000
 PYTHON_CMD = "python" if os.name == "nt" else "python3"
 SETTING_TO_STATUS = {
     "predictive_field_projection": "predictive_field_projection",
@@ -199,7 +200,8 @@ COHORT_FILES = {
                     "    return a_start <= b_end and b_start <= a_end\n",
 }
 COHORT_TASKS = (  # (inventory row, release minor, buggy function, corrected expression)
-    (4, 3, "due_slots", "range(count)"), (9, 5, "next_business_day", ">= 5"), (2, 1, "overlaps", "a_start < b_end"))
+    (4, 3, "due_slots", "range(count)"), (9, 5, "next_business_day", ">= 5"),
+    (2, 1, "overlaps", ("a_start < b_end", "b_start < a_end")))
 
 
 def cohort_arms(provider: str, model: str, max_iterations: int) -> list[P4Arm]:
@@ -387,7 +389,8 @@ class DryRunner:
                 handle.write("- Fixed average() divisor.\n")
         elif name == "terminal":
             return "ALL TESTS PASSED" if calc_tests_pass(ws) else "FAILED"
-        return json.dumps({"success": True, "results": spec["expected"] if name == "delegate_task" else []})
+        rendered = [" and ".join(f) if isinstance(f, tuple) else f for f in spec["expected"]]
+        return json.dumps({"success": True, "results": rendered if name == "delegate_task" else []})
 
     def run_session(self, session_id: str, turns: Sequence[tuple[str, str]],
                     *, plan: dict[str, dict[str, Any]]) -> list[Turn]:
@@ -421,14 +424,37 @@ class DryRunner:
                     tools.append([name, self._tool(name, prompt, spec)])
                     seen += tools[-1][1]
                     self.obs.on_post_tool_call(tool_name=name, args={}, duration_ms=5, **ids)
-            facts = [f for f in spec["expected"]
+            facts = [" and ".join(f) if isinstance(f, tuple) else f for f in spec["expected"]
                      if not spec.get("tools") or name_in_seen(spec["tools"], f, seen)]
             out.append(Turn(task_id, wall, None, " ".join(facts), tools))
         return out
 
 
-def name_in_seen(tools: Sequence[str], fact: str, seen: str) -> bool:
-    return fact.lower() in seen.lower() or "read_file" in tools
+def _normalize_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text.lower()).strip()
+
+
+def fact_recalled(text: str, expected: str | tuple[str, ...]) -> bool:
+    """Match an expected fact while rejecting partial numbers, negated states, and half-fixes."""
+    if isinstance(expected, tuple):
+        return all(fact_recalled(text, part) for part in expected)
+    lowered = text.lower()
+    needle = expected.lower().strip()
+    if re.fullmatch(r"\d+", needle):
+        return bool(re.search(rf"(?<!\d){re.escape(needle)}(?!\d)", lowered))
+    if needle in {"open", "closed"}:
+        negated = rf"\b(?:not|isn't|is\s+not|aren't|are\s+not|no\s+longer|never)\s+{needle}\b"
+        if re.search(negated, lowered):
+            return False
+        return bool(re.search(rf"\b{needle}\b", lowered))
+    return _normalize_ws(needle) in _normalize_ws(lowered)
+
+
+def name_in_seen(tools: Sequence[str], fact: str | tuple[str, ...], seen: str) -> bool:
+    if "read_file" in tools:
+        return True
+    parts = fact if isinstance(fact, tuple) else (fact,)
+    return all(part.lower() in seen.lower() for part in parts)
 
 
 class LiveRunner(nab.NativeRunner):
@@ -545,11 +571,14 @@ def summarize_subagents(events: Sequence[dict[str, Any]], parent_ids: set[str]) 
     create_t = nab._sum(e.get("cache_creation_input_tokens") for e in post)
     output_t = nab._sum(e.get("output_tokens") for e in post)
     prompt_t = nab._sum((input_t, cache_t, create_t))
+    durations = [e.get("latency_ms") if e.get("latency_ms") is not None else e.get("api_duration_ms") for e in post]
+    child_tasks = {str(e.get("task_id")) for e in post if e.get("task_id")}
     return {
-        "api_calls": len(post), "wire_efforts": efforts, "prompt_tokens_sum": prompt_t,
+        "api_calls": len(post), "distinct_child_tasks": len(child_tasks),
+        "wire_efforts": efforts, "prompt_tokens_sum": prompt_t,
         "cache_read_tokens_sum": cache_t, "total_tokens_sum": nab._sum((prompt_t, output_t)),
         "reasoning_tokens_sum": nab._sum(e.get("reasoning_tokens") for e in post),
-        "api_duration_ms_sum": nab._sum(e.get("api_duration_ms") for e in post),
+        "api_duration_ms_sum": nab._sum(durations),
     }
 
 
@@ -595,10 +624,9 @@ def run_arm(runner, args, arm: P4Arm, label: str, sessions, plan,
     for turn in outcomes:
         metrics = nab.task_metrics(events, turn.task_id)
         nab.assert_task_valid(metrics, arm=arm.native, switchyard=None, error_type=turn.error_type)
-        lowered = turn.text.lower()
         expected = plan[turn.task_id]["expected"]
         rows.append({**metrics, "wall_ms": turn.wall_ms, "error_type": turn.error_type,
-                     "recall": [sum(1 for fact in expected if fact.lower() in lowered), len(expected)]})
+                     "recall": [sum(1 for fact in expected if fact_recalled(turn.text, fact)), len(expected)]})
     holds = count_warm_holds(home.root) if count_holds else 0
     return {"arm": arm.name, "credential_names": sorted(home.credentials), "switchyard_status": status,
             "summary": summarize(rows, events), "rows": rows}, outcomes, checks, holds, events
@@ -639,8 +667,20 @@ def suite_cohort(runner, args) -> dict[str, Any]:
     results = []
     for arm in cohort_arms(args.provider, args.model, args.max_iterations):
         result, _, _, _, events = run_arm(runner, args, arm, f"cohort.{arm.name}", sessions, plan, setup=setup)
-        subs = summarize_subagents(events, set(plan))
+        parent_ids = set(plan)
+        subs = summarize_subagents(events, parent_ids)
         parent = result["summary"]
+        delegated_turns = {
+            e.get("task_id") for e in events
+            if e.get("event") == "post_tool_call" and e.get("tool_name") == "delegate_task"
+            and e.get("task_id") in parent_ids
+        }
+        expected_children = len(sessions) * 3
+        if len(delegated_turns) < len(sessions) or subs["distinct_child_tasks"] < expected_children:
+            raise nab.ValidityError(
+                f"{arm.name}: cohort batch skipped delegation (delegated turns {len(delegated_turns)}/{len(sessions)}, "
+                f"distinct child tasks {subs['distinct_child_tasks']}/{expected_children})"
+            )
         result["subagents"] = subs
         result["combined"] = {
             "api_calls": parent["api_calls"] + subs["api_calls"],
@@ -713,14 +753,29 @@ def suite_effort(runner, args) -> dict[str, Any]:
         arm_rows.setdefault(arm.name, []).extend(result["rows"])
         arm_events.setdefault(arm.name, []).extend(events)
         holds[arm.name] = holds.get(arm.name, 0) + held
-        blocks.append({"index": index, "slot": slot, "arm": arm.name, "metrics": nab.block_metrics(result["rows"]),
-                       "wire_efforts_per_turn": [row["wire_efforts"] for row in result["rows"]],
-                       "warm_holds": held, "switchyard_status": result["switchyard_status"]})
+        max_input = max((int(row["total_input_tokens"] or 0) for row in result["rows"]), default=0)
+        max_cache = max((int(row["usage"]["cache_read_input_tokens"] or 0) for row in result["rows"]), default=0)
+        qualified = max_input >= WARM_PREFIX_TOKENS and max_cache >= WARM_PREFIX_TOKENS
+        blocks.append({
+            "index": index, "slot": slot, "arm": arm.name, "metrics": nab.block_metrics(result["rows"]),
+            "wire_efforts_per_turn": [row["wire_efforts"] for row in result["rows"]],
+            "max_turn_input_tokens": max_input, "max_turn_cache_read_tokens": max_cache,
+            "warm_prefix_qualified": qualified, "warm_holds": held,
+            "switchyard_status": result["switchyard_status"],
+        })
     arms = {name: {**summarize(rows, arm_events[name]), "warm_holds": holds[name],
                    "warm_cache_latched": holds[name] > 0}
             for name, rows in arm_rows.items()}
-    return {"suite": "effort-warm", "spec_chars": len(spec), "blocks": blocks, "arms": arms,
-            "abba": nab.summarize_abba(blocks)}
+    abba = nab.summarize_abba(blocks)
+    missing = [b for b in blocks if not b["warm_prefix_qualified"]]
+    if missing:
+        abba["gate"]["status"] = "inconclusive"
+        abba["gate"]["reasons"].extend(
+            f"block {b['index']} ({b['arm']}) observed max input {b['max_turn_input_tokens']} / cache "
+            f"{b['max_turn_cache_read_tokens']} below {WARM_PREFIX_TOKENS} warm-prefix threshold"
+            for b in missing
+        )
+    return {"suite": "effort-warm", "spec_chars": len(spec), "blocks": blocks, "arms": arms, "abba": abba}
 
 
 RUNNERS = {"projection": suite_projection, "cohort": suite_cohort, "speculative": suite_speculative,
