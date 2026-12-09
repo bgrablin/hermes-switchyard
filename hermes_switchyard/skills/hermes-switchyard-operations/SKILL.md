@@ -113,8 +113,10 @@ adaptive-effort middleware is enabled, legacy persisted receipt lines from older
 sessions are still stripped before replay to the model; under the middleware-free
 default they are left untouched). Inspect `/switchyard effort status`, `/switchyard effort summary`,
 or `hermes switchyard stats` for actual sent levels and reasons (`local decision`
-means no Jev call; `shape only` means metadata, not message text, went to Jev;
-`not adapted` means pass-through, not a successful downgrade). On some routes,
+and `high-effort request (local)` mean no Jev call; `held for warm prompt cache`
+means a `>= 16k`-token warm cache is held monotonically for up to 1 hour, releasable
+via `/switchyard effort auto` or `pin`; `shape only` means metadata, not message text,
+went to Jev; `not adapted` means pass-through, not a successful downgrade). On some routes,
 Switchyard maps a level that the route rejects to one it accepts, for example
 `minimal` to `low`. This keeps the request valid. It is not an adaptive raise. If
 the host already supplied `low`, do not blame Switchyard without a cap-to-sent
@@ -131,7 +133,7 @@ newer), Switchyard reads and rewrites top-level `verbosity` without adding
 `xhigh` on Claude 4.6 → `high`; verified offline with synthetic fixtures, no
 live OpenRouter run yet). The default never raises effort. The explicit
 `adaptive_reasoning_effort_allow_raise` opt-in permits one level above the cap
-after a failed tool call. See the
+after a failed tool call and holds that raised level for the remainder of the turn. See the
 [effort guide](../../../docs/ADAPTIVE-REASONING-EFFORT.md).
 
 ## Privacy, providers, and failure handling

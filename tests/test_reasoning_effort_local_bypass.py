@@ -236,6 +236,7 @@ ROUTINE_WORK = (
     "what is a race condition?",
     "how do I find the root cause of a bug?",
     "refactor the parser module",
+    "refactor ./src/parser.py",
     "format this list as a table",
     "explain this:\n```\nx = 1\n```",
     "ok\n```\nls -la\n```",
@@ -262,6 +263,12 @@ class LocalHighEffortTests(unittest.TestCase):
         for text in ROUTINE_WORK:
             with self.subTest(text=text):
                 self.assertFalse(local_high_effort_request(text))
+        # Pathological 16 KB inputs stay linear-time (no quadratic ReDoS).
+        import time as _time
+        for payload in ("a\n" + "\n" * 15_990 + "b", "refactor " * 1_750):
+            started = _time.perf_counter()
+            self.assertFalse(local_high_effort_request(payload))
+            self.assertLess(_time.perf_counter() - started, 0.05)
         controller, jev, _ = make()
         begin(controller, "status ping")
         self.assertEqual(send(controller, "high"), "low")
@@ -322,6 +329,40 @@ class WarmCacheLatchTests(unittest.TestCase):
         begin(controller, "refactor the parser module", turn="t2")
         self.assertEqual(send_id(controller, "high", "t2", "r2", request=request), "low")
         self.assertEqual((last_receipt()["reason_code"], len(jev.calls)), (LATCHED, 1))
+        # Uncached trailing user text on a tiny Turn-1 prefix must NOT falsely latch.
+        cold_c, cold_jev, _ = make()
+        begin(cold_c, "hi", turn="t1")
+        self.assertEqual(send(cold_c, "high", turn="t1"), "low")
+        trailing = opus_request("high")
+        trailing["messages"] = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "Hello!"},
+            {"role": "user", "content": "Review:\n" + "x" * 70_000},
+        ]
+        begin(cold_c, "refactor the parser module", turn="t2")
+        self.assertEqual(send_id(cold_c, "high", "t2", "r2", request=trailing), "high")
+        self.assertEqual(len(cold_jev.calls), 1)
+
+    def test_warm_latch_escalates_on_high_stakes_large_traceback_and_tool_failure(self):
+        # High-stakes prompt and >16 KB traceback escalate monotonically off warm-latched low.
+        for prompt, expected_reason in (
+            ("delete the prod database backups", "kept_requested_high_stakes"),
+            (HIGH_EFFORT[0] + "\n" + "x" * 17_000, HIGH),
+        ):
+            with self.subTest(expected_reason=expected_reason):
+                c, jev, _ = make()
+                self.warm(c)
+                begin(c, prompt, turn="t2")
+                self.assertEqual(send_id(c, "high", "t2", "r2"), "high")
+                self.assertEqual((last_receipt()["reason_code"], len(jev.calls)), (expected_reason, 1))
+        # Tool failure with allow_raise=False escalates to cap with 0 Jev calls.
+        c_fail, jev_fail, _ = make()
+        self.warm(c_fail)
+        c_fail.record_tool_outcome(
+            {"tool": "terminal", "ok": False, "error": "boom"}, session_id=SESSION, task_id=SESSION
+        )
+        self.assertEqual(send_id(c_fail, "high", "t1", "r2"), "high")
+        self.assertEqual((last_receipt()["reason_code"], len(jev_fail.calls)), ("kept_requested_after_tool_failure", 1))
 
     def test_latch_resets_on_idle_hour_cap_change_model_change_and_mode_switch(self):
         from hermes_switchyard import reasoning_effort_adapter as adapter

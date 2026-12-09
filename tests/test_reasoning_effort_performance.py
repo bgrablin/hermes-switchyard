@@ -326,11 +326,12 @@ class DecisionBudgetTests(unittest.TestCase):
         typesafe = make(lambda: slow, client_identity=lambda: {"endpoint": jev_client.TYPESAFE_ENDPOINT})
         self.assertEqual(decide(typesafe, WORK[0], "t1"), "high")
         self.assertEqual(last_receipt()["reason_code"], TIMEOUT)
-        # Once a client is pooled, its own endpoint decides: a double without one gets 0.4 s.
-        double = make(TextJev, client_identity=lambda: {"endpoint": jev_client.DEFAULT_ENDPOINT})
-        self.assertEqual(double.deadline_seconds, 0.7)
-        decide(double, WORK[0], "t1")
-        self.assertEqual(double.deadline_seconds, 0.4)
+        # Switching routes updates the default budget immediately on the next call.
+        route = [jev_client.TYPESAFE_ENDPOINT]
+        switched = make(lambda: slow, client_identity=lambda: {"endpoint": route[0]})
+        self.assertEqual(switched.deadline_seconds, 0.4)
+        route[0] = jev_client.DEFAULT_ENDPOINT
+        self.assertEqual(switched.deadline_seconds, 0.7)
 
     def test_slow_jev_keeps_the_cap_within_the_budget_and_the_late_answer_is_discarded(self):
         slow = SlowJev(0.65)

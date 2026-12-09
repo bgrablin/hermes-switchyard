@@ -2,13 +2,13 @@
 
 **Opt-in (default off).** When enabled (`adaptive_reasoning_effort: true`), you set `/reasoning` to the most effort you're willing to pay for, and Switchyard asks whether each turn really needs that much. Saying "thanks!" doesn't need `high` effort, while "deploy to prod" does. Inspect decisions anytime with `/switchyard effort status`, `/switchyard effort summary`, or `hermes switchyard stats` (Switchyard does not append `Reasoning: …` lines to assistant replies).
 
-> **Performance trade-off:** Enabling adaptive effort registers `llm_request` middleware on every model call, adds up to the Jev deadline (0.4 s default) before dispatch on non-trivial turns, and **changing effort across turns can invalidate warm provider prompt caches** on routes that key caches on reasoning/effort parameters. Leave it off unless you want that trade-off.
+> **Performance trade-off:** Enabling adaptive effort registers `llm_request` middleware on every model call, adds up to the Jev deadline (`0.7 s` OpenRouter / `0.4 s` direct TypeSafe by default) before dispatch on cold non-trivial turns, and changing effort across turns can invalidate warm provider prompt caches. Once a session has a warm cached prefix (`>= 16,000` observed or replayed tokens), Switchyard holds the wire effort monotonically for the 1-hour cache window with no Jev calls to avoid oscillating back down. Leave adaptive effort off unless you want that trade-off.
 
 The rules:
 
 - **Your level is the cap.** Switchyard can go lower, never higher, unless you explicitly allow one step up after a failed tool call (`adaptive_reasoning_effort_allow_raise`).
 - **One decision per turn by default.** Mid-turn step adaptation (`adaptive_reasoning_effort_step_adaptation`) is also off by default.
-- **Easy turns are decided locally.** Greetings and thanks need no Jev call at all.
+- **Obvious turns are decided locally.** Greetings/thanks lower locally (`local_trivial`), and unmistakable coding/debugging turns (tracebacks, unified diffs, fenced debugging code, multi-file refactors, root-cause investigations) keep your cap locally (`kept_requested_local_high_effort`) with no Jev call.
 - **When in doubt, your level wins.** On a timeout, error, invalid answer, or privacy refusal, your level goes out unchanged.
 - **Opt in when you want it.** Enable with `hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort true` and start a fresh session. Once adaptive effort is enabled, use `/switchyard effort pin` to lock a single session to your `/reasoning` level without disabling the setting globally.
 
@@ -46,6 +46,8 @@ Switchyard no longer registers `transform_llm_output` and does **not** append `R
 Plain-language reasons reported in `status`:
 
 - `local decision` (lowered on your machine, no Jev call)
+- `high-effort request (local)` (unmistakable coding/debugging turn kept at your cap, no Jev call)
+- `held for warm prompt cache` (warm `>= 16k`-token prefix held monotonically for the 1-hour cache window, no Jev call; shown in `status` as `warm-cache hold: <level>`)
 - `consequential request`
 - `after a tool failure`
 - `after a write`
@@ -70,10 +72,11 @@ Switchyard effort summary (this session)
   cloud decisions: 3, p50 190 ms, p95 240 ms
   local decisions: 1
   cached reuses: 0
+  warm-cache holds: 0
   estimated tokens saved: ~500 output (est., 1 of 1 lowered requests measured)
 ```
 
-- **`local decisions`** counts trivial turns decided on your machine (`local_trivial`). They aren't cloud calls and add no latency sample.
+- **`local decisions`** counts turns decided on your machine without calling Jev (`local_trivial` and `kept_requested_local_high_effort`). They aren't cloud calls and add no latency sample.
 - **`not adapted`** counts pass-through requests: pinned, excluded model, no room, or no host effort.
 - **Without a measured baseline**, the last line reads `estimated tokens saved: unknown (no measured baseline yet)`.
 
@@ -195,6 +198,8 @@ The captured text lives only in memory for the current turn and is cleared when 
 - The cap and pin rules still apply. After a tool call in the same turn, Switchyard asks Jev again.
 - Delegated tasks never use this shortcut, because they have no user message of their own.
 
+**High-effort coding turns keep your cap locally.** Before calling Jev, Switchyard checks up to 16,000 characters of the current message for unmistakable coding/debugging work: a Python traceback or 2+ stack frames, a unified diff (`diff --git` / `@@ ... @@`), a fenced code block of 5+ non-empty lines with a debugging cue, a refactor naming 2+ files or "across multiple/all files/modules", or an explicit root-cause investigation. Single-line `?` questions never trigger the cue rules. Matching turns keep your cap locally with zero Jev calls (`kept_requested_local_high_effort`).
+
 **No room, no call.** If the requested level is outside the route's ladder, or there's no lower level within the cap (for example `low` on OpenAI Codex models), there's no Jev call and your level is sent.
 
 **A `/reasoning` change sets a new cap.**
@@ -231,7 +236,7 @@ Limits on step asks:
 
 After a write tool, the next request goes back to your level with no Jev call (`kept_requested_after_write`). Set `adaptive_reasoning_effort_step_adaptation` to `false` for one decision per turn.
 
-**Normal messages are never rewritten, but prompt caches can still miss.** Only request-scoped effort (or OpenRouter Claude `verbosity`) fields change (aside from stripping legacy persisted Switchyard receipt lines from older histories when adaptive-effort middleware is active) — however, providers that include reasoning/effort parameters in their prompt-cache key can invalidate a warm cache when effort shifts between turns or steps.
+**Monotonic warm-cache hold.** Only request-scoped effort (or OpenRouter Claude `verbosity`) fields change (aside from stripping legacy persisted Switchyard receipt lines from older histories when adaptive-effort middleware is active). Once a session has a warm cached prefix (`>= 16,000` cached tokens observed via `post_api_request`, or estimated from system prompt plus replayed history through the last assistant turn), Switchyard holds the wire effort monotonically for the 1-hour cache window (`warm_cache_latched`, no Jev calls): it never lowers back down, and only rises monotonically up to your cap on a failed tool call, local high-effort/high-stakes turn, or scan-blocked turn. The hold releases automatically after 1 hour idle, a `/reasoning` cap change, a model/route change, or `/switchyard effort pin|auto`.
 
 **Delegated tasks keep their own state.** A subagent or background fork that shares the session ID but runs under a different task ID gets its own level, model, mode, cached choice, and tool outcomes. It never changes the foreground cap or mode, and `/switchyard effort` neither reads nor changes it.
 
@@ -250,8 +255,8 @@ After a write tool, the next request goes back to your level with no Jev call (`
 | `adaptive_reasoning_effort` | `false` | Opt-in master switch. `false` (default) keeps the feature off, sends no message text, and registers no `llm_request` middleware. |
 | `adaptive_reasoning_effort_mode` | `auto` | Starting mode for new sessions when adaptive effort is enabled: `auto` or `pinned`. |
 | `adaptive_reasoning_effort_exclude_models` | `["typesafe/jev-router*"]` | Model name patterns (case-insensitive wildcards, such as `["typesafe/jev-router*", "*astra*"]`) that are never touched and never trigger a Jev call. Defaults to `["typesafe/jev-router*"]` so Switchyard does not stack a second Jev decision in front of OpenRouter's `typesafe/jev-router` (whose handling of client-sent effort is unverified live). Setting this list explicitly replaces the default; set `[]` to include every model. |
-| `adaptive_reasoning_effort_allow_raise` | `false` | Opt-in. When `true`, `auto` may go one level above your level while the latest tool call has failed. It drops back after the next successful tool call or a new turn. |
-| `adaptive_reasoning_effort_deadline_seconds` | `0.4` | How long to wait for Jev, from 0.1 to 1.5 s. On timeout, your level is sent unchanged. |
+| `adaptive_reasoning_effort_allow_raise` | `false` | Opt-in. When `true`, `auto` may go one level above your level after a failed tool call; once raised, the higher level holds for the rest of that turn and resets on the next turn. |
+| `adaptive_reasoning_effort_deadline_seconds` | `0.0` | How long to wait for Jev: `0.0` (default) uses the route default (`0.7 s` on OpenRouter, `0.4 s` on direct TypeSafe); explicit values from `0.1` to `1.5` s apply on every route. In `hermes switchyard status --json`, `settings.deadline_seconds` is `null` when using the route default (in-session `session_status()` shows the resolved float). On timeout, your level is sent unchanged. |
 | `adaptive_reasoning_effort_step_adaptation` | `false` | Opt-in. When `true`, allows bounded step-level asks after routine read-only rounds (at most one level below yours). `false` (default) makes one decision per turn. |
 | `adaptive_reasoning_effort_receipt_mode` | `auto` | Retained for compatibility (`auto`, `always`, `off`). Switchyard no longer appends receipt lines to replies; inspect via `/switchyard effort status` or `summary`. |
 | `adaptive_reasoning_effort_receipt_line` | `true` | Legacy on/off (`true` → `auto`, `false` → `off`). Prefer `adaptive_reasoning_effort_receipt_mode`. |
@@ -301,9 +306,9 @@ Model routing (`jev_model_route`) stays advisory (`applied: false`). This featur
 
 | Group | Reason codes |
 | --- | --- |
-| Decided | `jev_selected`, `jev_step_selected`, `local_trivial` (with `jev_called: false`), `cached`, `cached_unchanged` |
+| Decided | `jev_selected`, `jev_step_selected`, `local_trivial` (`jev_called: false`), `warm_cache_latched` (`jev_called: false`), `cached`, `cached_unchanged` |
 | Passed through | `no_room`, `pinned`, `excluded_model`, `no_host_effort`, `reasoning_disabled`, `unsupported_route`, `disabled` |
-| Kept your level | `invalid_choice`, `kept_requested_on_jev_timeout`, `kept_requested_on_jev_failure`, `kept_requested_ack_required`, `kept_requested_no_task_text`, `kept_requested_restricted_text`, `kept_requested_high_stakes`, `kept_requested_after_tool_failure`, `kept_requested_after_write`, `kept_requested_low_confidence`, `kept_requested_metadata_change_request`, `kept_requested_metadata_high_stakes` |
+| Kept your level | `invalid_choice`, `kept_requested_local_high_effort` (`jev_called: false`), `kept_requested_on_jev_timeout`, `kept_requested_on_jev_failure`, `kept_requested_ack_required`, `kept_requested_no_task_text`, `kept_requested_restricted_text`, `kept_requested_high_stakes`, `kept_requested_after_tool_failure`, `kept_requested_after_write`, `kept_requested_low_confidence`, `kept_requested_metadata_change_request`, `kept_requested_metadata_high_stakes` |
 
 A metadata-only decision also has `scan_reason` `metadata_only`.
 
