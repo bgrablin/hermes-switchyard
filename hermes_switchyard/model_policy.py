@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from .routing import DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD, route_model
 
@@ -106,12 +106,18 @@ def recommend_approved_model(
     registry: Any,
     registry_version: Any,
     valid_until: Any,
-    client: Any,
+    client: Any = None,
+    client_factory: Callable[[], Any] | None = None,
     public_or_sanitized_data_ack: bool = False,
     capability_fit_threshold: float = DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Return a typed recommendation without changing the active Hermes route."""
+    """Return a typed recommendation without changing the active Hermes route.
+
+    Pass ``client`` to reuse a caller-owned client, or ``client_factory`` to have
+    this function build one only after the registry checks pass and close it after
+    the route call. A factory error propagates unchanged to the caller.
+    """
     version = registry_version if type(registry_version) is str else ""
     if not version.strip():
         return _base("invalid_registry", version, "registry_version_missing")
@@ -125,6 +131,9 @@ def recommend_approved_model(
         candidates, metadata = _validate_registry(registry)
     except (TypeError, ValueError):
         return _base("invalid_registry", version, "registry_validation_failed")
+    owned_client = None
+    if client is None and callable(client_factory):
+        owned_client = client = client_factory()
     try:
         routed = route_model(
             task=task,
@@ -140,6 +149,10 @@ def recommend_approved_model(
         # A syntactically valid but malformed Jev response is a provider-response
         # failure, not a caller request error. Fail closed to the typed contract.
         return _base("provider_unavailable", version, "invalid_response")
+    finally:
+        close = getattr(owned_client, "close", None)
+        if callable(close):
+            close()
     if routed.get("status") != "selected":
         eligible = routed.get("eligible_candidates") or []
         excluded = routed.get("excluded_candidates") or []

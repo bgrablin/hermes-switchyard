@@ -15,10 +15,10 @@ Find the right page for what you want to do. Pages near the top are for everyone
 
 | Page | Feature | On by default? |
 | --- | --- | --- |
-| [Adaptive reasoning effort](ADAPTIVE-REASONING-EFFORT.md) | Lowers `/reasoning` on easy turns and shows a `Reasoning: …` receipt line | Yes |
-| [Automatic skill routing: setup](AUTOMATIC-SETUP.md) | Picks and loads a matching skill each turn | Yes |
+| [Adaptive reasoning effort](ADAPTIVE-REASONING-EFFORT.md) | Lowers `/reasoning` on easy turns, never above your cap; inspect with `/switchyard effort status` | No (opt-in) |
+| [Automatic skill routing: setup](AUTOMATIC-SETUP.md) | Picks and loads a matching skill each turn | No (opt-in) |
 | [Automatic skill routing: how it works](AUTOMATIC-INTEGRATION.md) | The full flow, privacy gates, receipts, and diagnostics | — (reference) |
-| [Browser and desktop computer use](DOM-BROWSER-BACKEND.md) | `jev_computer_use` for public web pages and desktop apps | Tool only; the model calls it |
+| [Browser and desktop computer use](DOM-BROWSER-BACKEND.md) | `jev_computer_use` for public web pages and desktop apps | No (opt-in tool; `computer_use_enabled: true`) |
 | [Automatic source prefetch](SOURCE-FINDER.md) | Finds an exact passage in a file you name | No (opt-in pilot) |
 | [Tool review, screening, output handling, and browser cache](FEATURE-EXPANSION.md) | Consequential tool gate, smart approval provider, retrieval screening, repeated-line compaction, cross-tool stuck advice, browser plan cache, and `scan-catalog` | No (opt-in) |
 | [Approved model routing](MODEL-ROUTING.md) | Recommends a model from your approved list; never switches | Tool only; advisory |

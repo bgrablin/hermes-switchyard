@@ -2210,9 +2210,12 @@ class ReasoningEffortController:
             state.outcomes.append(summary)
             state.outcomes = state.outcomes[-MAX_TOOL_OUTCOMES:]
             stuck = summary["status"] in _FAILED_OUTCOME_STATUSES
-            if stuck != state.stuck:
-                state.stuck = stuck
+            if stuck and not state.stuck:
                 state.dirty = True
+            # Recovery in the same turn keeps the current choice: re-asking Jev here
+            # could drop effort mid-turn and bust the prompt cache (#217). The next
+            # turn boundary clears the flag and re-evaluates.
+            state.stuck = stuck
             # Step metadata for the current tool round: closed-set kind and failure only.
             kind = classify_tool_kind(outcome.get("tool") or outcome.get("tool_name"))
             state.round_seen = True

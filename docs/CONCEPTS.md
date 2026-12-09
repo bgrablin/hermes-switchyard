@@ -38,7 +38,7 @@ Many models accept a **reasoning effort** level such as `low`, `medium`, or `hig
 
 ### Tools and toolsets
 
-A **tool** is a function the main model can call, such as `jev_skill_select`. Hermes groups tools into **toolsets**, and a session can only call tools whose toolset is turned on for that session. Switchyard registers seven tools in two toolsets: `hermes_switchyard` and `computer_use`. "Registered" (Hermes knows about the tool) and "callable" (this session can use it) are different things. `hermes switchyard status` checks both. See [Confirm what a session exposes](SETUP.md#confirm-what-a-session-exposes).
+A **tool** is a function the main model can call, such as `jev_skill_select`. Hermes groups tools into **toolsets**, and a session can only call tools whose toolset is turned on for that session. Switchyard registers seven tools, all in the `hermes_switchyard` toolset. Six are offered by default; `jev_computer_use` is offered only when `computer_use_enabled: true`. "Registered" (Hermes knows about the tool) and "callable" (this session can use it) are different things. `hermes switchyard status` checks both. See [Confirm what a session exposes](SETUP.md#confirm-what-a-session-exposes).
 
 ### Turns, sessions, and profiles
 

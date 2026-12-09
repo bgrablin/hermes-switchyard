@@ -211,5 +211,93 @@ class ApprovedModelPolicyTests(unittest.TestCase):
         self.assertEqual(result_b["status"], "abstained")
 
 
+class ClosingClient(FakeClient):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+class ApprovedModelClientLifecycleTests(unittest.TestCase):
+    NOW = datetime(2026, 9, 19, tzinfo=timezone.utc)
+
+    def _recommend(self, factory, **overrides):
+        kwargs = {
+            "task": "public terminal task",
+            "requirements": {"data_classes": ["public"], "tool_capabilities": ["terminal"]},
+            "registry": REGISTRY,
+            "registry_version": "2026-09",
+            "valid_until": "2026-12-31T00:00:00+00:00",
+            "client_factory": factory,
+            "public_or_sanitized_data_ack": True,
+            "now": self.NOW,
+        }
+        kwargs.update(overrides)
+        return recommend_approved_model(**kwargs)
+
+    def test_rejected_registry_never_builds_a_client(self):
+        cases = {
+            "missing_version": ({"registry_version": ""}, "invalid_registry"),
+            "invalid_deadline": ({"valid_until": "not-a-date"}, "invalid_registry"),
+            "expired": ({"valid_until": "2026-01-01T00:00:00+00:00"}, "stale_registry"),
+            "empty": ({"registry": []}, "invalid_registry"),
+            "malformed": ({"registry": [{"id": "x"}]}, "invalid_registry"),
+        }
+        for name, (overrides, status) in cases.items():
+            with self.subTest(name):
+                built = []
+                result = self._recommend(lambda: built.append(1) or ClosingClient(), **overrides)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(built, [])
+
+    def test_valid_registry_builds_once_and_closes_on_success(self):
+        clients = []
+
+        def factory():
+            clients.append(ClosingClient())
+            return clients[-1]
+
+        result = self._recommend(factory)
+        self.assertEqual(result["status"], "selected")
+        self.assertEqual(len(clients), 1)
+        self.assertEqual(clients[0].closed, 1)
+
+    def test_owned_client_is_closed_when_provider_fails(self):
+        for error, reason in (
+            (RuntimeError("down"), "jev_provider_unavailable"),
+            (ValueError("bad"), "invalid_response"),
+            (KeyError("unexpected"), None),
+        ):
+            with self.subTest(type(error).__name__):
+                clients = []
+
+                def factory(error=error):
+                    clients.append(ClosingClient(error=error))
+                    return clients[-1]
+
+                if reason is None:
+                    with self.assertRaises(KeyError):
+                        self._recommend(factory)
+                else:
+                    result = self._recommend(factory)
+                    self.assertEqual(result["status"], "provider_unavailable")
+                    self.assertEqual(result["abstention_reason"], reason)
+                self.assertEqual(len(clients), 1)
+                self.assertEqual(clients[0].closed, 1)
+
+    def test_factory_error_propagates_and_explicit_client_is_not_closed(self):
+        def broken():
+            raise RuntimeError("no credentials")
+
+        with self.assertRaises(RuntimeError):
+            self._recommend(broken)
+        caller_owned = ClosingClient()
+        result = self._recommend(lambda: self.fail("factory used"), client=caller_owned)
+        self.assertEqual(result["status"], "selected")
+        self.assertEqual(caller_owned.closed, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
