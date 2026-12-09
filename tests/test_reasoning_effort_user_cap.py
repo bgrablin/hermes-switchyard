@@ -184,9 +184,14 @@ class EffortReplayTests(unittest.TestCase):
         self.assertEqual(list(client.calls[-1][1]["reasoning_effort"]["criteria"])[-1], "high")
         self.assertTrue(client.calls[-1][0]["latest_tool_failed"])
         self.assertIn("one wire level above", client.calls[-1][1]["reasoning_effort"]["instructions"])
+        # The raise holds for the rest of the turn with no Jev call, so no mid-turn drop.
         self.ok_tool(controller)
         client.choice = "medium"
-        self.assertEqual(self.call(controller, codex_request("medium")), "medium")
+        calls = len(client.calls)
+        self.assertEqual(self.call(controller, codex_request("medium")), "high")
+        self.assertEqual(len(client.calls), calls)
+        # The next turn starts at the user's level again.
+        self.assertEqual(self.call(controller, codex_request("medium"), turn="t2"), "medium")
         self.assertEqual(list(client.calls[-1][1]["reasoning_effort"]["criteria"])[-1], "medium")
         self.assertFalse(client.calls[-1][0]["latest_tool_failed"])
         self.assertIn("stop at the level the user selected", client.calls[-1][1]["reasoning_effort"]["instructions"])

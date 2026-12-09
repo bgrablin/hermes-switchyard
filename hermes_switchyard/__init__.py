@@ -37,7 +37,6 @@ from .egress import (
 from .model_policy import recommend_approved_model
 from .model_route_adapter import register_model_route_adapter
 from .reasoning_effort_adapter import (
-    DEFAULT_ADAPTIVE_REASONING_DEADLINE_SECONDS,
     append_effort_record,
     effort_stats,
     register_reasoning_effort_adapter,
@@ -1839,12 +1838,9 @@ def register(ctx):
         ),
         client_factory=client,
         public_or_sanitized_data_ack=standing_ack,
-        # Bounded to 0.1-1.5 s by the adapter; 0.4 s by default (measured warm Jev p95).
-        deadline_seconds=ctx_get_config(
-            ctx,
-            "adaptive_reasoning_effort_deadline_seconds",
-            default=DEFAULT_ADAPTIVE_REASONING_DEADLINE_SECONDS,
-        ),
+        # Bounded to 0.1-1.5 s by the adapter; unset or 0 uses the route default
+        # (0.7 s on OpenRouter, 0.4 s on direct TypeSafe).
+        deadline_seconds=ctx_get_config(ctx, "adaptive_reasoning_effort_deadline_seconds", default=0.0),
         client_identity=cache_identity,
         mode=str(ctx_get_config(ctx, "adaptive_reasoning_effort_mode", default="auto") or "auto"),
         exclude_models=ctx_get_config(ctx, "adaptive_reasoning_effort_exclude_models", default=None),

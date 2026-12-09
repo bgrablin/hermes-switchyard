@@ -222,5 +222,129 @@ class LocalTrivialVisibilityTests(unittest.TestCase):
         self.assertNotIn("thanks", json.dumps(records))
 
 
+HIGH = "kept_requested_local_high_effort"
+LATCHED = "warm_cache_latched"
+HIGH_EFFORT = (
+    'Traceback (most recent call last):\n  File "app.py", line 3, in <module>\nKeyError: 1',
+    "diff --git a/x.py b/x.py\n@@ -1,2 +1,2 @@\n-a\n+b",
+    "fix this bug:\n```\ndef f(x):\n    a = x\n    b = a + 1\n    c = b * 2\n    return c / 0\n```",
+    "refactor parser.py and lexer.py to share one tokenizer",
+    "Refactor the retry helpers across all modules",
+    "Investigate the flaky upload test and find the root cause",
+)
+ROUTINE_WORK = (
+    "what is a race condition?",
+    "how do I find the root cause of a bug?",
+    "refactor the parser module",
+    "format this list as a table",
+    "explain this:\n```\nx = 1\n```",
+    "ok\n```\nls -la\n```",
+    "summarize the differences between parser.py and lexer.py?",
+)
+
+
+class LocalHighEffortTests(unittest.TestCase):
+    def test_unmistakable_coding_turns_keep_the_cap_with_no_jev_call(self):
+        for text in HIGH_EFFORT:
+            with self.subTest(text=text):
+                controller, jev, _ = make()
+                begin(controller, text)
+                first, second = no_network()
+                with first, second:
+                    self.assertEqual(send(controller, "high"), "high")
+                    self.assertEqual(send(controller, "high"), "high")  # cached for the turn
+                self.assertEqual(jev.calls, [])
+                self.assertEqual(controller.session_status()["summary"]["local_decisions"], 1)
+
+    def test_routine_work_never_matches_and_still_reaches_jev(self):
+        from hermes_switchyard.reasoning_effort_adapter import local_high_effort_request
+
+        for text in ROUTINE_WORK:
+            with self.subTest(text=text):
+                self.assertFalse(local_high_effort_request(text))
+        controller, jev, _ = make()
+        begin(controller, "status ping")
+        self.assertEqual(send(controller, "high"), "low")
+        self.assertEqual(len(jev.calls), 1)
+
+
+def send_id(controller, effort, turn, request_id, *, model=OPUS["model"], request=None):
+    request = request or opus_request(effort)
+    context = {**OPUS, "model": model}
+    result = controller.on_llm_request(
+        request, session_id=SESSION, task_id=SESSION, turn_id=turn, api_request_id=request_id, **context
+    )
+    return sent_effort(request, result)
+
+
+def cached(controller, request_id, tokens):
+    controller.build_post_api_request_hook()(
+        api_request_id=request_id, session_id=SESSION,
+        usage={"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": tokens, "cache_write_tokens": 0},
+    )
+
+
+class WarmCacheLatchTests(unittest.TestCase):
+    def warm(self, controller):
+        """Turn 1 is lowered while the cache is cold; then a 20k cached prefix is reported."""
+        begin(controller, "status ping", turn="t1")
+        self.assertEqual(send_id(controller, "high", "t1", "r1"), "low")
+        cached(controller, "r1", 20_000)
+
+    def test_warm_cache_holds_the_level_and_only_rises(self):
+        controller, jev, _ = make()
+        self.warm(controller)
+        # Jev would keep high for this request; the warm cache holds low with no call.
+        begin(controller, "refactor the parser module", turn="t2")
+        self.assertEqual(send_id(controller, "high", "t2", "r2"), "low")
+        self.assertEqual((last_receipt()["reason_code"], len(jev.calls)), (LATCHED, 1))
+        status = controller.session_status()
+        self.assertEqual((status["warm_cache_hold"], status["summary"]["warm_cache_holds"]), ("low", 1))
+        self.assertIn("warm-cache holds: 1", controller.handle_command("effort summary"))
+        # A local high-effort turn raises the hold to the cap; a later routine turn stays there.
+        begin(controller, HIGH_EFFORT[0], turn="t3")
+        self.assertEqual(send_id(controller, "high", "t3", "r3"), "high")
+        self.assertEqual(last_receipt()["reason_code"], HIGH)
+        begin(controller, "status ping", turn="t4")
+        self.assertEqual(send_id(controller, "high", "t4", "r4"), "high")
+        self.assertEqual((last_receipt()["reason_code"], len(jev.calls)), (LATCHED, 1))
+
+    def test_large_replayed_prefix_latches_before_cache_usage_arrives(self):
+        controller, jev, _ = make()
+        begin(controller, "status ping", turn="t1")
+        self.assertEqual(send(controller, "high", turn="t1"), "low")
+        request = opus_request("high")
+        request["messages"] = [
+            {"role": "user", "content": "x" * 70_000},
+            {"role": "assistant", "content": "synthetic answer"},
+            {"role": "user", "content": "refactor the parser module"},
+        ]
+        begin(controller, "refactor the parser module", turn="t2")
+        self.assertEqual(send_id(controller, "high", "t2", "r2", request=request), "low")
+        self.assertEqual((last_receipt()["reason_code"], len(jev.calls)), (LATCHED, 1))
+
+    def test_latch_resets_on_idle_hour_cap_change_model_change_and_mode_switch(self):
+        from hermes_switchyard import reasoning_effort_adapter as adapter
+
+        resets = {
+            "idle": lambda c, clock: clock.__setitem__(0, clock[0] + adapter.WARM_CACHE_TTL_SECONDS + 1),
+            "mode": lambda c, clock: c.handle_command("effort auto"),
+        }
+        for name in ("idle", "mode", "cap", "model"):
+            with self.subTest(reset=name):
+                clock = [1000.0]
+                with patch.object(adapter.time, "monotonic", side_effect=lambda: clock[0]):
+                    controller, jev, _ = make()
+                    self.warm(controller)
+                    if name in resets:
+                        resets[name](controller, clock)
+                    begin(controller, "refactor the parser module", turn="t2")
+                    cap = "xhigh" if name == "cap" else "high"
+                    model = "claude-opus-4-6" if name == "model" else OPUS["model"]
+                    self.assertEqual(send_id(controller, cap, "t2", "r2", model=model), cap)
+                    self.assertEqual(len(jev.calls), 2, "a reset makes a fresh decision")
+                    self.assertNotEqual(last_receipt()["reason_code"], LATCHED)
+
+
 if __name__ == "__main__":
     unittest.main()
