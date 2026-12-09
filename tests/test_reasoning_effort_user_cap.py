@@ -480,6 +480,36 @@ class EffortReplayTests(unittest.TestCase):
                 receipt, data_dir=Path(tmp) / "effort-history.jsonl",
             ))
 
+    def test_history_refuses_windows_reparse_points(self):
+        """A history file or data directory flagged as a reparse point is never read or written."""
+        from hermes_switchyard import receipt_state
+
+        class ReparsePoint:
+            def __init__(self, info):
+                self._info = info
+                self.st_file_attributes = receipt_state._WINDOWS_REPARSE_POINT
+
+            def __getattr__(self, name):
+                return getattr(self._info, name)
+
+        receipt = {"session_id": "s1", "mode": "auto", "requested_effort": "high", "effort": "low"}
+        real_lstat = Path.lstat
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(append_effort_record(receipt, data_dir=tmp))
+            history = Path(tmp) / "effort-history.jsonl"
+            size = history.stat().st_size
+            for label, target in (("file", history), ("directory", Path(tmp))):
+                def flagged_lstat(path, target=target):
+                    info = real_lstat(path)
+                    return ReparsePoint(info) if path == target else info
+
+                with self.subTest(label), patch.object(Path, "lstat", flagged_lstat):
+                    self.assertEqual(read_effort_history(data_dir=tmp), [])
+                    self.assertFalse(append_effort_record(receipt, data_dir=tmp))
+                    self.assertEqual(effort_stats(data_dir=tmp)["records"], 0)
+                self.assertEqual(history.stat().st_size, size)
+            self.assertEqual(len(read_effort_history(data_dir=tmp)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

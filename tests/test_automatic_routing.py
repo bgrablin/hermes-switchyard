@@ -315,6 +315,78 @@ class SessionLoadedExclusionTests(HermesHomeTestCase):
         self.assertEqual(override["metadata"]["skill_recommendation"]["status"], "explicit_override")
         self.assertEqual(offered_log, [])
 
+    def test_nameless_tool_result_counts_only_when_it_answers_a_skill_view_call(self):
+        import json as _json
+
+        from hermes_switchyard.automatic import _live_session_loaded_skills
+
+        audit = "audit-helper"
+        payload = _json.dumps({"success": True, "name": audit, "content": "# Audit\nSteps."})
+
+        def calls(*entries):
+            return {"role": "assistant", "content": "", "tool_calls": list(entries)}
+
+        def answer(call_id, key="tool_call_id"):
+            return {"role": "tool", key: call_id, "content": payload}
+
+        view = {"id": "call-view", "type": "function", "function": {"name": "skill_view", "arguments": "{}"}}
+        search = {"id": "call-search", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}
+        not_loaded = {
+            "no call id": [{"role": "tool", "content": payload}],
+            "no matching skill_view call": [calls(view), answer("call-other")],
+            "answers a web_search call": [calls(search), answer("call-search")],
+            "answer before its call": [answer("call-view"), calls(view)],
+            "malformed tool calls": [
+                calls(
+                    None, 1, "skill_view", {"id": "m1", "function": "skill_view"},
+                    {"function": {"name": "skill_view"}}, {"id": 7, "name": "skill_view"},
+                    {"id": "", "name": "skill_view"}, {"id": "m2", "function": None, "name": ["skill_view"]},
+                ),
+                {"role": "assistant", "tool_calls": "skill_view"},
+                {"role": "assistant", "tool_calls": {"id": "m3", "name": "skill_view"}},
+                answer("m1"), answer(7), answer(""), answer("m2"), answer("m3"),
+            ],
+        }
+        for label, history in not_loaded.items():
+            with self.subTest(label):
+                self.assertEqual(_live_session_loaded_skills(history), frozenset())
+
+        loaded = {
+            "function shape": [calls(search, view), answer("call-search"), answer("call-view")],
+            "flat name shape": [calls({"id": "call-flat", "name": "skill_view"}), answer("call-flat")],
+            "call_id shape": [
+                calls({"call_id": "call-resp", "name": "skill_view"}),
+                answer("call-resp", key="call_id"),
+            ],
+        }
+        for label, history in loaded.items():
+            with self.subTest(label):
+                self.assertEqual(_live_session_loaded_skills(history), frozenset({audit}))
+
+        # Through the hook: only the answered skill_view call removes the candidate from routing.
+        offered_log: list[list[str]] = []
+        hook = self._hosted_hook(
+            [{"name": audit, "description": "Audit Switchyard routing behavior."}, *CANDIDATES], offered_log
+        )
+        for turn, label in enumerate(not_loaded):
+            hook(
+                user_message="Diagnose an exiting Docker Compose container",
+                session_id="s-nameless",
+                turn_id=f"miss-{turn}",
+                conversation_history=not_loaded[label],
+            )
+            self.assertIn(audit, offered_log[-1], label)
+            self.assertEqual(hook.last_receipt["excluded_count"], 0, label)
+        hook(
+            user_message="Diagnose an exiting Docker Compose container",
+            session_id="s-nameless",
+            turn_id="hit",
+            conversation_history=loaded["function shape"],
+        )
+        self.assertNotIn(audit, offered_log[-1])
+        self.assertIn(SKILL, offered_log[-1])
+        self.assertEqual(hook.last_receipt["excluded_count"], 1)
+
     def test_all_candidates_already_loaded_skips_hosted_call_cleanly(self):
         offered_log: list[list[str]] = []
         hook = self._hosted_hook(CANDIDATES, offered_log)
@@ -338,16 +410,26 @@ class SessionLoadedExclusionTests(HermesHomeTestCase):
     def test_untrusted_deeply_nested_json_and_many_markers_never_crash_or_stall(self):
         import time
 
+        from hermes_switchyard import automatic
         from hermes_switchyard.automatic import _extract_marker_names, _live_session_loaded_skills
 
         nested_tool = '{"success": true, "content": ' + ("[" * 1200) + "0" + ("]" * 1200) + "}"
         nested_marker = "[Switchyard pre-loaded skill: " + ("[" * 1200) + "]"
+        view_call = {"id": "call-nested", "type": "function", "function": {"name": "skill_view", "arguments": "{}"}}
         poisoned_history = [
             {"role": "tool", "content": nested_tool},
             {"role": "tool", "name": "skill_view", "content": nested_tool},
+            {"role": "assistant", "content": "", "tool_calls": [view_call]},
+            {"role": "tool", "tool_call_id": "call-nested", "content": nested_tool},
             {"role": "user", "content": nested_marker},
         ]
-        self.assertEqual(_live_session_loaded_skills(poisoned_history), frozenset())
+        with mock.patch.object(
+            automatic, "_extract_tool_skill_view_name", wraps=automatic._extract_tool_skill_view_name
+        ) as parse:
+            self.assertEqual(_live_session_loaded_skills(poisoned_history), frozenset())
+        # The named result and the nameless result answering the skill_view call both reach
+        # the parser and fail open; the nameless result with no call id is never parsed.
+        self.assertEqual(parse.call_count, 2)
 
         offered_log: list[list[str]] = []
         hook = self._hosted_hook(CANDIDATES, offered_log)

@@ -2092,6 +2092,25 @@ def _extract_tool_skill_view_name(content: Any) -> str | None:
     return receipt_state.safe_identifier(payload.get("name"))
 
 
+def _skill_view_call_ids(tool_calls: Any) -> set[str]:
+    """Return the call ids of the ``skill_view`` calls in one assistant ``tool_calls`` list."""
+    ids: set[str] = set()
+    if not isinstance(tool_calls, (list, tuple)):
+        return ids
+    for call in tool_calls:
+        if not isinstance(call, Mapping):
+            continue
+        function = call.get("function")
+        name = function.get("name") if isinstance(function, Mapping) else call.get("name")
+        if name != "skill_view":
+            continue
+        for key in ("id", "call_id"):
+            value = call.get(key)
+            if isinstance(value, str) and value:
+                ids.add(value)
+    return ids
+
+
 def _live_session_loaded_skills(messages: list[Any] | None) -> frozenset[str]:
     """Return skill names whose SKILL.md body is currently intact in ``messages``.
 
@@ -2099,10 +2118,16 @@ def _live_session_loaded_skills(messages: list[Any] | None) -> frozenset[str]:
     (Switchyard preloads, model ``skill_view`` loads, and Hermes ``/skill``
     invocations) do not steal softmax mass or trigger redundant hosted routing
     until compaction or rewind removes them from context.
+
+    A tool result counts only when it is named ``skill_view``, or when it is
+    nameless and its call id answers an earlier assistant ``skill_view`` call.
+    Any other nameless result is ignored, so unrelated tool output cannot mark
+    a skill loaded.
     """
     if not messages:
         return frozenset()
     loaded: set[str] = set()
+    skill_view_call_ids: set[str] = set()
     for message in messages:
         if not isinstance(message, Mapping):
             continue
@@ -2118,10 +2143,17 @@ def _live_session_loaded_skills(messages: list[Any] | None) -> frozenset[str]:
                         _PRELOAD_MARKER_PREFIX in text or _SLASH_SKILL_PREFIX in text
                     ):
                         loaded |= _extract_marker_names(text)
+        elif role == "assistant":
+            skill_view_call_ids |= _skill_view_call_ids(message.get("tool_calls"))
         elif role == "tool":
             tool_name = message.get("name") or message.get("tool_name")
-            if tool_name is not None and tool_name != "skill_view":
-                continue
+            if tool_name:
+                if tool_name != "skill_view":
+                    continue
+            else:
+                call_id = message.get("tool_call_id") or message.get("call_id")
+                if not isinstance(call_id, str) or call_id not in skill_view_call_ids:
+                    continue
             name = _extract_tool_skill_view_name(message.get("content"))
             if name:
                 loaded.add(name)

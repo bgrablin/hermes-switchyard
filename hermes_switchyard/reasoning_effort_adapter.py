@@ -3771,6 +3771,30 @@ def effort_history_path(data_dir: Any = None) -> Path | None:
     return resolved / EFFORT_HISTORY_FILE_NAME if resolved is not None else None
 
 
+def _is_history_file(info: os.stat_result) -> bool:
+    """A single-link regular file that is not a Windows reparse point."""
+    from . import receipt_state
+
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and not (getattr(info, "st_file_attributes", 0) & receipt_state._WINDOWS_REPARSE_POINT)
+    )
+
+
+def _is_history_dir(path: Path) -> bool:
+    """A real directory: not a symlink and not a Windows reparse point such as a junction."""
+    from . import receipt_state
+
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & receipt_state._WINDOWS_REPARSE_POINT
+    )
+
+
 def append_effort_record(
     receipt: Mapping[str, Any],
     *,
@@ -3787,7 +3811,7 @@ def append_effort_record(
     """
     try:
         global _LAST_EFFORT_LINE_COUNT
-        from . import receipt_history
+        from . import receipt_history, receipt_state
 
         path = effort_history_path(data_dir)
         if path is None:
@@ -3799,6 +3823,9 @@ def append_effort_record(
             separators=(",", ":"),
             allow_nan=False,
         )
+        # Refuse a symlinked or junctioned data directory before the lock file is created in it.
+        if not _is_history_dir(receipt_state._ensure_private_dir(path.parent)):
+            return False
         with receipt_history._HistoryLock(path.with_name(EFFORT_HISTORY_LOCK_NAME)) as locked:
             if not locked:
                 return False
@@ -3806,7 +3833,7 @@ def append_effort_record(
                 before = path.lstat()
             except FileNotFoundError:
                 before = None
-            if before is not None and (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1):
+            if before is not None and not _is_history_file(before):
                 return False
             key = str(path)
             cached = _LAST_EFFORT_LINE_COUNT
@@ -3843,13 +3870,13 @@ def read_effort_history(*, data_dir: Any = None, since: Any = None, now: Any = N
     from . import receipt_history
 
     path = effort_history_path(data_dir)
-    if path is None:
+    if path is None or not _is_history_dir(path.parent):
         return []
     try:
         info = path.lstat()
     except OSError:
         return []
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if not _is_history_file(info):
         return []
     records: list[dict[str, Any]] = []
     cutoff = None
@@ -3955,7 +3982,7 @@ def effort_stats(*, since: Any = None, data_dir: Any = None, now: Any = None) ->
     if path is not None:
         try:
             info = path.lstat()
-            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            if _is_history_file(info) and _is_history_dir(path.parent):
                 file_size = info.st_size
         except OSError:
             file_size = None
