@@ -2253,6 +2253,7 @@ def build_pre_llm_call_hook(
     context_max_chars: Callable[[], int | None] | None = None,
     skill_view_recorder: Callable[..., Any] | None = None,
     predictive_stager: Any = None,
+    min_catalog_size: Any = 0,
 ) -> Callable[..., dict[str, Any] | None] | None:
     """Build a genuine Hermes ``pre_llm_call`` callback, or disable it.
 
@@ -2262,9 +2263,16 @@ def build_pre_llm_call_hook(
     it is called only after a pre-loaded SKILL.md fits ``context_max_chars``.
     ``predictive_stager`` is the opt-in post-turn stager; its staged result can
     preload a skill with no blocking Jev call or narrow hosted routing.
+    ``min_catalog_size`` (0 disables) skips routing, with zero Jev requests, when
+    an auto-discovered catalog has fewer skills than the floor.
     """
     if enabled is not True:
         return None
+    catalog_floor = (
+        min_catalog_size
+        if type(min_catalog_size) is int and 0 < min_catalog_size <= 100_000
+        else 0
+    )
     if consumer_mode not in {"advisory", "load"}:
         raise ValueError("consumer_mode must be advisory or load")
     if consumer_mode == "load" and skill_loader is None:
@@ -2607,6 +2615,57 @@ def build_pre_llm_call_hook(
                 "status": "explicit_override",
                 "selected": None,
                 "explicit_skill": override,
+                "source": "none",
+                "loaded_once": False,
+                **contract,
+            }
+            setattr(on_pre_llm_call, "last_result", dict(result))
+            setattr(on_pre_llm_call, "last_receipt", dict(receipt))
+            setattr(on_pre_llm_call, "last_metadata", dict(metadata))
+            setattr(on_pre_llm_call, "last_routing_metadata", dict(metadata))
+            response = {"metadata": metadata}
+            if turn_key is not None:
+                consumed_turns[turn_key] = dict(response)
+                while len(consumed_turns) > DEFAULT_CACHE_SIZE:
+                    consumed_turns.popitem(last=False)
+            return response
+
+        # Small auto-discovered catalogs already fit Hermes' inline skills index
+        # cheaply, so turn-start routing below the operator floor is skipped.
+        if (
+            catalog_floor
+            and not configured
+            and recommender.routing_mode != "off"
+            and len(candidates) < catalog_floor
+        ):
+            result = {
+                "status": "abstained",
+                "selected": None,
+                "source": "none",
+                "abstention_reason": "small_catalog_bypass",
+                "routing_mode": recommender.routing_mode,
+                "routing_status": "hosted_skipped",
+                "routing_reason": "small_catalog_bypass",
+                "hosted_attempted": False,
+                "hosted_skipped": "small_catalog_bypass",
+                "candidate_count": len(candidates),
+                "candidates_considered": [],
+                "cache_hit": False,
+                "request_count": 0,
+            }
+            contract = build_consumption_contract(
+                delivery_status="not_delivered",
+                adoption_status="not_applicable",
+            )
+            receipt = _attach_consumption_contract(build_routing_receipt(result), contract)
+            recommender.last_receipt = receipt
+            persist_failed = not _persist_receipt(receipt)
+            record_history(receipt)
+            metadata = redacted_routing_metadata(result)
+            _mark_persist_failure(metadata, persist_failed)
+            metadata["skill_recommendation"] = {
+                "status": "abstained",
+                "selected": None,
                 "source": "none",
                 "loaded_once": False,
                 **contract,

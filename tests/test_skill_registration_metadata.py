@@ -10,11 +10,15 @@ SKILL_PATH = Path(plugin.__file__).parent / "skills" / "hermes-switchyard-operat
 
 
 class BaseContext:
+    expose_operations_skill = True
+
     def __init__(self):
         self.skills = []
         self.tools = []
 
     def get_config(self, key, default=None):
+        if key == "expose_operations_skill":
+            return self.expose_operations_skill
         return default
 
     def register_tool(self, **kwargs):
@@ -40,6 +44,23 @@ class SkillRegistrationMetadataTests(unittest.TestCase):
     def setUp(self):
         plugin.reset_runtime_status()
         self.addCleanup(plugin.reset_runtime_status)
+
+    def test_operations_skill_is_hidden_by_default(self):
+        for context in (CurrentContext, LegacyContext, KwargsContext):
+            for value in (False, None, "true"):
+                with self.subTest(context=context.__name__, value=value):
+                    ctx = context()
+                    ctx.expose_operations_skill = value
+                    plugin.register(ctx)
+                    self.assertEqual(ctx.skills, [])
+                    self.assertIn("jev_assess", ctx.tools)
+
+    def test_manifest_keeps_operations_skill_opt_in(self):
+        manifest = (Path(plugin.__file__).parents[1] / "plugin.yaml").read_text(encoding="utf-8")
+        self.assertIn(
+            "  expose_operations_skill: {type: bool, default: false,", manifest,
+        )
+        self.assertTrue(SKILL_PATH.is_file())
 
     def test_bundled_description_is_registered_exactly(self):
         lines = SKILL_PATH.read_text(encoding="utf-8").splitlines()

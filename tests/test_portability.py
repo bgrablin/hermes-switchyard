@@ -96,8 +96,8 @@ class PortabilityTests(unittest.TestCase):
                     def __init__(self):
                         self.skill_path = None
 
-                    def get_config(self, _key, default=None):
-                        return default
+                    def get_config(self, key, default=None):
+                        return True if key == "expose_operations_skill" else default
 
                     def register_auxiliary_task(self, *_args, **_kwargs):
                         pass

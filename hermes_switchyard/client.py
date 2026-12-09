@@ -484,8 +484,9 @@ def _ssl_context() -> ssl.SSLContext:
             return _SSL_CONTEXT[1]
         context = None
         try:
-            from agent.ssl_verify import resolve_httpx_verify
+            from .host_compat import require_host_attr
 
+            resolve_httpx_verify = require_host_attr("agent.ssl_verify", "resolve_httpx_verify")
             resolved = resolve_httpx_verify()
             if _is_verifying_ssl_context(resolved):
                 context = resolved

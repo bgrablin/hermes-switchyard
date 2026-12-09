@@ -1457,6 +1457,71 @@ class CopilotAdoptionContractFollowupTests(HermesHomeTestCase):
         self.assertEqual(recommendation["delivery_status"], "skipped")
         self.assertEqual(recommendation["adoption_status"], "suppressed")
 
+    def _small_catalog_hook(self, constructed, **kwargs):
+        def client_factory():
+            constructed.append(True)
+            return DecisionClient(api_key="fixture-key", transport=lambda payload: {})
+
+        hook = build_pre_llm_call_hook(
+            enabled=True,
+            routing_mode="hosted_sanitized",
+            public_or_sanitized_data_ack=True,
+            client_factory=client_factory,
+            consumer_mode="advisory",
+            **kwargs,
+        )
+        assert hook is not None
+        catalog = tuple(
+            {"name": f"skill-{n}", "description": f"Manage synthetic service {n} deployments."}
+            for n in range(3)
+        )
+        with mock.patch(
+            "hermes_switchyard.automatic.discover_available_skill_candidates",
+            return_value=catalog,
+        ):
+            hook(
+                user_message="Diagnose why the synthetic service deployment keeps restarting.",
+                session_id="session-small-catalog",
+                turn_id="turn-1",
+            )
+        return hook
+
+    def test_small_discovered_catalog_below_floor_skips_routing_without_jev(self):
+        constructed = []
+        hook = self._small_catalog_hook(constructed, min_catalog_size=40)
+        self.assertEqual(constructed, [])
+        for key, value in {
+            "status": "abstained",
+            "abstention_reason": "small_catalog_bypass",
+            "routing_status": "hosted_skipped",
+            "routing_reason": "small_catalog_bypass",
+            "hosted_attempted": False,
+            "request_count": 0,
+            "candidate_count": 3,
+        }.items():
+            self.assertEqual(hook.last_result[key], value, key)
+        self.assertEqual(hook.last_receipt["hosted_skip_reason"], "small_catalog_bypass")
+        self.assertEqual(hook.last_receipt["request_count"], 0)
+        self.assertEqual(hook.last_receipt["delivery_status"], "not_delivered")
+
+    def test_small_catalog_floor_is_off_by_default_invalid_or_met(self):
+        for floor in (0, -5, True, "40", 1.5, 3):
+            with self.subTest(floor=floor):
+                hook = self._small_catalog_hook([], min_catalog_size=floor)
+                self.assertNotEqual(hook.last_result.get("abstention_reason"), "small_catalog_bypass")
+        hook = self._small_catalog_hook([])
+        self.assertNotEqual(hook.last_result.get("abstention_reason"), "small_catalog_bypass")
+
+    def test_small_catalog_floor_never_applies_to_configured_candidates(self):
+        hook = self._small_catalog_hook(
+            [],
+            min_catalog_size=40,
+            configured_candidates=[
+                {"name": "docker-management", "description": "Manage Docker containers and Compose services."},
+            ],
+        )
+        self.assertNotEqual(hook.last_result.get("abstention_reason"), "small_catalog_bypass")
+
     def test_load_mode_mandatory_excluding_all_candidates_skips_hosted(self):
         """adoption_capable must preflight mandatory policy before hosted work."""
         constructed = []

@@ -114,6 +114,34 @@ class AsyncDecisionService:
             self._counts["ready_hits"] += 1
             return future.result(), metadata
 
+    def active(self, key: Hashable) -> bool:
+        """True while ``key`` is queued, running, or finished successfully within the TTL."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return False
+            future, at, _ = entry
+            if future.cancelled() or time.monotonic() - at > self._ttl:
+                return False
+            return not future.done() or future.exception() is None
+
+    def peek_ready(self, key: Hashable) -> tuple[Any, dict[str, Any]] | None:
+        """Like :meth:`pop_ready`, but leaves a finished decision for later readers."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            future, at, metadata = entry
+            if not future.done():
+                self._counts["not_ready_misses"] += 1
+                return None
+            if future.cancelled() or future.exception() is not None or time.monotonic() - at > self._ttl:
+                self._entries.pop(key)
+                self._counts["errors"] += 1
+                return None
+            self._counts["ready_hits"] += 1
+            return future.result(), metadata
+
     def stats(self) -> dict[str, int]:
         with self._lock:
             counts = dict(self._counts)

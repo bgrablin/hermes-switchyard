@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from fnmatch import fnmatch
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from . import host_compat
 from .async_decisions import AsyncDecisionService
 from .client import request_budget_scope
 from .egress_redaction import redact_for_jev
@@ -35,10 +37,26 @@ MAX_OUTPUT_CHARS = 100_000
 MAX_OUTPUT_BYTES = MAX_OUTPUT_CHARS * 4
 MAX_RUNS_PER_EDIT = 2
 MAX_ENTRIES = 32
-MAX_DIRTY_SESSIONS = 256
+MAX_TAINTED_SESSIONS = 256
 TTL_SECONDS = 180.0
-_SKIP = {".git", "__pycache__"}
+MAX_PATCH_PATHS = 64
+_SKIP = frozenset({
+    ".git", "__pycache__", ".venv", "venv", "node_modules", ".tox", ".nox", ".pytest_cache",
+    ".mypy_cache", ".ruff_cache", "build", "dist", ".eggs",
+})
+# V4A patch headers, matched as leniently as Hermes' own patch parser.
+_V4A_FILE = re.compile(r"\*\*\*\s*(?:Update|Add|Delete)\s+File:\s*(.+)")
+_V4A_MOVE_TO = re.compile(r"\*\*\*\s*Move\s+to:\s*(.+)")
+_V4A_MOVE_FILE = re.compile(r"\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)")
 _ERRORS = {"error", "failed", "blocked", "interrupted"}
+# Commands that can change a session's persistent shell state (Hermes keeps the local
+# terminal's environment between calls), matched at the start of any shell segment.
+_SHELL_STATE = re.compile(
+    r"(?:^|[;&|(){}`\n])\s*(?:"
+    r"(?:export|unset|alias|unalias|source|set|shopt|declare|typeset|readonly|local|eval|exec|ulimit"
+    r"|umask|hash|trap|function|enable|builtin|deactivate|workon|conda|mamba|micromamba|nvm|pyenv"
+    r"|rbenv|asdf|direnv|chruby|sdk)\b|\.\s|[A-Za-z_][A-Za-z0-9_]*\+?=|[A-Za-z_][\w-]*\s*\(\s*\))"
+)
 _PRIVATE_ENV = {"HOME", "TMPDIR", "TEMP", "TMP"}
 _PROVIDER_KEYS = {"OPENROUTER_API_KEY", "TYPESAFE_API_KEY"}
 
@@ -282,11 +300,26 @@ def _workspace_digest(root: Path, recipe: Recipe, env: dict[str, str], env_diges
     inputs = _snapshot_inputs(root, recipe, destination)
     if inputs is None:
         return None
-    return _digest((recipe.id, recipe.version, recipe.argv, env_digest, interpreter, inputs))
+    # Bound to the host-local backend: a cached entry can never stand in for another backend.
+    return _digest(("local", recipe.id, recipe.version, recipe.argv, env_digest, interpreter, inputs))
 
 
 def _clean_text(text: str) -> bool:
     return _effort_scan_reason(text) is None and redact_for_jev(text) == (text, None)
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate ``proc`` and (on POSIX) its isolated process group."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _run_bounded(
@@ -302,6 +335,7 @@ def _run_bounded(
         cwd=cwd,
         env=env,
         shell=False,
+        start_new_session=(os.name == "posix"),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
@@ -319,10 +353,7 @@ def _run_bounded(
                 total += len(chunk)
                 if total > MAX_OUTPUT_BYTES:
                     overflow = True
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                    _kill_process_tree(proc)
                     return
                 chunks.append(chunk)
         finally:
@@ -336,15 +367,39 @@ def _run_bounded(
     try:
         returncode = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _kill_process_tree(proc)
         proc.wait()
         reader.join(timeout=1.0)
         return None
     reader.join(timeout=1.0)
     if overflow or reader.is_alive():
+        _kill_process_tree(proc)
         return None
     text = b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     return returncode, text[:MAX_OUTPUT_CHARS]
+
+
+def _v4a_paths(patch: Any) -> list[str] | None:
+    """Every path a V4A patch touches, in order; None when it names none or too many."""
+    if not isinstance(patch, str):
+        return None
+    paths: list[str] = []
+    for line in patch.splitlines():
+        line = line.strip()
+        if move := _V4A_MOVE_FILE.match(line):
+            found = list(move.groups())
+        elif match := _V4A_FILE.match(line) or _V4A_MOVE_TO.match(line):
+            found = [match.group(1)]
+        else:
+            continue
+        for path in (item.strip() for item in found):
+            if not path:
+                return None
+            if path not in paths:
+                paths.append(path)
+        if len(paths) > MAX_PATCH_PATHS:
+            return None
+    return paths or None
 
 
 def _session_key(kwargs: Mapping[str, Any]) -> str:
@@ -353,6 +408,30 @@ def _session_key(kwargs: Mapping[str, Any]) -> str:
         if isinstance(value, str) and value:
             return value
     return ""
+
+
+def _active_cwd(context: Mapping[str, Any]) -> str | None:
+    """Where a terminal call without ``workdir`` runs, as Hermes resolves it.
+
+    The hook's ``cwd``, else the session's recorded terminal cwd, else the
+    scope-aware ``TERMINAL_CWD``, else this process's cwd. Returns None under
+    a terminal policy refusal so callers never fall back to the ambient env.
+    """
+    cwd = context.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return os.path.expanduser(cwd.strip())
+    recorded = host_compat.session_cwd(context.get("task_id"))
+    if recorded is not None:
+        return os.path.expanduser(recorded)
+    ok, configured = host_compat.scope_terminal_cwd()
+    if not ok:
+        return None
+    if configured is not None:
+        return configured
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
 
 
 class SpeculativeVerifier:
@@ -368,11 +447,15 @@ class SpeculativeVerifier:
                                              ttl_seconds=TTL_SECONDS)
         self._lock = threading.Lock()
         self._closed = False
-        self._cache: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
-        self._dirty_sessions: OrderedDict[str, None] = OrderedDict()
+        self._edit_gen = 0
+        # Advanced by every non-recipe terminal call; a result is reusable only while unchanged.
+        self._cmd_gen = 0
+        # (expires, cmd_gen, returncode, output) per (command, workspace identity).
+        self._cache: OrderedDict[tuple[str, str], tuple[float, int, int, str]] = OrderedDict()
+        self._shell_tainted: OrderedDict[str, None] = OrderedDict()
         self._counts = dict.fromkeys((
             "edits_seen", "jev_calls", "jev_errors", "runs_completed", "runs_failed",
-            "cache_hits", "cache_misses", "stale_misses",
+            "cache_hits", "cache_misses", "stale_misses", "policy_fallthroughs",
         ), 0)
 
     def enabled(self) -> bool:
@@ -409,23 +492,39 @@ class SpeculativeVerifier:
                 or str(result.get("status")).lower() in _ERRORS
             ):
                 return
-            path = self._root / Path(args.get("path") or args.get("file_path"))
-            relative = path.relative_to(self._root).as_posix()
-            if relative == "." or not _paths_without_links(path):
+            explicit = args.get("path") or args.get("file_path")
+            raw_paths = [explicit] if explicit else _v4a_paths(args.get("patch")) if tool_name == "patch" else None
+            if not raw_paths:
                 return
-            if _clean_text(relative):
-                self._count("edits_seen")
-                self._service.submit(relative, lambda: self._verify(relative))
+            edited: list[str] = []
+            for raw in raw_paths:
+                path = self._root / Path(raw)
+                relative = path.relative_to(self._root).as_posix()
+                if relative == "." or not _paths_without_links(path) or not _clean_text(relative):
+                    return
+                if relative not in edited:
+                    edited.append(relative)
+            with self._lock:
+                self._edit_gen += 1
+                gen = self._edit_gen
+            self._count("edits_seen")
+            self._service.submit(tuple(edited), lambda: self._verify(edited, gen))
         except Exception:  # noqa: BLE001 -- observing an edit cannot affect its result
             return
 
-    def _verify(self, relative: str) -> None:
-        if not self.enabled():
+    def _superseded(self, gen: int | None) -> bool:
+        """True when a newer edit has arrived since this run was submitted."""
+        return gen is not None and self._edit_gen != gen
+
+    def _verify(self, edited_paths: str | list[str], gen: int | None = None) -> None:
+        if not self.enabled() or self._superseded(gen):
             return
+        if isinstance(edited_paths, str):
+            edited_paths = [edited_paths]
         recipes = [r for r in self._recipes.values() if _clean_text(r.id) and _clean_text(r.description)]
         if not recipes:
             return
-        state = {"edited_paths": [relative], "recipes": [{"id": r.id, "description": r.description} for r in recipes]}
+        state = {"edited_paths": list(edited_paths), "recipes": [{"id": r.id, "description": r.description} for r in recipes]}
         questions = {}
         for i, recipe in enumerate(recipes):
             questions[f"affected_{i}"] = {
@@ -439,7 +538,7 @@ class SpeculativeVerifier:
             with closing(self._client()) as client, request_budget_scope(
                 client, max_requests=1, deadline_seconds=self._deadline,
             ):
-                if not self.enabled():
+                if not self.enabled() or self._superseded(gen):
                     return
                 self._count("jev_calls")
                 answers = client.decide(state, questions, public_or_sanitized_data_ack=True)["answers"]
@@ -455,10 +554,12 @@ class SpeculativeVerifier:
             self._count("jev_errors")
             return
         for _, recipe in sorted(ranked, key=lambda item: item[0], reverse=True)[:MAX_RUNS_PER_EDIT]:
-            if self.enabled():
-                self._execute(recipe)
+            if self.enabled() and not self._superseded(gen):
+                self._execute(recipe, gen)
 
-    def _execute(self, recipe: Recipe) -> None:
+    def _execute(self, recipe: Recipe, gen: int | None = None) -> None:
+        with self._lock:
+            cmd_gen = self._cmd_gen  # before the snapshot: any later unknown command invalidates it
         try:
             with tempfile.TemporaryDirectory(prefix="switchyard-spec-") as directory:
                 snapshot, home = Path(directory) / "workspace", Path(directory) / "home"
@@ -469,18 +570,17 @@ class SpeculativeVerifier:
                 identity = _workspace_digest(self._root, recipe, env, env_digest, snapshot)
                 if identity is None:
                     raise ValueError("verification inputs unavailable")
-                if not self.enabled():
+                if not self.enabled() or self._superseded(gen):
                     return
                 outcome = _run_bounded(recipe.argv, cwd=snapshot, env=env, timeout=recipe.timeout_seconds)
                 if outcome is None:
                     raise ValueError("verification exceeded timeout or output cap")
                 returncode, output = outcome
-            result = json.dumps({"output": output, "exit_code": returncode}, ensure_ascii=False)
             if self.enabled():
                 with self._lock:
-                    if not self._closed:
+                    if not self._closed and not self._superseded(gen):
                         key = (recipe.command, identity)
-                        self._cache[key] = (time.monotonic() + TTL_SECONDS, result)
+                        self._cache[key] = (time.monotonic() + TTL_SECONDS, cmd_gen, returncode, output)
                         self._cache.move_to_end(key)
                         if len(self._cache) > MAX_ENTRIES:
                             self._cache.popitem(last=False)
@@ -488,34 +588,66 @@ class SpeculativeVerifier:
         except Exception:  # noqa: BLE001 -- failed speculation leaves normal tool dispatch intact
             self._count("runs_failed")
 
-    def _mark_dirty(self, session: str) -> None:
+    def _record_unknown_command(self, session: str, command: str) -> None:
         with self._lock:
-            self._dirty_sessions[session] = None
-            self._dirty_sessions.move_to_end(session)
-            while len(self._dirty_sessions) > MAX_DIRTY_SESSIONS:
-                self._dirty_sessions.popitem(last=False)
+            self._cmd_gen += 1
+            if _SHELL_STATE.search(command):
+                self._shell_tainted[session] = None
+                self._shell_tainted.move_to_end(session)
+                while len(self._shell_tainted) > MAX_TAINTED_SESSIONS:
+                    self._shell_tainted.popitem(last=False)
 
     def tool_execution(self, tool_name="", args=None, next_call=None, **kwargs) -> Any:
         if tool_name == "terminal":
             session = _session_key(kwargs)
             raw_command = args.get("command") if isinstance(args, Mapping) else None
             command = raw_command.strip() if isinstance(raw_command, str) else ""
-            try:
-                if self.enabled() and isinstance(args, Mapping):
-                    if (result := self._lookup(args, command, session)) is not None:
-                        return result
-            except Exception:  # noqa: BLE001 -- fail open without catching downstream exceptions
-                pass
             if command not in self._recipes:
-                self._mark_dirty(session)
+                self._record_unknown_command(session, command)
+            else:
+                try:
+                    if self.enabled() and isinstance(args, Mapping):
+                        if (result := self._serve(args, command, session, kwargs)) is not None:
+                            return result
+                except Exception:  # noqa: BLE001 -- fail open without catching downstream exceptions
+                    pass
         return next_call(args)
 
-    def _lookup(self, args: Mapping, command: str, session: str) -> str | None:
+    def _serve(self, args: Mapping, command: str, session: str, context: Mapping[str, Any]) -> str | None:
+        """Return a cached result shaped like Hermes' own, or None to take normal dispatch."""
+        entry = self._lookup(args, command, session, context)
+        if entry is None:
+            return None
+        returncode, output = entry
+        # This middleware runs before Hermes' authorization, so a hit must pass the same checks.
+        if not host_compat.authorize_speculative_terminal(command, args, context):
+            self._count("policy_fallthroughs")
+            return None
+        workdir = args.get("workdir")
+        result = host_compat.finalize_terminal_result(
+            command=command, returncode=returncode, output=output,
+            workdir=workdir if isinstance(workdir, str) and workdir.strip() else None,
+            command_cwd=str(self._root), context=context,
+        )
+        if result is None:
+            result = _fallback_result(command, returncode, output)
+        if not isinstance(result, str):
+            return None
+        self._count("cache_hits")
+        return result
+
+    def _lookup(self, args: Mapping, command: str, session: str,
+                context: Mapping[str, Any] | None = None) -> tuple[int, str] | None:
         if args.get("timeout") is not None or any(
             args.get(key) for key in ("background", "pty", "notify", "notify_on_complete")
         ):
             return None
+        ctx = context or {}
+        if not host_compat.terminal_backend_is_local(ctx.get("task_id")):
+            return None
         workdir = args.get("workdir")
+        if workdir is None or (isinstance(workdir, str) and not workdir.strip()):
+            workdir = _active_cwd(ctx)
         if not isinstance(workdir, str) or not workdir.strip():
             return None
         target = Path(workdir)
@@ -525,18 +657,40 @@ class SpeculativeVerifier:
         if recipe is None:
             return None
         with self._lock:
-            if session in self._dirty_sessions:
+            if session in self._shell_tainted:
+                return None
+            # Fast path: skip walking/hashing workspace files unless an unexpired matching entry exists.
+            now = time.monotonic()
+            has_fresh = any(
+                cmd == recipe.command and expires > now and gen == self._cmd_gen
+                for (cmd, _), (expires, gen, _, _) in self._cache.items()
+            )
+            if not has_fresh:
+                stale = any(
+                    cmd == recipe.command and expires > now
+                    for (cmd, _), (expires, _, _, _) in self._cache.items()
+                )
+                self._counts["stale_misses" if stale else "cache_misses"] += 1
                 return None
         identity = _workspace_digest(self._root, recipe, *_execution_env(recipe))
         if not self.enabled():
             return None
         with self._lock:
             now = time.monotonic()
-            result = self._cache.get((recipe.command, identity))
-            if result is not None and result[0] > now:
-                self._counts["cache_hits"] += 1
-                return result[1]
+            entry = self._cache.get((recipe.command, identity))
+            if entry is not None and entry[0] > now and entry[1] == self._cmd_gen:
+                return entry[2], entry[3]
             stale = any(cmd == recipe.command and expires > now
-                        for (cmd, _), (expires, _) in self._cache.items())
+                        for (cmd, _), (expires, *_rest) in self._cache.items())
             self._counts["stale_misses" if stale else "cache_misses"] += 1
         return None
+
+
+def _fallback_result(command: str, returncode: int, output: str) -> str | None:
+    """Redacted ``{"output", "exit_code"}`` JSON for hosts without the terminal finalizer."""
+    safe = host_compat.redact_terminal_output(output, command)
+    if safe is None:
+        safe, reason = redact_for_jev(output)
+        if safe is None or reason is not None:
+            return None
+    return json.dumps({"output": safe, "exit_code": returncode}, ensure_ascii=False)

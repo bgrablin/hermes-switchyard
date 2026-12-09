@@ -224,7 +224,7 @@ speculative_verification_recipes:
     inputs: ["src/**/*.py", "tests/**/*.py"]
 ```
 
-A matching foreground terminal call reuses a completed result only when it passes an explicit absolute `workdir` resolving to the configured root, the command matches the recipe verbatim (ignoring outer whitespace), no non-recipe `terminal` command has mutated that session's shell environment, and the declared inputs (contents and execute bits) and execution identity still match. Jev receives the edited relative path and screened recipe IDs and descriptions; use public or sanitized names and descriptions because local screening is not DLP. A terminal cache miss uses normal Hermes dispatch immediately without waiting for background work.
+A matching foreground terminal call reuses a completed result only when it passes an explicit absolute `workdir` resolving to the configured root, the command matches the recipe verbatim (ignoring outer whitespace), no non-recipe `terminal` command has run since that verification started (and none in that session has changed persistent shell state), the declared inputs (contents and execute bits) and execution identity still match, and Hermes' own pre-dispatch checks (hosted-scope refusal, compressed-argument guard, hardline policy, and `pre_tool_call` hooks) would run the call unchanged. A reused result goes through Hermes' foreground terminal finalizer (secret redaction, truncation, and exit-code hints) when the host provides it. Jev receives the edited relative path and screened recipe IDs and descriptions; use public or sanitized names and descriptions because local screening is not DLP. A terminal cache miss uses normal Hermes dispatch immediately without waiting for background work.
 
 ## Automatic skill recommendations
 
