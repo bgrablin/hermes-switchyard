@@ -75,7 +75,23 @@ OPTIONAL_RECEIPT_FIELDS = frozenset({
     "input_chars",
     "hosted_gate",
     "offered_names",
+    "staging",
 })
+STAGING_MODES = frozenset({"zero_rtt", "shortlist", "fallback"})
+STAGING_REASONS = frozenset({
+    "zero_rtt_hit",
+    "shortlist_hit",
+    "no_stage",
+    "stale_stage",
+    "pivot_fallback",
+    "egress_denied",
+    "bypassed",
+    "empty_or_unmatched",
+    "disabled",
+    "error",
+})
+STAGING_FIELDS = frozenset({"mode", "reason", "narrowed_count"})
+MAX_STAGING_NARROWED = 1024
 HOSTED_GATE_REASONS = frozenset(
     {
         "choice_confidence_below_threshold",
@@ -889,6 +905,24 @@ def _normalize_offered_names(value: Any) -> list[str] | None:
     return list(value)
 
 
+def normalize_staging(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or set(value) != STAGING_FIELDS:
+        return None
+    mode = value.get("mode")
+    reason = value.get("reason")
+    narrowed = value.get("narrowed_count")
+    if (
+        type(mode) is not str
+        or mode not in STAGING_MODES
+        or type(reason) is not str
+        or reason not in STAGING_REASONS
+        or type(narrowed) is not int
+        or not 0 <= narrowed <= MAX_STAGING_NARROWED
+    ):
+        return None
+    return {"mode": mode, "reason": reason, "narrowed_count": narrowed}
+
+
 def normalize_receipt(receipt: Any) -> dict[str, Any] | None:
     """Return a receipt valid by construction, or None when malformed.
 
@@ -955,6 +989,11 @@ def normalize_receipt(receipt: Any) -> dict[str, Any] | None:
         if normalized_offered is None:
             return None
         receipt["offered_names"] = normalized_offered
+    if "staging" in receipt and receipt["staging"] is not None:
+        normalized_staging = normalize_staging(receipt["staging"])
+        if normalized_staging is None:
+            return None
+        receipt["staging"] = normalized_staging
     receipt["verified"] = False
     return receipt
 
@@ -1102,6 +1141,10 @@ def validate_receipt(receipt: Any) -> bool:
                 return False
             if normalize_hosted_gate(gate) is None:
                 return False
+    if "staging" in receipt:
+        staging = receipt["staging"]
+        if staging is not None and normalize_staging(staging) != staging:
+            return False
     abstention_reason = receipt["abstention_reason"]
     if abstention_reason is not None and safe_reason(abstention_reason) is None:
         return False

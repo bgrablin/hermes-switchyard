@@ -109,6 +109,45 @@ _LIVE_STATUS_READERS: dict[str, Callable[[], dict[str, Any]]] = {}
 PROVIDERS = ("typesafe", "openrouter")
 
 
+def _active_host_context_engine() -> str | None:
+    """Return Hermes' configured ``context.engine`` name, or None when host config is unavailable."""
+    try:
+        config = require_host_attr("hermes_cli.config", "load_config")()
+    except Exception:  # noqa: BLE001 -- offline or non-Hermes host
+        return None
+    if not isinstance(config, dict):
+        return None
+    context_cfg = config.get("context")
+    if isinstance(context_cfg, dict):
+        engine = context_cfg.get("engine")
+        if isinstance(engine, str) and engine.strip():
+            return engine.strip()
+    return "compressor"
+
+
+def _status_with_retained_history(
+    projection_status: Any,
+    cache_status: Any,
+) -> tuple[Any, Any]:
+    """Enrich CLI status payloads with persisted projection counts and active host engine."""
+    if isinstance(projection_status, dict):
+        from .predictive_projection import projection_stats
+
+        enriched_proj = dict(projection_status)
+        enriched_proj["retained_history"] = projection_stats()
+        projection_status = enriched_proj
+    if isinstance(cache_status, dict):
+        enriched_cache = dict(cache_status)
+        active_engine = _active_host_context_engine()
+        engine_name = enriched_cache.get("engine_name") or "switchyard-cache-locked"
+        enriched_cache["active_in_host"] = (
+            None if active_engine is None else (active_engine == engine_name)
+        )
+        enriched_cache["host_context_engine"] = active_engine
+        cache_status = enriched_cache
+    return projection_status, cache_status
+
+
 def _runtime_status_value(key: str) -> Any:
     reader = _LIVE_STATUS_READERS.get(key)
     if callable(reader):
@@ -1063,6 +1102,10 @@ def _cli_handler(args):
         effective_provider = _effective_provider()
         credential_missing = not _credential_ready(credential_presence, effective_provider)
         status = _overall_status(credential_presence, exposure, effective_provider)
+        projection_status, cache_status = _status_with_retained_history(
+            _runtime_status_value("predictive_field_projection"),
+            _runtime_status_value("cache_locked_compaction"),
+        )
         payload = {
             "plugin": "hermes-switchyard",
             "plugin_version": _plugin_version(),
@@ -1079,11 +1122,11 @@ def _cli_handler(args):
             "model_route_adapter": _RUNTIME_STATUS.get("model_route_adapter"),
             "reasoning_effort_adapter": _RUNTIME_STATUS.get("reasoning_effort_adapter"),
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
-            "predictive_field_projection": _runtime_status_value("predictive_field_projection"),
+            "predictive_field_projection": projection_status,
             "cohort_delegation_routing": _runtime_status_value("cohort_delegation_routing"),
             "speculative_verification": _runtime_status_value("speculative_verification"),
             "predictive_skill_staging": _runtime_status_value("predictive_skill_staging"),
-            "cache_locked_compaction": _runtime_status_value("cache_locked_compaction"),
+            "cache_locked_compaction": cache_status,
             "tool_exposure": exposure,
             "toolset_composition": _toolset_composition(),
         }
@@ -1249,8 +1292,11 @@ def _cli_handler(args):
             if since is None:
                 print("--since requires a window such as 30m, 24h, 7d, or 2w.")
                 return 2
+        from .predictive_projection import projection_stats
+
         stats = receipt_history.routing_stats(since=since)
         stats["reasoning_effort"] = effort_stats(since=since)
+        stats["field_projection"] = projection_stats(since=since)
         indent = None if getattr(args, "json_output", False) else 2
         print(json.dumps(stats, ensure_ascii=False, sort_keys=True, indent=indent, allow_nan=False))
         return 0

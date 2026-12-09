@@ -2694,6 +2694,7 @@ def build_pre_llm_call_hook(
         # light-turn, explicit-override, and mandatory-skill gates.
         filtered_candidates = routing_candidate_pool(user_message, candidates)
         stage_mode, stage_skill, stage_pool = "fallback", None, None
+        staging_receipt: dict[str, Any] | None = None
         if (
             predictive_stager is not None
             and session_key is not None
@@ -2724,9 +2725,28 @@ def build_pre_llm_call_hook(
                     egress_authority=stage_policy.egress_authority if stage_policy is not None else None,
                     allowed_payload=stage_policy.allowed_payload if stage_from_envelope else None,
                 )
+                last_res_fn = getattr(predictive_stager, "last_resolution", None)
+                resolved = last_res_fn(session_key) if callable(last_res_fn) else None
+                if isinstance(resolved, dict):
+                    staging_receipt = receipt_state.normalize_staging(resolved)
+                if staging_receipt is None:
+                    staging_receipt = receipt_state.normalize_staging({
+                        "mode": stage_mode,
+                        "reason": (
+                            "zero_rtt_hit" if stage_mode == "zero_rtt"
+                            else "shortlist_hit" if stage_mode == "shortlist"
+                            else "no_stage"
+                        ),
+                        "narrowed_count": (
+                            1 if stage_mode == "zero_rtt"
+                            else len(stage_pool) if stage_mode == "shortlist" and stage_pool
+                            else 0
+                        ),
+                    })
             except Exception:  # noqa: BLE001 -- staging never breaks routing
                 logger.debug("predictive skill stage was not read", exc_info=True)
                 stage_mode, stage_skill, stage_pool = "fallback", None, None
+                staging_receipt = {"mode": "fallback", "reason": "error", "narrowed_count": 0}
         if (
             stage_mode == "zero_rtt"
             and isinstance(stage_skill, str)
@@ -2753,6 +2773,7 @@ def build_pre_llm_call_hook(
         else:
             if stage_mode == "zero_rtt":
                 stage_mode = "fallback"
+                staging_receipt = {"mode": "fallback", "reason": "egress_denied", "narrowed_count": 0}
             result = recommender.recommend(
                 user_message,
                 candidates=catalog_candidates,
@@ -2762,6 +2783,8 @@ def build_pre_llm_call_hook(
                 restrict_to=stage_pool if stage_mode == "shortlist" else None,
             )
         turn_receipt = build_routing_receipt(result)
+        if staging_receipt is not None:
+            turn_receipt["staging"] = dict(staging_receipt)
         setattr(on_pre_llm_call, "last_result", dict(result))
         setattr(on_pre_llm_call, "last_receipt", dict(turn_receipt))
         metadata = redacted_routing_metadata(result)
@@ -2897,10 +2920,13 @@ def build_pre_llm_call_hook(
         if predictive_stager is not None and "skill_recommendation" in metadata:
             if stage_mode == "zero_rtt":
                 metadata["skill_recommendation"]["source"] = "predictive_stage_hit"
-            metadata["predictive_skill_stage"] = {
+            stage_meta: dict[str, Any] = {
                 "mode": stage_mode,
                 "narrowed_count": len(stage_pool) if stage_mode == "shortlist" and stage_pool else 0,
             }
+            if staging_receipt is not None:
+                stage_meta["reason"] = staging_receipt["reason"]
+            metadata["predictive_skill_stage"] = stage_meta
         # The routing snapshots were taken before the final receipt save.
         # Refresh only the save outcome so they report it accurately.
         for name in ("last_metadata", "last_routing_metadata"):

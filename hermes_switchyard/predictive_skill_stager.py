@@ -89,6 +89,12 @@ MAX_DOMAIN_TOKENS = 32
 MAX_SKILL_DESCRIPTION_CHARS = 240
 ZERO_RTT_MIN_FIT = 0.80
 ZERO_RTT_MIN_SHARED_TOKENS = 2
+# On large real-world catalogs (250+ skills), require a clear outside lead
+# over an in-shortlist lexical match before discarding a valid staged shortlist.
+# Scores from automatic._rank_candidates are in [0.0, 1.0], typically ~0.05-0.08
+# for a single overlapping token and ~0.11+ for two overlapping tokens.
+PIVOT_MIN_RATIO = 1.25
+PIVOT_MIN_MARGIN = 0.02
 DOMAIN_MIN_SCORE = 0.5
 NONE_CHOICE = "abstain_none"
 _COUNTERS = ("fingerprint_jobs", "stage_jobs", "jev_errors", "zero_rtt_hits", "shortlist_hits", "pivot_fallbacks")
@@ -283,9 +289,29 @@ class PredictiveSkillStager:
         self._turns: OrderedDict[str, tuple[str | None, bool, int, str | None, str | None]] = OrderedDict()
         self._turn_seq: OrderedDict[str, int] = OrderedDict()
         self._catalogs: OrderedDict[str, tuple[tuple[str, str], ...]] = OrderedDict()
+        self._last_resolutions: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._fingerprinting: set[str] = set()
         self._invalidation_gen: int = 0
         self._counts = dict.fromkeys(_COUNTERS, 0)
+
+    def _record_resolution(self, session: str | None, mode: str, reason: str, narrowed_count: int = 0) -> None:
+        if session is None:
+            return
+        entry = {"mode": mode, "reason": reason, "narrowed_count": max(0, int(narrowed_count))}
+        with self._lock:
+            self._last_resolutions.pop(session, None)
+            self._last_resolutions[session] = entry
+            while len(self._last_resolutions) > MAX_SESSIONS:
+                self._last_resolutions.popitem(last=False)
+
+    def last_resolution(self, session_id: Any) -> dict[str, Any] | None:
+        """Return the closed-set staging outcome recorded for ``session_id`` on its latest turn."""
+        session = self._session(session_id)
+        if session is None:
+            return None
+        with self._lock:
+            entry = self._last_resolutions.get(session)
+            return dict(entry) if entry is not None else None
 
     def clear_turn(self, session_id: Any, *, drop_stage: bool = False) -> None:
         """Clear any single-use post_llm_call permit when a turn exits early (platform/override/light)."""
@@ -630,9 +656,10 @@ class PredictiveSkillStager:
         ``allowed_payload`` only; without that text the turn is not staged.
         """
         fallback: tuple[str, str | None, tuple[Any, ...] | None] = ("fallback", None, None)
-        if not self._is_enabled():
-            return fallback
         session = self._session(session_id)
+        if not self._is_enabled():
+            self._record_resolution(session, "fallback", "disabled", 0)
+            return fallback
         seq = 0
         if session is not None:
             with self._lock:
@@ -653,6 +680,7 @@ class PredictiveSkillStager:
                 if egress_allowed is not True:
                     self._stages.pop(session, None)
         if egress_allowed is not True:
+            self._record_resolution(session, "fallback", "egress_denied", 0)
             return fallback
         pool = routing_candidate_pool(user_message, candidates)
         by_name = {item["name"]: item for item in pool if isinstance(item, Mapping) and isinstance(item.get("name"), str)}
@@ -672,23 +700,32 @@ class PredictiveSkillStager:
         with self._lock:
             entry = self._stages.pop(session, None)
         if entry is None:
+            self._record_resolution(session, "fallback", "no_stage", 0)
             return fallback
         if entry.get("source_seq") != seq - 1 or self.clock() - entry["ts"] > STAGE_TTL_SECONDS:
+            self._record_resolution(session, "fallback", "stale_stage", 0)
             return fallback
         text = _coerce_bounded_text(user_message, MAX_SCANNED_CHARS)
         tokens = _tokens(text)
         shortlist = [name for name in entry["shortlist"] if name in by_name]
         if not text or not tokens or not shortlist or hosted_skill_bypass_reason(text) is not None:
             self._count("pivot_fallbacks")
+            self._record_resolution(session, "fallback", "pivot_fallback", 0)
             return fallback
-        # A cold pivot: a skill outside the staged shortlist matches the new turn better.
+        # A cold pivot: either nothing in the staged shortlist matches the new turn while an
+        # outside skill does, or an outside skill decisively outscores the best staged skill.
         ranked = _rank_candidates(text, tuple(by_name[name] for name in by_name))
         inside = max((score for score, _, item in ranked if item["name"] in shortlist), default=0.0)
         outside = max((score for score, _, item in ranked if item["name"] not in shortlist), default=0.0)
         domain = set(entry["domain_tokens"])
         top = entry["top_skill"]
-        if outside > inside:
+        cold_pivot = (
+            (inside <= 0.0 and outside > 0.0)
+            or (inside > 0.0 and outside >= inside * PIVOT_MIN_RATIO and (outside - inside) >= PIVOT_MIN_MARGIN)
+        )
+        if cold_pivot:
             self._count("pivot_fallbacks")
+            self._record_resolution(session, "fallback", "pivot_fallback", 0)
             return fallback
         if top in by_name and entry["top_fit"] >= ZERO_RTT_MIN_FIT and top in shortlist:
             top_tokens = _tokens(f"{top} {by_name[top].get('description', '')}")
@@ -701,12 +738,16 @@ class PredictiveSkillStager:
             )
             if sole_rank_one and len(tokens & (top_tokens | domain)) >= ZERO_RTT_MIN_SHARED_TOKENS:
                 self._count("zero_rtt_hits")
+                self._record_resolution(session, "zero_rtt", "zero_rtt_hit", 1)
                 return "zero_rtt", top, None
         shortlist_tokens = set(domain)
         for name in shortlist:
             shortlist_tokens |= _tokens(f"{name} {by_name[name].get('description', '')}")
         if tokens & shortlist_tokens:
             self._count("shortlist_hits")
-            return "shortlist", None, tuple(by_name[name] for name in shortlist)
+            narrowed = tuple(by_name[name] for name in shortlist)
+            self._record_resolution(session, "shortlist", "shortlist_hit", len(narrowed))
+            return "shortlist", None, narrowed
         self._count("pivot_fallbacks")
+        self._record_resolution(session, "fallback", "pivot_fallback", 0)
         return fallback

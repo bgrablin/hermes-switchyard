@@ -257,6 +257,29 @@ class HistoryStorageTests(_Isolated):
                 self.assertTrue(self.append(_receipt(), session_id="s", turn_id=f"t{index}", max_records=100))
         self.assertEqual(len(rh.read_history(data_dir=self.data)), 8)
 
+    def test_staging_metadata_round_trips_and_rejects_invalid_values(self):
+        valid = _local_selection()
+        valid["staging"] = {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 6}
+        self.assertTrue(self.append(valid, session_id="s1", turn_id="t-valid"))
+        rows = rh.read_history(data_dir=self.data)
+        self.assertEqual(rows[-1]["receipt"]["staging"], {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 6})
+        stats = rh.compute_stats(rows)
+        self.assertEqual(stats["staging"]["observed_turns"], 1)
+        self.assertEqual(stats["staging"]["shortlist_hits"], 1)
+
+        for bad_staging in (
+            {"mode": "unknown_mode", "reason": "shortlist_hit", "narrowed_count": 1},
+            {"mode": "shortlist", "reason": "free text secret", "narrowed_count": 1},
+            {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": -1},
+            {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 1, "extra": "nope"},
+            "shortlist",
+        ):
+            bad = _local_selection()
+            bad["staging"] = bad_staging
+            self.assertFalse(receipt_state.validate_receipt(bad), repr(bad_staging))
+            self.assertFalse(self.append(bad, session_id="s1", turn_id="t-bad"), repr(bad_staging))
+        self.assertTrue(receipt_state.validate_receipt(valid))
+
     @unittest.skipIf(os.name == "nt", "symlink privileges vary on Windows")
     def test_append_rejects_a_symlinked_history_path(self):
         self.assertTrue(self.append(_receipt(), session_id="s", turn_id="t0"))

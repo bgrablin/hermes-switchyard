@@ -393,6 +393,60 @@ class StagingResolutionTests(StagerTestCase):
         self.assertEqual(light, ("fallback", None, None))
         self.assertEqual(self.stager.status()["pivot_fallbacks"], 2)
 
+    def test_cold_pivot_margin_keeps_shortlist_on_weak_outside_noise_and_pivots_on_clear_lead(self):
+        # Build a catalog where an outside skill has a slightly shorter description and shares one
+        # generic word ("compose"), giving a tiny lexical edge below the pivot ratio/margin,
+        # alongside a genuine pivot skill ("kubernetes-helm") with a decisive lead.
+        catalog = (
+            {"name": "docker-management", "description": "Manage Docker containers, images, services, and compose stacks cleanly"},
+            {"name": "music-compose", "description": "Compose audio melodies, chords, harmonies, and music scores"},
+            {"name": "kubernetes-helm", "description": "Deploy Kubernetes Helm charts and cluster ingress manifests"},
+        ) + CATALOG[3:]
+        self.stager.resolve_for_turn("s1", "Rebuild docker compose stack", catalog, turn_id="t1", egress_allowed=True)
+        self.stager._stages["s1"] = {
+            "top_skill": "docker-management",
+            "top_fit": 0.6,
+            "shortlist": ["docker-management"],
+            "domain_tokens": ["docker", "compose", "containers"],
+            "source_seq": 1,
+            "source_turn_id": "t1",
+            "ts": self.now[0],
+        }
+        # Slight single-word noise from an outside skill must NOT discard the valid staged shortlist.
+        prompt = "review compose layout plan for production release"
+        ranked = pss._rank_candidates(prompt, catalog)
+        inside_score = next(score for score, _, item in ranked if item["name"] == "docker-management")
+        outside_score = next(score for score, _, item in ranked if item["name"] == "music-compose")
+        self.assertGreater(outside_score, inside_score)
+        mode, skill, narrowed = self.stager.resolve_for_turn(
+            "s1", prompt, catalog, turn_id="t2", egress_allowed=True
+        )
+        self.assertEqual((mode, skill), ("shortlist", None))
+        self.assertEqual([item["name"] for item in narrowed], ["docker-management"])
+        self.assertEqual(
+            self.stager.last_resolution("s1"),
+            {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 1},
+        )
+        # Clear multi-token outside lead DOES pivot back to full catalog routing.
+        self.stager._stages["s1"] = {
+            "top_skill": "docker-management",
+            "top_fit": 0.6,
+            "shortlist": ["docker-management"],
+            "domain_tokens": ["docker", "compose", "containers"],
+            "source_seq": 2,
+            "source_turn_id": "t2",
+            "ts": self.now[0],
+        }
+        pivot = self.stager.resolve_for_turn(
+            "s1", "Deploy Kubernetes Helm charts and cluster ingress manifests for compose",
+            catalog, turn_id="t3", egress_allowed=True,
+        )
+        self.assertEqual(pivot, ("fallback", None, None))
+        self.assertEqual(
+            self.stager.last_resolution("s1"),
+            {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0},
+        )
+
     def test_expired_stage_and_abstaining_jev_fall_back(self):
         self.stage()
         self.now[0] += pss.STAGE_TTL_SECONDS + 1
@@ -479,6 +533,41 @@ class AutomaticIntegrationTests(StagerTestCase):
         pivot = hook(user_message="Write a PostgreSQL SQL query for monthly revenue", session_id="s1", turn_id="t4")
         self.assertEqual(pivot["metadata"]["predictive_skill_stage"]["mode"], "fallback")
         self.assertEqual(pivot["metadata"]["candidate_count"], len(CATALOG) - 1)
+
+    def test_automatic_hook_persists_staging_outcome_in_receipt_history_and_stats(self):
+        from hermes_switchyard import receipt_history
+
+        hook = self.build_hook()
+        # Turn 1: no prior stage -> fallback / no_stage
+        hook(user_message="Rebuild the docker compose stack", session_id="s1", turn_id="t1")
+        self.stager.post_tool_call(tool_name="write_file", args={"path": "compose.yml"}, session_id="s1")
+        self.stager.post_llm_call(session_id="s1", user_message="Rebuild the docker compose stack", turn_id="t1")
+        self.service.run_all()
+        # Turn 2: confident stage hit -> zero_rtt / zero_rtt_hit
+        hook(user_message="restart the docker containers", session_id="s1", turn_id="t2")
+        self.stager.post_llm_call(session_id="s1", user_message="restart the docker containers", turn_id="t2")
+        self.jev.fit = 0.5
+        self.service.run_all()
+        # Turn 3: uncertain fit -> shortlist / shortlist_hit
+        hook(user_message="check the docker image sizes", session_id="s1", turn_id="t3")
+        self.stager.post_llm_call(session_id="s1", user_message="check the docker image sizes", turn_id="t3")
+        self.service.run_all()
+        # Turn 4: domain pivot -> fallback / pivot_fallback
+        hook(user_message="Write a PostgreSQL SQL query for monthly revenue", session_id="s1", turn_id="t4")
+
+        records = receipt_history.read_history()
+        by_turn = {rec["turn_id"]: rec["receipt"].get("staging") for rec in records}
+        self.assertEqual(by_turn["t1"], {"mode": "fallback", "reason": "no_stage", "narrowed_count": 0})
+        self.assertEqual(by_turn["t2"], {"mode": "zero_rtt", "reason": "zero_rtt_hit", "narrowed_count": 1})
+        self.assertEqual(by_turn["t3"]["mode"], "shortlist")
+        self.assertEqual(by_turn["t3"]["reason"], "shortlist_hit")
+        self.assertEqual(by_turn["t4"], {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0})
+
+        stats = receipt_history.compute_stats(records)
+        self.assertEqual(stats["staging"]["observed_turns"], 4)
+        self.assertEqual(stats["staging"]["zero_rtt_hits"], 1)
+        self.assertEqual(stats["staging"]["shortlist_hits"], 1)
+        self.assertEqual(stats["staging"]["pivot_fallbacks"], 1)
 
     def test_explicit_override_platform_block_and_mandatory_conflict_gate_staging(self):
         hook = self.build_hook()
