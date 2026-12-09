@@ -1433,8 +1433,8 @@ class PluginEntryPointTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertIn(
-            "Automatic skill routing is off by default; opt in with "
-            "`plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation: true`.",
+            "Automatic skill routing is on by default for auto-discovered catalogs of 40 or more skills; opt out with "
+            "`plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation: false`.",
             stdout.getvalue(),
         )
 

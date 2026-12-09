@@ -62,10 +62,12 @@ Treat exit code 1 as "read the JSON", not as an error to retry.
 | Surface | Default and boundary |
 | --- | --- |
 | Explicit decision tools | Callable when `hermes_switchyard` is selected. Run only when called; a selection or route recommendation does not apply itself. |
-| Automatic skill routing | **Opt-in (default off).** When `automatic_skill_recommendation: true`, uses `hosted_sanitized` + `load` (adds pre-LLM latency on non-light turns). Explicit skill instructions, mandatory-skill conflicts, abstention, and loader rejection prevent an inappropriate load. Note: `status --json` reflects the configured `routing_mode` / `hosted_construction_allowed` values once opted in. |
+| Predictive field projection | **On by default** (`predictive_field_projection: true`, requires `public_or_sanitized_data_ack: true`). Runs Jev in parallel with eligible read-only GitHub, web-search, and MCP list/search tools; `0 B` tool-arg/result egress; never waits for Jev. |
+| Automatic skill routing + predictive staging | **On by default on large catalogs** (`automatic_skill_recommendation: true`, `predictive_skill_staging: true`, `automatic_skill_min_catalog_size: 40`, `automatic_skill_hosted_detail: descriptions`, `hosted_sanitized` + `load`). Auto-discovered catalogs under 40 skills skip routing with zero Jev calls. Explicit skill instructions, mandatory-skill conflicts, abstention, and loader rejection prevent an inappropriate load. Set `automatic_skill_recommendation: false`, `automatic_skill_routing_mode: local_only`, or `automatic_skill_public_or_sanitized_data_ack: false` to stop hosted skill routing. |
+| Cache-locked compaction engine | **Registered by default** (`cache_locked_compaction: true`, requires `public_or_sanitized_data_ack: true`). Zero runtime cost or Jev calls unless Hermes explicitly selects `context.engine: switchyard-cache-locked`. |
 | Adaptive effort | **Opt-in (default off).** When `adaptive_reasoning_effort: true` (Hermes 0.21.4+), starts in `auto` with one decision per turn (`adaptive_reasoning_effort_step_adaptation` is also off by default). Changing effort can invalidate warm provider prompt caches; never selects another model/provider. |
 | Computer use (`jev_computer_use`) | **Opt-in (default off).** Hidden with no system-prompt text until `computer_use_enabled: true` (fresh session). Lives under `hermes_switchyard` and can perform GUI/browser actions when called. |
-| Extra screening, approval, compaction, and cache features | Opt-in (default off); do not assume they are active because their code is installed. |
+| Speculative verification, cohort routing, and extra screening/approval/output features | Opt-in (default off); do not assume they are active because their code is installed. |
 
 Automatic routing does not rewrite the cached system prompt or replace mandatory
 skills. By default, some light turns, such as a thank-you or a greeting-only
@@ -301,8 +303,10 @@ All of these settings default **off** and need deliberate enablement:
 | --- | --- |
 | `adaptive_reasoning_effort` | Opt-in; registers `llm_request` middleware and can invalidate warm provider prompt caches when effort changes across turns. |
 | `adaptive_reasoning_effort_step_adaptation` | Opt-in; adds mid-turn Jev checks and effort shifts that can invalidate warm caches. Leave off for one decision per turn. |
-| `automatic_skill_recommendation` | Opt-in; adds blocking pre-LLM Jev latency before first token on non-light turns. |
 | `computer_use_enabled` | Opt-in; exposes `jev_computer_use` under `hermes_switchyard` and adds a system-prompt section (requires a fresh session). |
+| `expose_operations_skill` | Opt-in; exposes this bundled `hermes-switchyard-operations` skill in the model's Skills index (`/switchyard` and `hermes switchyard` CLI stay active while off). |
+| `speculative_verification` | Opt-in; requires an explicit workspace root without symlinks and operator-approved recipes with exact `command`, `argv`, and `inputs` globs. |
+| `cohort_delegation_routing` | Opt-in; requires `delegation.backend: switchyard-cohort` and 2+ configured routes for 2–16 task parallel `delegate_task` batches. |
 | `retrieved_screen_enabled` | Bounded instruction/role-spoof indicators; search is shadow-only by default. Not a trust verdict or full injection defense. |
 | `consequential_tool_gate` / `smart_approval_provider` | Separate opt-ins; neither replaces native authorization. `smart_approval_provider` adds blocking Jev calls (`TYPESAFE_API_KEY` or `OPENROUTER_API_KEY`, routed by model slug with per-provider key isolation). Failed host hooks can be ignored by Hermes. |
 | `repeated_output_compaction` | Consecutive duplicate lines in eligible successful terminal output only (Hermes v1.0+ also compacts repetitive output natively). Leave off for byte-exact evidence. |

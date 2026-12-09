@@ -125,7 +125,7 @@ class PrefilterSingleRequestAndFloorTests(HermesHomeTestCase):
             hosted_mode="always",
             public_or_sanitized_data_ack=True,
             client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
-            two_stage=TwoStageConfig(),
+            two_stage=TwoStageConfig(hosted_detail="names"),
             adoption_capable=True,
             cache_seconds=0.0,
         )
@@ -582,7 +582,7 @@ class HostedGateAttributionAndReceiptTests(HermesHomeTestCase):
             hosted_mode="always",
             public_or_sanitized_data_ack=True,
             client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
-            two_stage=TwoStageConfig(),
+            two_stage=TwoStageConfig(hosted_detail="names"),
             adoption_capable=True,
             cache_seconds=0.0,
         )

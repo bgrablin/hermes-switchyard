@@ -13,18 +13,19 @@
 
 ## Defaults and privacy
 
-- **Clean install defaults:** 6 explicit Jev decision tools are ready when `hermes_switchyard` is selected (`jev_model_route*` only recommends). Zero hooks, zero `llm_request` middleware, and no computer-use prompt text run by default.
-- **Opt-in features (default off):** `adaptive_reasoning_effort` (can bust warm prompt caches), `automatic_skill_recommendation` (adds pre-LLM latency), and `computer_use_enabled` (exposes `jev_computer_use` + prompt guidance). Turn them on only if you want their trade-offs, then start a fresh session.
-- **What goes to Jev:** Explicit `jev_*` tools run no local scan and send caller inputs (`jev_session_search_rerank` redacts search cards and the recall question). When opted in, adaptive effort sends up to 1,200 scrubbed chars of your **current message**, and automatic routing (`hosted_sanitized` + `load`) sends up to 4,000 scrubbed chars plus skill names (or a host allow-envelope payload). Public or sanitized inputs only; Hermes owns data classification.
-- **Privacy controls:**
+- **On by default (zero middleware):** 6 explicit Jev tools (`jev_model_route*` only recommends), background **predictive field projection** for bulky GitHub/web/MCP JSON (`0 B` tool-result egress), **automatic skill routing + predictive staging** on large auto-discovered catalogs (`>= 40` skills, `descriptions` detail; smaller auto-discovered catalogs skip with zero Jev calls unless explicit `automatic_skill_candidates` are set), and `switchyard-cache-locked` engine registration (inactive unless `context.engine: switchyard-cache-locked` is set).
+- **Opt-in (default off):** `adaptive_reasoning_effort` (can bust warm prompt caches), `computer_use_enabled`, `speculative_verification`, `cohort_delegation_routing`, and `expose_operations_skill`.
+- **What goes to Jev:** Explicit `jev_*` tools send caller inputs (`jev_session_search_rerank` redacts cards/query). Field projection sends up to 1,600 scrubbed current-message chars plus fixed field-group labels (never tool args/results). Skill routing + staging (on `>= 40`-skill auto-discovered catalogs or explicit candidate lists) send up to 4,000 scrubbed current-message chars (or the host allow-envelope payload), skill names, bounded scanned descriptions, and post-turn ≤500-char redacted summaries with up to 8 generic `tool:` / `ext:` signals. Public or sanitized inputs only; Hermes owns data classification.
+- **Privacy controls (start a fresh session after changing):**
 
   ```text
-  # if automatic routing is enabled, keep it local (no hosted Jev calls):
+  # keep automatic skill routing local-only (zero hosted skill calls):
   hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_routing_mode local_only
-  # ensure adaptive effort stays off (sends no message text for effort decisions):
+  # ensure adaptive effort stays off:
   hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort false
-  # refuse all explicit Jev tool calls and adaptive-effort message egress:
+  # refuse ALL hosted Jev calls (tools/projection/staging/compaction AND automatic skill routing):
   hermes config set plugins.entries.hermes-switchyard.settings.public_or_sanitized_data_ack false
+  hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_public_or_sanitized_data_ack false
   ```
 
 ## Handy commands

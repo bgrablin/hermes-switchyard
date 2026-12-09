@@ -11,7 +11,7 @@ It never changes your system prompt, toolsets, active model, provider, credentia
 There are two ways to choose:
 
 - **Local:** on-device word matching. It costs nothing and sends nothing.
-- **Hosted:** asks Jev. This sends only a bounded, scrubbed copy of your current message and the candidate skill **names**.
+- **Hosted:** asks Jev. By default (`automatic_skill_hosted_detail: descriptions`), this sends a bounded, scrubbed copy of your current message (or the host allow-envelope payload), candidate skill names, and bounded locally scanned Stage-2 finalist / predictive-staging descriptions (set `automatic_skill_hosted_detail: names` to send bare skill names only).
 
 The defaults are hosted (`hosted_sanitized`), `load`, and the standing acknowledgement `true`. Hosting requires `load` mode, the acknowledgement, and one of these:
 
@@ -41,7 +41,7 @@ A hosted call sends only:
 - the authorized bounded text: the envelope's `allowed_payload`, or the scanned and scrubbed message under standing acknowledgement;
 - the exact candidate names.
 
-By default, candidate descriptions stay local. Opting in with `automatic_skill_hosted_detail` sends bounded descriptions or excerpts for stage-two finalists (`descriptions` / `excerpt`), or one scanned, redacted ≤120-character snippet per offered skill in stage one (`compact_descriptions`; see [The two-stage selector](#the-two-stage-selector)). Conversation history and full skill bodies always stay local.
+By default (`automatic_skill_hosted_detail: descriptions`), stage-two finalist selection and predictive-staging facet fingerprinting send bounded, locally scanned descriptions for shortlisted skills (never `SKILL.md` bodies). Set `automatic_skill_hosted_detail: names` to keep all candidate descriptions local, `excerpt` to add bounded ≤1,200-character stage-two `SKILL.md` excerpts (note that a short, clean `SKILL.md` body fitting within 1,200 characters can be sent in full aside from whitespace normalization), or `compact_descriptions` to send one scanned, redacted ≤120-character snippet per offered skill in stage one (see [The two-stage selector](#the-two-stage-selector)). Conversation history always stays local, and `SKILL.md` bodies stay local under `names`, `descriptions`, and `compact_descriptions`.
 
 **What the main model sees:**
 
@@ -169,7 +169,7 @@ By default:
 1. **Shortlist.** For catalogs larger than one stage-one hosted request (more than 255 skills with `names` detail, or more than 254 with `compact_descriptions`, `descriptions`, or `excerpt`), a confidence-bounded `local_prefilter_shortlist` may trim the list to at least `min(16, shortlist_size)` candidates (padded by local rank) when the score cutoff is clear. Smaller catalogs pass through in full (subject to the serialized request-size limit): `<= 255` skills with `names` fit in one direct Choice request, `<= 254` skills with `compact_descriptions` fit in one stage-one Choice request with no stage-two recheck (unless `automatic_skill_max_preloaded_skills=2` finds 2+ finalists), and `<= 254` skills with `descriptions` or `excerpt` run one stage-one partition plus a stage-two recheck. The 16-candidate floor is a local policy value measured only on synthetic fixtures, not calibrated on live traffic. Otherwise, the whole catalog is split into bounded **stage-one** partitions.
 2. **Recheck.** The top finalists (`automatic_skill_recheck_top_k`) are rechecked in **stage two**.
 
-Only names are sent by default. Setting `automatic_skill_hosted_detail` to `descriptions` (or `excerpt`) sends screened, bounded detail for stage-two finalists and runs the stage-two recheck on mid-size catalogs. Under opt-in detail modes, a local description nominee meeting the nomination floor guards against premature stage-one early-stop, and stage-two finalist selection can backfill unused slots (or promote a strong local match) without exceeding `automatic_skill_recheck_top_k` or sending descriptions in stage one. Setting `automatic_skill_hosted_detail` to `compact_descriptions` sends one locally scanned, Hermes-redacted ≤120-character snippet per offered skill directly as its stage-one Choice criterion (up to 254 skills in 1 request; any individual snippet that fails the scan degrades only that skill to its bare name, and without Hermes' redactor no snippets are sent). History and full skill bodies are never sent.
+By default (`automatic_skill_hosted_detail: descriptions`), Switchyard sends screened, bounded descriptions for stage-two finalists and runs the stage-two recheck on mid-size catalogs (set `names` to send bare skill names only, or `excerpt` to add bounded ≤1,200-character `SKILL.md` excerpts — a clean body fitting within 1,200 characters can be sent in full aside from whitespace normalization). Under `descriptions` and `excerpt`, a local description nominee meeting the nomination floor guards against premature stage-one early-stop, and stage-two finalist selection can backfill unused slots (or promote a strong local match) without exceeding `automatic_skill_recheck_top_k` or sending descriptions in stage one. Setting `automatic_skill_hosted_detail` to `compact_descriptions` sends one locally scanned, Hermes-redacted ≤120-character snippet per offered skill directly as its stage-one Choice criterion (up to 254 skills in 1 request; any individual snippet that fails the scan degrades only that skill to its bare name, and without Hermes' redactor no snippets are sent). History is never sent, and `SKILL.md` bodies stay local except under `excerpt`.
 
 Turning two-stage off restores the older single fan-out. The provider's 255-option limit per question is not a catalog limit. Receipts record which shortlist policy ran, `hosted_gate` scores and closed-set gate reasons (`choice_confidence_below_threshold`, `needs_skill_below_threshold`, `winning_probability_below_threshold`, `hosted_none_option`, `needs_skill_early_stop`, `no_stage1_candidate`, `no_partition_candidate`), and up to 32 `offered_names` when a shortlist trim occurred.
 
@@ -286,7 +286,7 @@ All settings live under `plugins.entries.hermes-switchyard.settings`. They are r
 
 | Key | Default | Effect |
 | --- | ---: | --- |
-| `automatic_skill_recommendation` | `false` | Opt-in master switch. Registers the automatic `pre_llm_call` hook (and, in `load` mode when `automatic_skill_routing_mode` is not `off`, one static session-frozen `hermes-switchyard.preloaded-skills` prompt section). `false` registers no skill-routing hooks or prompt section. |
+| `automatic_skill_recommendation` | `true` | Master switch (active on auto-discovered catalogs of `>= 40` skills by default, or explicit `automatic_skill_candidates`). Registers the automatic `pre_llm_call` hook (and, in `load` mode when `automatic_skill_routing_mode` is not `off`, one static session-frozen `hermes-switchyard.preloaded-skills` prompt section). `false` registers no skill-routing hooks or prompt section. |
 | `automatic_skill_consumer_mode` | `load` | `load` calls Hermes' normal skill loader once per accepted turn, reports typed load results, and is required for hosted Jev. `advisory` only adds recommendation context and can't authorize hosting (`consumer_contract_unmet`). |
 | `automatic_skill_candidates` | `[]` | Explicit list of strings or `{name, description}` objects. Empty uses your full profile registry. |
 | `automatic_skill_local_threshold` | `0.20` | Minimum local word-overlap score, clamped to `[0, 1]`. |
@@ -299,12 +299,14 @@ All settings live under `plugins.entries.hermes-switchyard.settings`. They are r
 | `automatic_skill_light_turn_bypass` | `true` | Skip hosted routing for acknowledgements, greeting-style instructions, and read-only listings of the current directory that state no changes may be made (other paths stay hosted). Open-ended explanations stay hosted. It runs after `routing_mode=off` and explicit-skill override, so those keep precedence. The optional early probe also refuses when a turn looks like an explicit skill use. `false` forces hosted evaluation on those turns. |
 | `automatic_skill_early_light_bypass_before_discover` | `true` | Run the light-turn check before reading the catalog. Fail-open; consequential and explicit-override turns still read the catalog. |
 | `automatic_skill_honor_no_skill_gate` | `true` | When `true` (default), skip hosted fan-out under `always` when local word overlap is near zero. Set `false` to restore full fan-out for short, opaque tasks such as `fix ci`. |
-| `automatic_skill_public_or_sanitized_data_ack` | `true` | Your attestation that hosted routing may send bounded task text and candidate names to Jev. Not DLP. Private, employer, regulated, credential, payment, and verification content stay prohibited. `local_only` never sends anything. |
+| `automatic_skill_public_or_sanitized_data_ack` | `true` | Your attestation that hosted routing may send bounded task text, candidate names, and (under default `descriptions`) bounded scanned descriptions to Jev. Not DLP. Private, employer, regulated, credential, payment, and verification content stay prohibited. `local_only` never sends anything. |
 | `automatic_skill_mandatory_skills` | `[]` | Exact skill IDs treated as mandatory. In `load` mode, a different pick isn't loaded and is recorded as `mandatory_conflict`. |
 | `automatic_skill_record_skill_view` | `false` | Opt-in experiment. In `load` mode, after a pre-load fits the hook context limit, also record it in Hermes' repeat-view dedup so a model repeat `skill_view` returns Hermes' `unchanged` stub. Cross-turn Switchyard pre-load dedup (`already_loaded`) runs automatically in `load` mode without enabling this flag and re-injects automatically after compaction or `/rewind`; Hermes' own repeat-view record is not cleared on retried or undone turns, so keep this flag off until measured. |
 | `automatic_skill_two_stage` | `true` | Use the bounded two-stage selector. `false` keeps the older full-catalog path. |
 | `automatic_skill_platforms` | `[]` | Empty uses the interactive policy, which skips API-server, batch, cron, webhook, and Kanban worker turns. `[all]` includes every platform. A list like `[cli, telegram]` routes only those; Kanban workers also need `kanban` in the list. An invalid non-empty list refuses routing rather than silently broadening it. |
-| `automatic_skill_hosted_detail` | `names` | Hosted skill detail. `names` sends names only, `descriptions` adds bounded stage-two descriptions, `excerpt` also adds bounded `SKILL.md` excerpts for stage-two finalists, and `compact_descriptions` sends one scanned, Hermes-redacted ≤120-character snippet per offered skill in stage one (1 request for up to 254 skills; failing snippets fall back to bare names). Screened locally, not DLP. |
+| `automatic_skill_hosted_detail` | `descriptions` | Hosted skill detail. `descriptions` (default) sends bounded, scanned stage-two finalist descriptions and predictive-staging facet descriptions; `names` sends bare names only, `excerpt` also adds bounded `SKILL.md` excerpts for stage-two finalists, and `compact_descriptions` sends one scanned, Hermes-redacted ≤120-character snippet per offered skill in stage one (1 request for up to 254 skills; failing snippets fall back to bare names). Screened locally, not DLP. |
+| `automatic_skill_min_catalog_size` | `40` | Skips turn-start automatic routing when an auto-discovered catalog has fewer than 40 skills (`0` disables the floor; explicit `automatic_skill_candidates` are never floored). |
+| `predictive_skill_staging` | `true` | Post-turn off-critical-path facet fingerprinting and next-turn shortlist staging for `hosted_sanitized` `load` mode (idle below the 40-skill floor). |
 | `automatic_skill_recheck_top_k` | `3` | Maximum finalists rechecked in stage two, clamped to 1–8. |
 | `automatic_skill_max_preloaded_skills` | `1` | Opt-in (1–2). Setting `2` lets stage two add one extra finalist that passes its own fit check (`>= 0.80`) when 2+ finalists qualify, pre-loading both in `load` mode only when both fit the hook context budget. `1` keeps single-skill behavior. |
 | `automatic_skill_early_stop` | `true` | Lets a low "needs a skill" signal stop a no-fit turn. With single-round stage one it skips stage two; otherwise it stops before fan-out. |
@@ -313,7 +315,7 @@ All settings live under `plugins.entries.hermes-switchyard.settings`. They are r
 | `automatic_skill_parallel_requests` | `4` | Maximum parallel stage-one requests, clamped to 1–8 and bounded by the deadline and request cap. |
 | `automatic_skill_stage1_single_round` | `true` | Send every stage-one partition in one parallel round. The first partition's "needs a skill" answer then only skips stage two. `false` probes partition 0 first, which saves requests on no-fit turns but adds a round to every other hosted turn. |
 
-The bundled two-stage benchmark uses synthetic fixtures and an offline oracle. It compares request shape and what information crosses the boundary, not hosted Jev accuracy. Keep `names` unless you've separately approved sending descriptions or excerpts to your provider.
+The bundled two-stage benchmark uses synthetic fixtures and an offline oracle. It compares request shape and what information crosses the boundary, not hosted Jev accuracy. Switch `automatic_skill_hosted_detail` to `names` if your skill descriptions are private and must remain local.
 
 ## Model routing
 
@@ -334,14 +336,14 @@ A selected route is an auditable recommendation. It never changes the Hermes run
 
 **The local path** sends nothing to Jev. Your task still goes to your chosen Hermes model as part of the normal turn, so local matching isn't a DLP control.
 
-**The hosted path** sends, by default, only the authorized bounded task text and exact candidate names to your Jev endpoint.
+**The hosted path** sends the authorized bounded task text, exact candidate names, and — by default (`automatic_skill_hosted_detail=descriptions`) — bounded, locally scanned descriptions for stage-two finalists and predictive-staging shortlists/facets to your Jev endpoint.
 
-- `automatic_skill_hosted_detail=descriptions` adds bounded descriptions for stage-two finalists.
-- `excerpt` also adds bounded `SKILL.md` excerpts for stage-two finalists.
+- `automatic_skill_hosted_detail=names` restricts hosted skill metadata to bare skill names only.
+- `excerpt` also adds bounded ≤1,200-character `SKILL.md` excerpts for stage-two finalists (note that a short, clean `SKILL.md` body fitting within 1,200 characters can be sent in full aside from whitespace normalization).
 - `compact_descriptions` sends one locally scanned, Hermes-redacted ≤120-character snippet per offered skill in stage one (a skill whose snippet fails screening degrades only that skill to its bare name; without Hermes' redactor no snippets are sent).
-- All opt-in detail levels are screened locally, not DLP.
+- All detail levels are screened locally, not DLP.
 
-History and full skill bodies always stay local. A clean local classification says nothing about the provider's retention, data residency, or zero-data-retention terms.
+History always stays local, and `SKILL.md` bodies stay local under `names`, `descriptions`, and `compact_descriptions`. A clean local classification says nothing about the provider's retention, data residency, or zero-data-retention terms.
 
 **Your Jev key** is separate from any Codex or ChatGPT subscription. Save it only through the masked setup command, never in a URL, shell history, config value, repository file, or issue report:
 

@@ -510,6 +510,64 @@ class AutomaticIntegrationTests(StagerTestCase):
         self.assertEqual(self.service.jobs, [], "non-adoptable mandatory conflict must not stage")
 
 
+    @staticmethod
+    def envelope(decision, payload=None, data_class="sanitized"):
+        policy = {"version": 1, "decision": decision, "data_class": data_class}
+        if payload is not None:
+            policy["allowed_payload"] = payload
+        return policy
+
+    def staged_summaries(self):
+        return [state["turn_summary"] for state, _ in self.jev.calls if "turn_summary" in state]
+
+    def test_host_envelope_stages_only_the_allowed_payload(self):
+        hook = self.build_hook()
+        raw = "SECRET_OUTSIDE_ENVELOPE ticket 4471. Rebuild the docker compose stack"
+        payload = "Rebuild the docker compose stack, sanitized task only"
+        hook(
+            user_message=raw, session_id="s1", turn_id="t1",
+            turn_egress_policy=self.envelope("allow", payload),
+        )
+        self.stager.post_llm_call(session_id="s1", user_message=raw, turn_id="t1")
+        self.service.run_all()
+        self.assertEqual(self.staged_summaries(), [payload])
+        self.assertNotIn("SECRET_OUTSIDE_ENVELOPE", repr(self.jev.calls))
+
+    def test_standing_ack_turn_still_summarizes_the_redacted_message(self):
+        hook = self.build_hook()
+        raw = "Rebuild the docker compose stack with key sk-live-0123456789"
+        hook(user_message=raw, session_id="s1", turn_id="t1")
+        self.stager.post_llm_call(session_id="s1", user_message=raw, turn_id="t1")
+        self.service.run_all()
+        self.assertEqual(self.staged_summaries(), ["Rebuild the docker compose stack with key [redacted]"])
+
+    def test_host_envelope_permit_without_payload_fails_closed(self):
+        self.stager.resolve_for_turn(
+            "s1", "Rebuild the docker compose stack", CATALOG, turn_id="t1",
+            egress_allowed=True, egress_authority="host_envelope", allowed_payload=None,
+        )
+        self.stager.post_llm_call(session_id="s1", user_message="Rebuild the docker compose stack", turn_id="t1")
+        self.assertEqual([key for key, _ in self.service.jobs if key[0] == "stage"], [])
+        self.service.run_all()
+        self.assertEqual(self.staged_summaries(), [])
+
+    def test_host_deny_envelope_blocks_a_staged_hit_and_post_turn_staging(self):
+        hook = self.build_hook()
+        self.stage(session="s1", turn="t1")
+        self.assertIn("s1", self.stager._stages)
+        self.service.jobs.clear()
+        hosted_before, stager_before = len(self.hosted_calls), len(self.jev.calls)
+        denied = hook(
+            user_message="restart the docker containers", session_id="s1", turn_id="t2",
+            turn_egress_policy=self.envelope("deny", data_class="private"),
+        )
+        self.assertNotEqual(denied["metadata"]["skill_recommendation"].get("source"), "predictive_stage_hit")
+        self.assertEqual(denied["metadata"]["predictive_skill_stage"]["mode"], "fallback")
+        self.assertNotIn("s1", self.stager._stages, "a denied turn drops the staged shortlist")
+        self.stager.post_llm_call(session_id="s1", user_message="restart the docker containers", turn_id="t2")
+        self.assertEqual(self.service.jobs, [], "a host deny envelope must never stage")
+        self.assertEqual((len(self.hosted_calls), len(self.jev.calls)), (hosted_before, stager_before))
+
 class _Context:
     def __init__(self, settings):
         self.settings = dict(settings)
@@ -541,7 +599,7 @@ class RegistrationTests(HermesHomeTestCase):
         self.addCleanup(hermes_switchyard.reset_runtime_status)
 
     def test_enabled_staging_registers_hooks_status_and_unload(self):
-        context = _Context({"automatic_skill_recommendation": True, "predictive_skill_staging": True})
+        context = _Context({})  # automatic routing and staging are on by default
         hermes_switchyard.register(context)
         stager = context.hooks["on_skill_lifecycle"][0].__self__
         self.assertIsInstance(stager, pss.PredictiveSkillStager)
@@ -555,27 +613,25 @@ class RegistrationTests(HermesHomeTestCase):
         )
         self.assertTrue(status["enabled"])
         self.assertIn(stager.close, context.unload)
-        self.assertFalse(stager.send_descriptions, "default hosted_detail='names' must omit descriptions")
+        self.assertTrue(stager.send_descriptions, "default hosted_detail='descriptions' sends descriptions")
         stager.close()
         self.assertFalse(stager.service.submit("late", lambda: None))
 
         hermes_switchyard.reset_runtime_status()
-        desc_context = _Context({
-            "automatic_skill_recommendation": True,
-            "predictive_skill_staging": True,
-            "automatic_skill_hosted_detail": "descriptions",
-        })
-        hermes_switchyard.register(desc_context)
-        desc_stager = desc_context.hooks["on_skill_lifecycle"][0].__self__
-        self.assertTrue(desc_stager.send_descriptions)
-        desc_stager.close()
+        names_context = _Context({"automatic_skill_hosted_detail": "names"})
+        hermes_switchyard.register(names_context)
+        names_stager = names_context.hooks["on_skill_lifecycle"][0].__self__
+        self.assertFalse(names_stager.send_descriptions, "hosted_detail='names' must omit descriptions")
+        names_stager.close()
 
     def test_staging_stays_off_without_its_prerequisites(self):
         for settings in (
-            {"predictive_skill_staging": True},
-            {"automatic_skill_recommendation": True, "predictive_skill_staging": True, "public_or_sanitized_data_ack": False},
-            {"automatic_skill_recommendation": True, "predictive_skill_staging": True, "automatic_skill_routing_mode": "local_only"},
-            {"automatic_skill_recommendation": True},
+            {"automatic_skill_recommendation": False},
+            {"predictive_skill_staging": True, "automatic_skill_recommendation": False},
+            {"public_or_sanitized_data_ack": False},
+            {"automatic_skill_routing_mode": "local_only"},
+            {"automatic_skill_consumer_mode": "advisory"},
+            {"predictive_skill_staging": False},
         ):
             with self.subTest(settings=settings):
                 hermes_switchyard.reset_runtime_status()

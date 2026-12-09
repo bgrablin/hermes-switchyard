@@ -156,9 +156,12 @@ class PlatformGateTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
-    def test_defaults_keep_names_only_boundary(self):
-        self.assertEqual(DEFAULT_HOSTED_DETAIL, HOSTED_DETAIL_NAMES)
-        self.assertEqual(TwoStageConfig.from_mapping(None).hosted_detail, HOSTED_DETAIL_NAMES)
+    def test_defaults_send_bounded_descriptions(self):
+        self.assertEqual(DEFAULT_HOSTED_DETAIL, HOSTED_DETAIL_DESCRIPTIONS)
+        self.assertEqual(TwoStageConfig.from_mapping(None).hosted_detail, HOSTED_DETAIL_DESCRIPTIONS)
+        self.assertEqual(TwoStageConfig().hosted_detail, HOSTED_DETAIL_DESCRIPTIONS)
+        names = TwoStageConfig.from_mapping({"automatic_skill_hosted_detail": "names"})
+        self.assertEqual(names.hosted_detail, HOSTED_DETAIL_NAMES)
         self.assertEqual(TwoStageConfig.from_mapping({}).recheck_top_k, DEFAULT_RECHECK_TOP_K)
 
     def test_invalid_values_use_defaults_and_bounds(self):
@@ -171,7 +174,7 @@ class ConfigTests(unittest.TestCase):
                 "automatic_skill_parallel_requests": True,
             }
         )
-        self.assertEqual(config.hosted_detail, HOSTED_DETAIL_NAMES)
+        self.assertEqual(config.hosted_detail, DEFAULT_HOSTED_DETAIL)
         self.assertLessEqual(config.recheck_top_k, 8)
         self.assertTrue(config.early_stop)
         self.assertEqual(config.early_stop_threshold, TwoStageConfig().early_stop_threshold)
@@ -187,7 +190,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan.max_requests, plan.stage1_requests + 1)
 
     def test_single_partition_names_only_needs_no_stage2(self):
-        plan = plan_two_stage(TASK, catalog(20, at=5), TwoStageConfig())
+        plan = plan_two_stage(TASK, catalog(20, at=5), TwoStageConfig(hosted_detail=HOSTED_DETAIL_NAMES))
         self.assertEqual((plan.stage1_requests, plan.stage2_enabled, plan.max_requests), (1, False, 1))
         detailed = plan_two_stage(
             TASK, catalog(20, at=5), TwoStageConfig(hosted_detail=HOSTED_DETAIL_DESCRIPTIONS)
@@ -269,9 +272,10 @@ class PlanTests(unittest.TestCase):
 
 
 class DataBoundaryTests(unittest.TestCase):
-    def test_names_default_sends_no_description_anywhere(self):
+    def test_names_sends_no_description_anywhere(self):
         transport = responder()
-        result = run_two_stage(task=TASK, candidates=catalog(), client=client_for(transport))
+        result = run_two_stage(task=TASK, candidates=catalog(), client=client_for(transport),
+                               config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_NAMES))
         self.assertEqual(result["selected"], "songsee")
         self.assertEqual(result["hosted_detail"], HOSTED_DETAIL_NAMES)
         self.assertEqual(result["detail_sent_count"], 0)
@@ -431,7 +435,7 @@ class EarlyStopTests(unittest.TestCase):
         # Sequential probe mode: partition 0 goes first and can stop fan-out.
         transport = responder(needs=0.05)
         result = run_two_stage(task=TASK, candidates=catalog(), client=client_for(transport),
-                               config=TwoStageConfig(stage1_single_round=False))
+                               config=TwoStageConfig(stage1_single_round=False, hosted_detail=HOSTED_DETAIL_NAMES))
         self.assertEqual(len(transport.payloads), 1)
         self.assertIsNone(result["selected"])
         self.assertTrue(result["early_stop"])
@@ -443,7 +447,7 @@ class EarlyStopTests(unittest.TestCase):
         # Default mode: no sequential probe round. A low needs-skill answer
         # still skips the stage-2 recheck.
         transport = responder(needs=0.05)
-        config = TwoStageConfig()
+        config = TwoStageConfig(hosted_detail=HOSTED_DETAIL_NAMES)
         self.assertTrue(config.stage1_single_round)
         plan = plan_two_stage(TASK, catalog(), config)
         result = run_two_stage(task=TASK, candidates=catalog(), client=client_for(transport), config=config)
@@ -580,7 +584,8 @@ class ExecutionTests(unittest.TestCase):
 
     def test_single_partition_uses_one_request(self):
         transport = responder()
-        result = run_two_stage(task=TASK, candidates=catalog(40, at=7), client=client_for(transport))
+        result = run_two_stage(task=TASK, candidates=catalog(40, at=7), client=client_for(transport),
+                               config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_NAMES))
         self.assertEqual(len(transport.payloads), 1)
         self.assertEqual(result["selected"], "songsee")
         self.assertEqual(result["shortlist_policy"], SHORTLIST_POLICY_TWO_STAGE_SINGLE)
@@ -790,7 +795,8 @@ class MultiSkillTests(unittest.TestCase):
         sink: list[dict] = []
         transport = _scripted(self.STAGE1, stage2_pick="filler-skill-010", fit=fit, sink=sink)
         result = run_two_stage(task=TASK, candidates=catalog(), client=client_for(transport),
-                               config=TwoStageConfig(max_preloaded_skills=max_skills))
+                               config=TwoStageConfig(max_preloaded_skills=max_skills,
+                                                     hosted_detail=HOSTED_DETAIL_NAMES))
         return result, sink
 
     def test_opt_in_selects_one_extra_finalist_that_passes_its_fit_question(self):

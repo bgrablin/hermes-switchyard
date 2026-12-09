@@ -125,10 +125,10 @@ class TwoStageWiringTests(HermesHomeTestCase):
         self.assertEqual(response["metadata"]["skill_recommendation"]["selected"], "songsee")
         self.assertGreater(len(transport.payloads), 0)
 
-    def test_full_catalog_turn_uses_two_stage_names_only_by_default(self):
+    def test_full_catalog_turn_uses_two_stage_names_only_when_configured(self):
         # No lexical overlap: the #20 prefilter keeps the full catalog.
         transport = Transport()
-        callback = hook(transport, two_stage=TwoStageConfig())
+        callback = hook(transport, two_stage=TwoStageConfig(hosted_detail="names"))
         response = callback(user_message="Picture how this recording sounds", platform="cli")
         self.assertEqual(response["metadata"]["skill_recommendation"]["status"], "loaded")
         self.assertEqual(response["metadata"]["skill_recommendation"]["source"], "jev")
@@ -139,7 +139,7 @@ class TwoStageWiringTests(HermesHomeTestCase):
 
     def test_prefilter_shortlist_then_single_two_stage_request(self):
         transport = Transport()
-        callback = hook(transport, two_stage=TwoStageConfig())
+        callback = hook(transport, two_stage=TwoStageConfig(hosted_detail="names"))
         response = callback(user_message="Render a mel spectrogram", platform="cli")
         self.assertEqual(response["metadata"]["skill_recommendation"]["status"], "loaded")
         self.assertEqual(len(transport.payloads), 1)

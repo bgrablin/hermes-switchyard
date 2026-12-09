@@ -338,6 +338,14 @@ class Arm:
         return self.cwd_mode == "code" and self.coding_context == "focus"
 
 
+# Switchyard features that are on by default. Every Switchyard arm pins them
+# off unless that arm measures one, so each arm isolates a single feature.
+DEFAULT_ON_FEATURES_OFF = {
+    "automatic_skill_recommendation": False,
+    "predictive_skill_staging": False,
+    "predictive_field_projection": False,
+    "cache_locked_compaction": False,
+}
 SKILL_ARM_KINDS = {
     "stock": {},
     "switchyard-names": {"switchyard": True, "automatic_skill": True, "hosted_detail": "names"},
@@ -467,6 +475,7 @@ def render_config(arm: Arm, *, max_turns: int = 8) -> str:
     ]
     if arm.switchyard:
         settings = {
+            **DEFAULT_ON_FEATURES_OFF,
             "automatic_skill_recommendation": arm.automatic_skill,
             "automatic_skill_consumer_mode": "load",
             "automatic_skill_routing_mode": "hosted_sanitized" if arm.automatic_skill else "off",
@@ -474,6 +483,9 @@ def render_config(arm: Arm, *, max_turns: int = 8) -> str:
             "adaptive_reasoning_effort": arm.adaptive_effort,
             "public_or_sanitized_data_ack": arm.adaptive_effort or arm.automatic_skill,
         }
+        if arm.automatic_skill:
+            # The small-12 catalog sits below the default 40-skill routing floor.
+            settings["automatic_skill_min_catalog_size"] = 0
         if arm.hosted_detail:
             settings["automatic_skill_hosted_detail"] = arm.hosted_detail
         lines += ["  entries:", f"    {SWITCHYARD_NAME}:", "      settings:"]

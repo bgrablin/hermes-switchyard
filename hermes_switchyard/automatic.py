@@ -14,8 +14,9 @@ fail closed. When a host allow envelope is present, the automatic hosted
 payload contains only the envelope's bounded ``allowed_payload`` and exact
 candidate identifiers; under standing ack with no envelope, the bounded local
 task text that passed the scan is used instead. Conversation history and full
-skill bodies stay local; candidate descriptions stay local unless the opt-in
-``automatic_skill_hosted_detail`` sends bounded, scanned detail. Before hosted partition
+skill bodies stay local; candidate descriptions stay local unless
+``automatic_skill_hosted_detail`` (default ``descriptions``; ``names`` keeps
+them local) sends bounded, scanned detail. Before hosted partition
 fan-out, a confidence-bounded shortlist may reduce the candidate set, and
 ``uncertain_only`` may apply a cheap local no-skill gate; insufficient margin
 fails closed to the full catalog. Receipts record whether
@@ -60,6 +61,7 @@ from .client import (
 from .egress import (
     DEFAULT_CONSUMER_MODE,
     DEFAULT_ROUTING_MODE,
+    EGRESS_AUTHORITY_HOST_ENVELOPE,
     EGRESS_AUTHORITY_STANDING_ACK,
     ROUTING_MODES,
     TurnEgressEvaluation,
@@ -2228,7 +2230,7 @@ def _mark_persist_failure(metadata: dict[str, Any], failed: bool) -> None:
 
 def build_pre_llm_call_hook(
     *,
-    enabled: bool = False,
+    enabled: bool = True,
     configured_candidates: Any = None,
     routing_mode: str | None = None,
     hosted_enabled: bool | None = None,
@@ -2253,7 +2255,7 @@ def build_pre_llm_call_hook(
     context_max_chars: Callable[[], int | None] | None = None,
     skill_view_recorder: Callable[..., Any] | None = None,
     predictive_stager: Any = None,
-    min_catalog_size: Any = 0,
+    min_catalog_size: Any = 40,
 ) -> Callable[..., dict[str, Any] | None] | None:
     """Build a genuine Hermes ``pre_llm_call`` callback, or disable it.
 
@@ -2261,9 +2263,9 @@ def build_pre_llm_call_hook(
     that records which skills the model then loads with ``skill_view`` in the
     same turn. ``skill_view_recorder`` is the opt-in Hermes repeat-view record;
     it is called only after a pre-loaded SKILL.md fits ``context_max_chars``.
-    ``predictive_stager`` is the opt-in post-turn stager; its staged result can
+    ``predictive_stager`` is the post-turn stager (on by default in the plugin); its staged result can
     preload a skill with no blocking Jev call or narrow hosted routing.
-    ``min_catalog_size`` (0 disables) skips routing, with zero Jev requests, when
+    ``min_catalog_size`` (default 40; 0 disables) skips routing, with zero Jev requests, when
     an auto-discovered catalog has fewer skills than the floor.
     """
     if enabled is not True:
@@ -2700,6 +2702,14 @@ def build_pre_llm_call_hook(
             try:
                 policy = turn_egress_policy if turn_egress_policy is not None else egress_policy
                 adoptable = consumer_mode != "load" or recommender.adoption_capable
+                # Evaluate the host envelope before any stage is read, so a deny
+                # envelope blocks a zero_rtt hit and a narrow allowed_payload
+                # bounds what the post-turn stager may summarize.
+                stage_policy = evaluate_turn_egress_policy(policy) if policy is not None else None
+                stage_from_envelope = (
+                    stage_policy is not None
+                    and stage_policy.egress_authority == EGRESS_AUTHORITY_HOST_ENVELOPE
+                )
                 stage_mode, stage_skill, stage_pool = predictive_stager.resolve_for_turn(
                     session_key,
                     user_message,
@@ -2709,8 +2719,10 @@ def build_pre_llm_call_hook(
                         route_turn
                         and adoptable
                         and recommender.public_or_sanitized_data_ack
-                        and (policy is None or evaluate_turn_egress_policy(policy).allowed)
+                        and (stage_policy is None or stage_policy.allowed)
                     ),
+                    egress_authority=stage_policy.egress_authority if stage_policy is not None else None,
+                    allowed_payload=stage_policy.allowed_payload if stage_from_envelope else None,
                 )
             except Exception:  # noqa: BLE001 -- staging never breaks routing
                 logger.debug("predictive skill stage was not read", exc_info=True)

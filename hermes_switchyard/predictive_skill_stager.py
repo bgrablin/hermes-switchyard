@@ -47,6 +47,7 @@ from .automatic import (
     routing_candidate_pool,
 )
 from .client import request_budget_scope
+from .egress import EGRESS_AUTHORITY_HOST_ENVELOPE
 from .egress_redaction import redact_for_jev
 from .reasoning_effort_adapter import _effort_scan_reason
 from .trivial_turn import hosted_skill_bypass_reason
@@ -278,7 +279,8 @@ class PredictiveSkillStager:
         self._lock = threading.Lock()
         self._signals: OrderedDict[str, list[str]] = OrderedDict()
         self._stages: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._turns: OrderedDict[str, tuple[str | None, bool, int]] = OrderedDict()
+        # session -> (turn_id, egress_allowed, seq, egress_authority, host allowed_payload)
+        self._turns: OrderedDict[str, tuple[str | None, bool, int, str | None, str | None]] = OrderedDict()
         self._turn_seq: OrderedDict[str, int] = OrderedDict()
         self._catalogs: OrderedDict[str, tuple[tuple[str, str], ...]] = OrderedDict()
         self._fingerprinting: set[str] = set()
@@ -380,7 +382,15 @@ class PredictiveSkillStager:
             if noted is None or noted[0] != expected_tid or noted[1] is not True:
                 return None
             source_seq = noted[2]
-            summary = self.safe_summary(user_message)
+            # A host envelope authorizes only its own allowed_payload, never the
+            # raw message around it. Summarize that text, or stage nothing.
+            if noted[3] == EGRESS_AUTHORITY_HOST_ENVELOPE:
+                if not isinstance(noted[4], str) or not noted[4].strip():
+                    return None
+                source_text: Any = noted[4]
+            else:
+                source_text = user_message
+            summary = self.safe_summary(source_text)
             if summary is None:
                 return None
             with self._lock:
@@ -608,12 +618,16 @@ class PredictiveSkillStager:
         *,
         turn_id: Any = None,
         egress_allowed: bool = False,
+        egress_authority: str | None = None,
+        allowed_payload: str | None = None,
     ) -> tuple[str, str | None, tuple[Any, ...] | None]:
         """Return ``(mode, skill, narrowed)``; never blocks on Jev.
 
         ``egress_allowed`` is this turn's automatic-routing egress verdict. Only
         a turn that was allowed may be summarized for staging after it ends, and
-        a denied turn never consumes a stage.
+        a denied turn never consumes a stage. When ``egress_authority`` is
+        ``host_envelope``, the post-turn summary is built from the envelope's
+        ``allowed_payload`` only; without that text the turn is not staged.
         """
         fallback: tuple[str, str | None, tuple[Any, ...] | None] = ("fallback", None, None)
         if not self._is_enabled():
@@ -631,6 +645,8 @@ class PredictiveSkillStager:
                     turn_id if isinstance(turn_id, str) else None,
                     egress_allowed is True,
                     seq,
+                    egress_authority if isinstance(egress_authority, str) else None,
+                    allowed_payload if isinstance(allowed_payload, str) else None,
                 )
                 while len(self._turns) > MAX_SESSIONS:
                     self._turns.popitem(last=False)

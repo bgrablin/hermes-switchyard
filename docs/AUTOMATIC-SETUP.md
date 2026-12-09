@@ -2,9 +2,9 @@
 
 **What it does:** at the start of each turn, Switchyard looks at the skills in your active Hermes profile, works out which one (if any) fits your request, and loads it through Hermes' normal skill loader. You don't have to remember skill names or say "use the docker skill."
 
-**How it decides:** once enabled, it defaults to asking Jev after secret scrubbing. Unless Hermes has already authorized the turn, a local privacy scan runs first. You can switch it to on-device word matching only.
+**How it decides:** By default it asks Jev after secret scrubbing (`hosted_sanitized` + `descriptions` detail for Stage-2 finalists and predictive-staging facets) when your profile has **40 or more** auto-discovered skills. Unless Hermes has already authorized the turn, a local privacy scan runs first. You can tighten detail to `names` or switch to on-device word matching only.
 
-**Opt-in (default off).** Automatic skill routing adds blocking pre-LLM discovery and Jev network latency before first token on non-light turns, so clean installs keep it off until you enable `automatic_skill_recommendation: true` and start a fresh session. This page shows how to opt in, try it, tune it, make it more private, or turn it back off. For the full internals, see [how automatic routing works](AUTOMATIC-INTEGRATION.md).
+**On by default for large catalogs (`>= 40` skills).** Small catalogs (`< 40` skills) skip turn-start routing automatically with zero Jev calls (`automatic_skill_min_catalog_size: 40`). On `>= 40`-skill catalogs, automatic routing is paired with off-critical-path `predictive_skill_staging: true` so follow-up turns preload likely skills without waiting on a blocking Jev call. This page shows how to try it, tune it, make it more private, or turn it off. For the full internals, see [how automatic routing works](AUTOMATIC-INTEGRATION.md).
 
 > A recommendation is not proof of quality. It means a skill was chosen and, in `load` mode, loaded. Whether the final answer is good is still up to you to judge.
 
@@ -12,11 +12,14 @@
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `automatic_skill_recommendation` | `false` | Opt-in master switch (off registers no routing hooks and makes no Jev calls) |
-| `automatic_skill_routing_mode` | `hosted_sanitized` | When opted in: may ask Jev when the local scan is clean, or when Hermes authorizes the turn (`status --json` reports these configured settings) |
-| `automatic_skill_consumer_mode` | `load` | When opted in: loads the chosen skill (instead of just suggesting it) |
-| `automatic_skill_early_light_bypass_before_discover` | `true` | When opted in: runs light-turn bypass before reading the skill catalog |
-| `automatic_skill_public_or_sanitized_data_ack` | `true` | Your standing agreement that turns sent to Jev are public or sanitized |
+| `automatic_skill_recommendation` | `true` | Master switch for automatic skill routing (set `false` to register no skill-routing hooks and make no Jev calls) |
+| `automatic_skill_min_catalog_size` | `40` | Skips turn-start routing on auto-discovered catalogs smaller than 40 skills (`0` disables the floor; explicit `automatic_skill_candidates` are never floored) |
+| `predictive_skill_staging` | `true` | Post-turn off-critical-path facet fingerprinting and next-turn shortlist staging (idle below the 40-skill floor) |
+| `automatic_skill_hosted_detail` | `descriptions` | Sends bounded, scanned Stage-2 finalist and facet descriptions (`names` sends bare names only) |
+| `automatic_skill_routing_mode` | `hosted_sanitized` | May ask Jev when the local scan is clean, or when Hermes authorizes the turn (`local_only` stays on-device) |
+| `automatic_skill_consumer_mode` | `load` | Loads the chosen skill (instead of just suggesting it) |
+| `automatic_skill_early_light_bypass_before_discover` | `true` | Runs light-turn bypass before reading the skill catalog |
+| `automatic_skill_public_or_sanitized_data_ack` | `true` | Your standing agreement that turns sent to Jev for automatic skill routing are public or sanitized |
 
 ## 1. Install and enable
 
@@ -56,10 +59,11 @@ hermes switchyard setup --provider typesafe
 
 Setup also runs `ensure-toolsets`, so the `hermes_switchyard` toolset is available (all seven Switchyard tools live there; `jev_computer_use` also requires `computer_use_enabled: true`). If another installed plugin claims `hermes switchyard`, run `hermes hermes-switchyard <subcommand>` instead (available in `0.6.1+`).
 
-**Opt in and start a fresh Hermes process:**
+**Start a fresh Hermes process** (automatic routing is already on by default for catalogs of `>= 40` skills; if your test profile has fewer than 40 skills, either set `automatic_skill_min_catalog_size` to `0` or supply `automatic_skill_candidates` below):
 
 ```text
-hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation true
+# Optional: allow auto-discovered catalogs smaller than 40 skills
+hermes config set plugins.entries.hermes-switchyard.settings.automatic_skill_min_catalog_size 0
 ```
 
 Sending a new message in an old process isn't enough, because it keeps the old settings.

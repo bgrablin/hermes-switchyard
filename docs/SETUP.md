@@ -253,7 +253,7 @@ For text fields, `jev_computer_use` uses only values the caller supplies in `tex
 
 ## Privacy requirements
 
-`public_or_sanitized_data_ack` is on after install, so callers don't have to pass it. To refuse a single call, the caller passes `false`. To refuse all Jev tool calls, set the setting to `false`.
+`public_or_sanitized_data_ack` and `automatic_skill_public_or_sanitized_data_ack` are on after install, so default-on features and explicit tools work without extra flags. To refuse a single explicit tool call, the caller passes `false`. To stop all hosted Jev calls globally, set both `public_or_sanitized_data_ack` and `automatic_skill_public_or_sanitized_data_ack` to `false`.
 
 This flag is your attestation, not a scanner. It doesn't redact anything, doesn't act as DLP, and doesn't override any other control. Hermes owns data classification.
 
@@ -274,7 +274,7 @@ A Codex login, a different `jev_model`, or a key for the *other* provider won't 
 
 ## Limits
 
-- Automatic skill routing is **opt-in (default off)**. When enabled (`automatic_skill_recommendation: true`), it defaults to `hosted_sanitized` + `load` and loads at most one accepted skill per turn through Hermes' normal `skill_view` loader. Naming a skill yourself, an abstention, an invalid answer, or a loader rejection all prevent the automatic load. If a framed `SKILL.md` would exceed Hermes' `hooks.output_spill.max_chars` limit (10,000 characters by default), Switchyard sends a short pointer instead and records `load_deferred`; skills that still need setup are not pre-loaded and fall back to advisory context. For more privacy when opted in, switch to `local_only` or `advisory`.
+- Automatic skill routing is **on by default on large catalogs** (`automatic_skill_recommendation: true`, `predictive_skill_staging: true`, `automatic_skill_min_catalog_size: 40`, `automatic_skill_hosted_detail: descriptions`). Auto-discovered catalogs under 40 skills skip routing with zero Jev calls unless explicit `automatic_skill_candidates` are configured. On `>= 40`-skill catalogs it defaults to `hosted_sanitized` + `load` and loads at most one accepted skill per turn through Hermes' normal `skill_view` loader. Naming a skill yourself, an abstention, an invalid answer, or a loader rejection all prevent the automatic load. If a framed `SKILL.md` would exceed Hermes' `hooks.output_spill.max_chars` limit (10,000 characters by default), Switchyard sends a short pointer instead and records `load_deferred`; skills that still need setup are not pre-loaded and fall back to advisory context. For stricter privacy, switch to `automatic_skill_hosted_detail: names`, `automatic_skill_routing_mode: local_only`, `automatic_skill_consumer_mode: advisory`, or disable `automatic_skill_recommendation: false`.
 - Switchyard never changes your active Hermes model, never uses provider fallback, and doesn't claim calibrated correctness or independently certify that a GUI task finished.
 - For desktop work, Cua Driver remains Hermes' own executor. Switchyard adds the decision layer on top and does not bypass Cua Driver's approvals or platform limits.
 
