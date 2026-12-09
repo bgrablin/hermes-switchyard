@@ -1,4 +1,4 @@
-"""Offline skill-routability command and frozen synthetic evaluation."""
+"""Offline skill-routability command and its frozen synthetic fixture."""
 from __future__ import annotations
 
 import argparse
@@ -16,20 +16,13 @@ from unittest import mock
 import hermes_switchyard as plugin
 from hermes_switchyard import skill_lint
 
-FIXTURE = Path(__file__).resolve().parents[1] / "evaluation" / "lint-skills" / "fixture.json"
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "lint_skills_fixture.json"
 
 
 class SkillLintTests(unittest.TestCase):
-    def test_frozen_evaluation_provenance_matches_recorded_hashes(self):
-        expected = {
-            "PLAN.md": "99db874094409c53a4d94a2c7bac742c5c406077e20560aa1e75d98ca580ee7a",
-            "fixture.json": "1594daa52d22cc188d8f100ed0a1ff21dc0c3060a30122b39f64974469083d57",
-        }
-        results = FIXTURE.with_name("RESULTS.md").read_text(encoding="utf-8")
-        for name, digest in expected.items():
-            with self.subTest(name=name):
-                self.assertEqual(hashlib.sha256(FIXTURE.with_name(name).read_bytes()).hexdigest(), digest)
-                self.assertIn(digest, results)
+    def test_frozen_fixture_matches_recorded_hash(self):
+        digest = "1594daa52d22cc188d8f100ed0a1ff21dc0c3060a30122b39f64974469083d57"
+        self.assertEqual(hashlib.sha256(FIXTURE.read_bytes()).hexdigest(), digest)
 
     def _run_cli(self, catalog, *options):
         skills_tool = types.ModuleType("tools.skills_tool")

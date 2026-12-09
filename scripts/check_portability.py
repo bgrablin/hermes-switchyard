@@ -83,7 +83,8 @@ KNOWN_BENIGN_HISTORY = {
         "host-specific absolute path in tests/test_browser_startup.py",
     }),
     # Offline effort-evaluation client key "offline-eval" (example.invalid
-    # endpoints). Replaced by the synthetic fixture key in the next commit.
+    # endpoints). Replaced by the synthetic fixture key in the next commit;
+    # the file has since left the tree, but this blob remains in history.
     ("evaluation/adaptive_effort_eval.py", "5b74119bae48fb97b8a3fd130d171a7b741449a19649794560d1c3a6d157f517"): frozenset({
         "credential-shaped assignment in evaluation/adaptive_effort_eval.py",
     }),

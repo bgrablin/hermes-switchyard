@@ -13,7 +13,7 @@ from unittest import mock
 
 from hermes_switchyard import receipt_history, receipt_state
 
-FIXTURES = Path(__file__).resolve().parents[1] / "evaluation" / "outcome-labels" / "fixtures.json"
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "outcome_labels_fixtures.json"
 NOW = datetime(2026, 9, 29, 12, 0, tzinfo=timezone.utc)
 
 
