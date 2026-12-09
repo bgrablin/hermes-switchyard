@@ -4,7 +4,7 @@
 
 On December 8, 2026, Switchyard commit `b97c4617d4114a8e3aff5f22e265273dc672e28d` ran **177 live whole-turn Hermes Agent v1.0.0 sessions** (**336 main-model API calls**, **0 errors**, **100% complete token/cache usage**) through `evaluation/benchmark/native_ab.py --live` in hermetic temporary homes (`HERMES_DISABLE_LAZY_INSTALLS=1`, provider `nous` / model `openai/gpt-6.2-sol`, `reasoning_effort: high`, Jev via OpenRouter `typesafe/jev-1.13`).
 
-**Scope of this re-baseline:** These tables re-baseline whole-turn automatic skill routing (`large-72`, `scaled-247`) and adaptive reasoning effort (`small-12` ABBA) on Hermes Agent v1.0.0. The historical single-turn selector, model-route, typed-assess, and computer-use microbenches further below were not re-run in this pass and retain their earlier recorded revisions (`v0.6.2`, `v0.6.0`, and `v0.5.0`).
+**Scope of this re-baseline:** This pass re-baselined both the new whole-turn Hermes Agent v1.0.0 A/B suites (automatic skill routing across `large-72` / `scaled-247` and adaptive reasoning effort ABBA) and all four single-turn text microbenchmarks (`jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, and `jev_assess`, 35 live Jev 1.13 requests) against commit `b97c4617d4114a8e3aff5f22e265273dc672e28d`. Only the interactive browser/desktop computer-use row (`jev_computer_use`, now opt-in `computer_use_enabled: false`) remains at its historical `v0.5.0` / `a8dae19` measurement because no stock GUI comparison arm has run yet.
 
 ### Summary: what is proven vs. still opt-in
 
@@ -54,18 +54,32 @@ Four 4-turn sessions ran in balanced `A-B-B-A` order (`effort-off` vs. `effort-o
 
 **Cache-boundary finding:** Block 2 (`low` throughout, 0 transitions) matched stock's prompt-cache reads (`7,317` vs. `7,301–7,349` cached tokens) and finished in `23,303.5 ms` (`−13.8%` vs. stock median). Block 1 (`low → high → high → low`) lost `~1,730` cached tokens on Turn 3 (`3,502 → 1,797`) when effort dropped from `high` back to `low`, because the ~4K-token session was below `WARM_CACHE_LATCH_TOKENS` (`16,000`) even though `post_api_request` had already reported `1,046` live `cache_read_tokens` on Turn 1.
 
+### Refreshed single-turn text microbenchmarks (`b97c461`, 35 live Jev 1.13 requests)
+
+On December 8, 2026, all four text microbenchmarks also ran live against OpenRouter `typesafe/jev-1.13-20260917` at Switchyard commit `b97c4617d4114a8e3aff5f22e265273dc672e28d` (`value_report.py` `report_hash: 9cd01cf63b1673f8fadd52ba729f1f1fc341a4a296e08a1f842a7595adf1e55f`, selector `plugin_source_hash: a0cfc63dd0b4c840dbdc8f51a876cd1cb81efde3e669a3293d1181c6e704a38e`):
+
+| Microbenchmark | Comparison arm | Live Switchyard (`b97c461`) | Latency (p50 / p95) | Provider cost |
+| --- | --- | --- | ---: | ---: |
+| Single-skill selector (`jev_skill_select`, 24 frozen cases) | Lexical: 7/12 top-1, 0/6 no-fit FP, 7/18 abstentions, 0/1 ambiguous | **12/12** top-1 (+41.67 pp), **0/6** no-fit FP, **3/18** abstentions, **1/1** ambiguous | **159.1 ms** / 209.1 ms | **$0.0013109** |
+| Multi-skill selector (`jev_skill_select_many`, 5 required-set cases) | One-skill API: 0/5 complete | **5/5** complete (4 exact, 1 with 1 extra skill) | **160.2 ms** / 270.8 ms | *(per-call cost omitted by wrapper)* |
+| Model route (`jev_model_route`, 3 terminal/web/vision smoke cases) | Local cheapest-eligible filter: 3/3 | **3/3** matched cheapest capable route (`applied: false`) | **157.5 ms** | **$0.0000800** |
+| Typed assessment (`jev_assess`, 3 Choice smoke cases) | First-option baseline: 2/3 | **3/3** correct | **196.8 ms** | **$0.0000428** |
+
+`jev_computer_use` (opt-in `computer_use_enabled: false`) was not re-run in this pass and remains at its historical `a8dae19` / `v0.5.0` section below.
+
 ### Whole-turn A/B provenance and reproduction
 
 | Field | Value |
 | --- | --- |
 | Switchyard commit | `b97c4617d4114a8e3aff5f22e265273dc672e28d` |
-| Plugin source hash | `569b2ee6a8e5aedcc56cfd51b90a04e7d71368a0bcc5d1b2f0c44ca89e7c8d10` |
+| Plugin source hash (`native_ab.py` / `value_report.py`) | `569b2ee6a8e5aedcc56cfd51b90a04e7d71368a0bcc5d1b2f0c44ca89e7c8d10` / `a0cfc63dd0b4c840dbdc8f51a876cd1cb81efde3e669a3293d1181c6e704a38e` |
+| Selector report hash (`value_report.py`) | `9cd01cf63b1673f8fadd52ba729f1f1fc341a4a296e08a1f842a7595adf1e55f` |
 | Harness SHA-256 (`native_ab.py` at collection) | `1ffe5f6c7894ee1dbde7ae845223d63136ac58daf4510e271f79b79d85ecbcaf` (a post-collection follow-up added a `list_plugins()` load check for `effort-off` arms without changing runner behavior) |
 | `fixtures.json` SHA-256 | `3b48ef771091ba8841f0d36dc51d99312b9da8d036c1c6cd7a6e256d7b648452` |
 | `full_catalog_cases.json` SHA-256 | `859d9ac79283084c7cf603fcb7c60d1bda550dc375fae6e8812506bcb9cbc0a3` |
 | Catalog hashes | `small-12`: `c57be9cc…`, `large-72`: `60ed9270…`, `scaled-247`: `39f93820…` |
-| Host & models | Hermes Agent `v1.0.0`, Python `3.14.9`, provider `nous` (`openai/gpt-6.2-sol`), Jev via OpenRouter (`typesafe/jev-1.13`) |
-| Boundaries | Public synthetic fixtures only; single-model main agent (`openai/gpt-6.2-sol`); Jev routing charges and provider latency vary by route; `typesafe/jev-1.14` unmeasured; historical selector/model-route/assess/computer-use microbenches below were not re-run. |
+| Host & models | Hermes Agent `v1.0.0`, Python `3.14.9`, provider `nous` (`openai/gpt-6.2-sol`), Jev via OpenRouter (`typesafe/jev-1.13-20260917`) |
+| Boundaries | Public synthetic fixtures only; single-model main agent (`openai/gpt-6.2-sol`); Jev routing charges and provider latency vary by route; `typesafe/jev-1.14` unmeasured; interactive GUI `jev_computer_use` remains historical (`a8dae19`). |
 
 ```text
 # 1. Adaptive reasoning effort ABBA (small-12, general)
