@@ -266,8 +266,15 @@ class ProjectorTests(unittest.TestCase):
             + ("Detailed deployment instruction paragraph. " * 15)
         )
         shared_warning = "WARNING: Back up your cluster state and verify SHA256 before running this migration."
+        trailing_refs = (
+            "## Further Reading\n"
+            "- [FAQ](https://example.com/faq)\n"
+            "- [Changelog](https://example.com/changelog)\n"
+            "- [Support](https://example.com/support)\n"
+            "- [Glossary](https://example.com/glossary)"
+        )
         footer = "Copyright 2026 Example Corp. All rights reserved.\nSubscribe to our newsletter for product updates."
-        page_md = f"{nav_block}\n\n\n\n{shared_banner}\n\n{prose}\n\n{code_sample}\n\n{shared_warning}\n\n{footer}"
+        page_md = f"{nav_block}\n\n\n\n{shared_banner}\n\n{prose}\n\n{code_sample}\n\n{shared_warning}\n\n{trailing_refs}\n\n{footer}"
         results = [
             {
                 "url": f"https://example.com/p/{n}",
@@ -296,6 +303,7 @@ class ProjectorTests(unittest.TestCase):
             self.assertIn("# Installation Guide", text)
             self.assertIn("The cookie policy changed on Tuesday.", text)
             self.assertIn("[Migration Checklist](https://example.com/migrate)", text)
+            self.assertIn("[Glossary](https://example.com/glossary)", text)
             self.assertIn(shared_warning, text)
             self.assertIn(shared_banner, text)
             self.assertIn("[IMAGE: decorative hero banner]", text)

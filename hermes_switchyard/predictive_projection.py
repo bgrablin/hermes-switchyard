@@ -572,21 +572,14 @@ def _strip_page_chrome(
                 break
         header_end = i
 
-    # Trailing footer chrome zone: only contiguous trailing chrome/footer lines at the very end.
+    # Trailing footer chrome zone: only contiguous explicit footer/banner/pipe-nav lines at the
+    # very end (never strip trailing markdown link lists, which may be article references/bibliographies).
     floor = first_heading_idx + 1 if first_heading_idx is not None else header_end
     j = len(lines) - 1
     while j >= floor and not fenced[j]:
         stripped = lines[j].strip()
         if not stripped or _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
             j -= 1
-        elif _is_pure_nav_link_line(stripped):
-            run = j
-            while run >= floor and not fenced[run] and _is_pure_nav_link_line(lines[run].strip()):
-                run -= 1
-            if j - run >= _NAV_LINK_CLUSTER_MIN:
-                j = run
-            else:
-                break
         else:
             break
     footer_start = j + 1
