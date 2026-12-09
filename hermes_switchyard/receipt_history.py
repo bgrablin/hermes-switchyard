@@ -629,6 +629,19 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
                     gate_reasons[reason] += 1
     consumer = Counter(str(r["consumer_status"]) for r in receipts if r.get("consumer_status"))
     consumer_total = sum(consumer.values())
+    staging_modes: Counter[str] = Counter()
+    staging_reasons: Counter[str] = Counter()
+    staging_observed = 0
+    for r in receipts:
+        stage = r.get("staging")
+        if isinstance(stage, Mapping):
+            staging_observed += 1
+            mode = stage.get("mode")
+            reason = stage.get("reason")
+            if isinstance(mode, str) and mode:
+                staging_modes[mode] += 1
+            if isinstance(reason, str) and reason:
+                staging_reasons[reason] += 1
     # Turns whose later model skill_view loads were observed. Older records and
     # turns without session and turn ids carry no observation and are excluded.
     observed = [r for r in receipts if isinstance(r.get("model_skill_views"), list)]
@@ -692,6 +705,14 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         "skill_refetch_rate": _rate(refetched, len(refetch_eligible)),
         "abstained_then_model_loaded": abstained_then_loaded,
         "abstained_then_model_loaded_rate": _rate(abstained_then_loaded, len(no_selection_observed)),
+        "staging": {
+            "observed_turns": staging_observed,
+            "zero_rtt_hits": staging_modes.get("zero_rtt", 0),
+            "shortlist_hits": staging_modes.get("shortlist", 0),
+            "pivot_fallbacks": staging_reasons.get("pivot_fallback", 0),
+            "by_mode": dict(sorted(staging_modes.items())),
+            "by_reason": dict(sorted(staging_reasons.items())),
+        },
         "latency_ms_p50": _percentile(latencies, 0.50),
         "latency_ms_p95": _percentile(latencies, 0.95),
         "hosted_latency_ms_p50": _percentile(hosted_latencies, 0.50),

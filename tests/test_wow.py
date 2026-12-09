@@ -62,8 +62,10 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["jev_calls"], {"count": 0, "n": 0, "status": "observed"})
         self.assertEqual(report["metrics"]["median_latency_ms"], {"value": None, "n": 0, "status": "unknown"})
         self.assert_metric_pairs(report, {
-            "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0), "skills_refetched": (None, 0),
+            "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0),
+            "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (0, 0), "light_turn_bypasses": (0, 0),
+            "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 0), "median_latency_ms": (None, 0),
             "hosted_failures": (0, 0), "hosted_abstentions": (0, 0),
         })
@@ -169,8 +171,10 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["below_cap_turns"]["count"], None)
         self.assertEqual(report["metrics"]["below_cap_turns"]["status"], "unknown")
         self.assert_metric_pairs(report, {
-            "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0), "skills_refetched": (None, 0),
+            "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0),
+            "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (None, 0), "light_turn_bypasses": (0, 0),
+            "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 0), "median_latency_ms": (None, 0),
             "hosted_failures": (0, 0), "hosted_abstentions": (0, 0),
         })
@@ -197,8 +201,11 @@ class WowCommandTests(unittest.TestCase):
                          {"count": 500, "n": 500, "status": "partial"})
         self.assert_metric_pairs(report, {
             "observed_turns": (500, 500), "skills_selected": (500, 500),
-            "skills_loaded": (0, 500), "skills_refetched": (None, 0), "below_cap_turns": (None, 0),
-            "light_turn_bypasses": (0, 500), "jev_calls": (None, 500),
+            "skills_loaded": (0, 500), "staged_skill_hits": (None, 0),
+            "skills_refetched": (None, 0), "below_cap_turns": (None, 0),
+            "light_turn_bypasses": (0, 500),
+            "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
+            "jev_calls": (None, 500),
             "median_latency_ms": (None, 0), "hosted_failures": (0, 500),
             "hosted_abstentions": (0, 500),
         })
@@ -331,10 +338,13 @@ class WowCommandTests(unittest.TestCase):
                                              "effort": {"state": "available",
                                                         "first_recorded_at": "2026-09-22T17:00:00Z",
                                                         "last_recorded_at": "2026-09-29T17:00:00Z",
-                                                        "truncated": False}})
+                                                        "truncated": False},
+                                             "projection": {"state": "unavailable"}})
         self.assert_metric_pairs(report, {
-            "observed_turns": (2, 2), "skills_selected": (1, 2), "skills_loaded": (1, 2), "skills_refetched": (None, 0),
+            "observed_turns": (2, 2), "skills_selected": (1, 2), "skills_loaded": (1, 2),
+            "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (2, 2), "light_turn_bypasses": (1, 2),
+            "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 4), "median_latency_ms": (None, 0),
             "hosted_failures": (0, 2), "hosted_abstentions": (0, 2),
         })
@@ -354,8 +364,10 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["observed_turns"],
                          {"count": 1, "n": 1, "status": "observed"})
         self.assert_metric_pairs(report, {
-            "observed_turns": (1, 1), "skills_selected": (1, 1), "skills_loaded": (0, 1), "skills_refetched": (None, 0),
+            "observed_turns": (1, 1), "skills_selected": (1, 1), "skills_loaded": (0, 1),
+            "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (0, 0), "light_turn_bypasses": (0, 1),
+            "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 1), "median_latency_ms": (None, 0),
             "hosted_failures": (0, 1), "hosted_abstentions": (0, 1),
         })
@@ -829,6 +841,51 @@ class WowCommandTests(unittest.TestCase):
         partial = wow.build_report(days=7, data_dir=self.data, now=clock)
         self.assertEqual(partial["sources"]["effort"]["state"], "partial")
         self.assertEqual(partial["metrics"]["below_cap_turns"], {"count": 1, "n": 1, "status": "partial"})
+
+    def test_wow_reports_staged_skill_hits_and_projection_omitted_bytes(self):
+        from hermes_switchyard import predictive_projection as pp
+
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        r_hit = build_routing_receipt({"selected": "docker-management", "source": "predictive_stage_hit"})
+        r_hit["staging"] = {"mode": "zero_rtt", "reason": "zero_rtt_hit", "narrowed_count": 1}
+        r_short = build_routing_receipt({"selected": "docker-management", "source": "jev", "hosted_attempted": True, "request_count": 1})
+        r_short["staging"] = {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 8}
+        r_pivot = build_routing_receipt({"selected": "postgres-queries", "source": "jev", "hosted_attempted": True, "request_count": 1})
+        r_pivot["staging"] = {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0}
+        for turn, rec in (("t1", r_hit), ("t2", r_short), ("t3", r_pivot)):
+            self.assertTrue(receipt_history.append_receipt_history(
+                rec, session_id="s1", turn_id=turn, now=clock, data_dir=self.data
+            ))
+        for rec in (
+            pp.build_projection_record(
+                tool_name="web_search", schema_version="search_results_v1", outcome="projected",
+                raw_bytes=12000, saved_bytes=4200, omitted_groups=["tail_snippets"],
+                session_id="s1", turn_id="t1", now=clock,
+            ),
+            pp.build_projection_record(
+                tool_name="web_search", schema_version="search_results_v1", outcome="policy_retain",
+                raw_bytes=8000, saved_bytes=0, session_id="s1", turn_id="t2", now=clock,
+            ),
+            pp.build_projection_record(
+                tool_name="web_search", schema_version="search_results_v1", outcome="projected",
+                raw_bytes=9000, saved_bytes=3000, omitted_groups=["tail_snippets"],
+                session_id="s1", turn_id="old", now=clock - timedelta(days=10),
+            ),
+        ):
+            self.assertTrue(pp.append_projection_record(rec, data_dir=self.data))
+
+        report = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(report["sources"]["projection"]["state"], "available")
+        self.assertEqual(report["metrics"]["staged_skill_hits"], {"count": 2, "n": 3, "status": "observed"})
+        self.assertEqual(report["metrics"]["projection_hits"], {"count": 1, "n": 2, "status": "observed"})
+        self.assertEqual(report["metrics"]["projection_omitted_bytes"], {"count": 4200, "n": 2, "status": "observed"})
+        text = wow.format_text(report)
+        self.assertIn("Sources: routing available; effort available; projection available", text)
+        self.assertIn("Staged skill hits: 2 (n=3, 7d, observed)", text)
+        self.assertIn("Field projection hits: 1 (n=2, 7d, observed)", text)
+        self.assertIn("Field projection bytes omitted: 4200 (n=2, 7d, observed)", text)
+        self.assert_cost_lines_have_no_unmeasured_claims(text)
 
 
 if __name__ == "__main__":

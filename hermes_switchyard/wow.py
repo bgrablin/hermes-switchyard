@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from . import receipt_history, receipt_state
+from . import predictive_projection, receipt_history, receipt_state
 from .reasoning_effort_adapter import (
     EFFORT_MODES,
     HERMES_REASONING_EFFORTS,
@@ -18,7 +18,10 @@ from .reasoning_effort_adapter import (
 )
 
 SCHEMA_VERSION = 1
-COVERAGE = "Only retained plugin receipts; not all Hermes turns or Jev calls. No savings or outcomes measured."
+COVERAGE = (
+    "Only retained plugin receipts; not all Hermes turns or Jev calls. "
+    "Omitted bytes measure local payload size only; no token, spend, or outcome improvements measured."
+)
 _EFFORT_FIELDS = frozenset({
     "schema", "recorded_at", "session_id", "turn_id", "model", "mode", "requested",
     "sent", "cap", "reason_code", "jev_called", "jev_latency_ms", "confidence",
@@ -241,10 +244,12 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
     moment = (now or datetime.now(timezone.utc)).replace(microsecond=0)
     routing = receipt_history.history_path(data_dir)
     effort = effort_history_path(data_dir)
+    projection = predictive_projection.projection_history_path(data_dir)
     window = timedelta(days=days)
     routing_retained = receipt_history.read_history(data_dir=data_dir)
     from .reasoning_effort_adapter import read_effort_history
     effort_retained = [r for r in read_effort_history(data_dir=data_dir) if _valid_effort_record(r)]
+    projection_retained = predictive_projection.read_projection_history(data_dir=data_dir)
     routing_status = _source_state(routing, max_records=receipt_history.DEFAULT_MAX_RECORDS,
                                    max_bytes=receipt_history.DEFAULT_MAX_BYTES, retained=routing_retained)
     from .reasoning_effort_adapter import EFFORT_HISTORY_MAX_BYTES, EFFORT_HISTORY_MAX_RECORDS
@@ -254,6 +259,16 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
         max_bytes=EFFORT_HISTORY_MAX_BYTES,
         retained=effort_retained,
         byte_watermark=EFFORT_HISTORY_MAX_BYTES - EFFORT_HISTORY_MAX_BYTES // 8,
+    )
+    projection_status = _source_state(
+        projection,
+        max_records=predictive_projection.PROJECTION_HISTORY_MAX_RECORDS,
+        max_bytes=predictive_projection.PROJECTION_HISTORY_MAX_BYTES,
+        retained=projection_retained,
+        byte_watermark=(
+            predictive_projection.PROJECTION_HISTORY_MAX_BYTES
+            - predictive_projection.PROJECTION_HISTORY_MAX_BYTES // 8
+        ),
     )
     effort_file_size = None
     if effort is not None and effort_status != "unavailable":
@@ -265,13 +280,18 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
         routing_retained = []
     if effort_status == "unavailable":
         effort_retained = []
+    if projection_status == "unavailable":
+        projection_retained = []
     cutoff = moment - window
     routing_records = [r for r in routing_retained
                        if (stamp := receipt_history.parse_timestamp(r["recorded_at"])) is not None and cutoff <= stamp <= moment]
     effort_records = [r for r in effort_retained
                       if (stamp := receipt_history.parse_timestamp(r["recorded_at"])) is not None and cutoff <= stamp <= moment]
+    projection_records = [r for r in projection_retained
+                          if (stamp := receipt_history.parse_timestamp(r["recorded_at"])) is not None and cutoff <= stamp <= moment]
     routing_n = len(routing_records)
     effort_n = len(effort_records)
+    projection_n = len(projection_records)
     def count(value: int | None, n: int, source: str) -> dict[str, Any]:
         status = "unknown" if value is None else "partial" if source == "partial" else "observed"
         return {"count": value, "n": n, "status": status}
@@ -279,6 +299,8 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
     receipts = [record["receipt"] for record in routing_records]
     # Only turns with an observed skill_view record can show a re-fetch.
     refetch_eligible = [receipt for receipt in receipts if "skill_refetched" in receipt]
+    # Only turns with a persisted staging block were observed by predictive staging.
+    staging_observed = [receipt for receipt in receipts if isinstance(receipt.get("staging"), dict)]
     comparable: dict[tuple[str, str], bool] = {}
     levels = {name: index for index, name in enumerate(HERMES_REASONING_EFFORTS)}
     for record in effort_records:
@@ -325,11 +347,22 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
         "window": {"days": days, "from": receipt_history.format_timestamp(cutoff),
                    "to": receipt_history.format_timestamp(moment)},
         "coverage": COVERAGE,
-        "sources": {"routing": {"state": routing_status}, "effort": effort_source},
+        "sources": {
+            "routing": {"state": routing_status},
+            "effort": effort_source,
+            "projection": {"state": projection_status},
+        },
         "metrics": {
             "observed_turns": count(routing_n if routing_status != "unavailable" else None, routing_n, routing_status),
             "skills_selected": count(sum(bool(r["selected"]) for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
             "skills_loaded": count(sum(r.get("consumer_status") == "loaded" and r.get("skill_load_verified") is True for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
+            "staged_skill_hits": count(
+                sum(
+                    r["staging"].get("mode") in {"zero_rtt", "shortlist"}
+                    for r in staging_observed
+                ) if routing_status != "unavailable" and staging_observed else None,
+                len(staging_observed), routing_status,
+            ),
             "below_cap_turns": count(sum(comparable.values()) if effort_status != "unavailable" and
                                      (comparable or not effort_n and effort_status == "available") else None,
                                      len(comparable), "partial" if effort_incomparable else effort_status),
@@ -339,6 +372,16 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
             "light_turn_bypasses": count(sum(r.get("bypass_reason") in {"trivial_turn", "light_no_skill"} for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
             "hosted_failures": count(sum(r["terminal_state"] in {"hosted_failure", "hosted_failure_local_fallback"} for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
             "hosted_abstentions": count(sum(r["terminal_state"] == "hosted_abstention" for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
+            "projection_hits": count(
+                sum(r["outcome"] == "projected" for r in projection_records)
+                if projection_status != "unavailable" else None,
+                projection_n, projection_status,
+            ),
+            "projection_omitted_bytes": count(
+                sum(r["saved_bytes"] for r in projection_records if r["outcome"] == "projected")
+                if projection_status != "unavailable" else None,
+                projection_n, projection_status,
+            ),
             "jev_calls": count((sum(r["request_count"] for r in receipts)
                                 + sum(r.get("jev_called") is True for r in effort_records))
                                if routing_status != "unavailable" and effort_status != "unavailable" else None,
@@ -364,14 +407,18 @@ def format_text(report: dict[str, Any]) -> str:
     sources = report["sources"]
     lines = [f"Switchyard wow: last {days}d of retained observations",
              f"Plugin: {report['plugin_state']} (not proof of other sessions)",
-             f"Sources: routing {sources['routing']['state']}; effort {sources['effort']['state']}"]
+             (f"Sources: routing {sources['routing']['state']}; effort {sources['effort']['state']}; "
+              f"projection {sources['projection']['state']}")]
     labels = (
         ("observed_turns", "Turns observed"),
         ("skills_selected", "Skills selected"),
         ("skills_loaded", "Skills loaded"),
+        ("staged_skill_hits", "Staged skill hits"),
         ("skills_refetched", "Pre-loaded skills the model loaded again"),
         ("below_cap_turns", "Turns sent below cap"),
         ("light_turn_bypasses", "Light-turn bypasses"),
+        ("projection_hits", "Field projection hits"),
+        ("projection_omitted_bytes", "Field projection bytes omitted"),
         ("jev_calls", "Jev calls in these two histories"),
         ("hosted_failures", "Hosted failures"),
         ("hosted_abstentions", "Hosted abstentions"),

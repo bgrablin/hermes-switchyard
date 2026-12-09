@@ -339,7 +339,7 @@ class ProjectorTests(unittest.TestCase):
         state, questions = self.client.calls[1]
         self.assertEqual(state["schema_version"], pp.PREWARM)
         self.assertEqual(set(questions), set(state["field_groups"]))
-        self.assertEqual(len(questions), 10)
+        self.assertEqual(len(questions), 11)
         self.assertTrue(all(name.startswith(("g_", "s_")) for name in questions))
         out = self._run(_issues(), call_id="c2", turn_id="turn-2", capture=False)
         self.assertEqual(json.loads(out)[pp.ANNOTATION]["omitted_groups"], ["body", "reactions_and_meta"])
@@ -370,6 +370,366 @@ class ProjectorTests(unittest.TestCase):
         self.assertIsNotNone(self._run(raw, args={"repo": SECRET_ARG, "page": 2}, call_id="a4", turn_id="turn-2"))
         # Recovery covers the projecting turn and the next one only.
         self.assertIsNotNone(self._run(raw, args=args, call_id="a5", turn_id="turn-4"))
+
+    def test_cross_turn_prewarm_and_repeat_bypass_survive_changing_task_ids(self):
+        """Hermes v1.0.0 generates a fresh effective_task_id per turn while keeping session_id."""
+        raw, args = _issues(), {"repo": SECRET_ARG}
+        t1 = {"session_id": "s-uuid", "task_id": "task-uuid-1"}
+        t2 = {"session_id": "s-uuid", "task_id": "task-uuid-2"}
+        self.projector.capture_intent(user_message="Which open issues mention login?", **t1)
+        self.projector.on_tool_start(tool_name="mcp_github_list_issues", args=args, turn_id="turn-1",
+                                     tool_call_id="u1", **t1)
+        self._settle()
+        out1 = self.projector.transform_tool_result(
+            tool_name="mcp_github_list_issues", args=args, result=raw, turn_id="turn-1",
+            tool_call_id="u1", status="ok", **t1,
+        )
+        self.assertIsNotNone(out1)
+        self.assertEqual(len(self.client.calls), 1)
+
+        # Next turn uses a brand-new task_id UUID: pre-warm still fires during capture_intent!
+        self.projector.capture_intent(user_message="Which open issues mention logout?", **t2)
+        self._settle()
+        self.assertEqual(len(self.client.calls), 2)
+        self.assertEqual(self.client.calls[1][0]["schema_version"], pp.PREWARM)
+
+        # Repeating the exact same tool call on the next turn bypasses projection despite the new task_id.
+        self.projector.on_tool_start(tool_name="mcp_github_list_issues", args=args, turn_id="turn-2",
+                                     tool_call_id="u2", **t2)
+        self._settle()
+        out2 = self.projector.transform_tool_result(
+            tool_name="mcp_github_list_issues", args=args, result=raw, turn_id="turn-2",
+            tool_call_id="u2", status="ok", **t2,
+        )
+        self.assertIsNone(out2)
+        self.assertEqual(self.projector.status()["repeat_bypass"], 1)
+
+        # A distinct call on turn 2 still projects using the pre-warmed policy with zero extra Jev calls.
+        other_args = {"repo": SECRET_ARG, "page": 2}
+        self.projector.on_tool_start(tool_name="mcp_github_list_issues", args=other_args, turn_id="turn-2",
+                                     tool_call_id="u3", **t2)
+        out3 = self.projector.transform_tool_result(
+            tool_name="mcp_github_list_issues", args=other_args, result=raw, turn_id="turn-2",
+            tool_call_id="u3", status="ok", **t2,
+        )
+        self.assertIsNotNone(out3)
+        self.assertEqual(len(self.client.calls), 2)
+
+    def test_repeat_bypass_ages_out_after_bypassed_next_turn(self):
+        """A bypassed repeat on turn 2 advances turn aging so turn 3 projects again."""
+        raw, args = _issues(), {"repo": SECRET_ARG}
+        t1 = {"session_id": "s-age", "task_id": "uuid-1"}
+        t2 = {"session_id": "s-age", "task_id": "uuid-2"}
+        t3 = {"session_id": "s-age", "task_id": "uuid-3"}
+        for ctx, turn, call_id, expected_projected in (
+            (t1, "turn-1", "c1", True),
+            (t2, "turn-2", "c2", False),
+            (t3, "turn-3", "c3", True),
+        ):
+            self.projector.capture_intent(user_message="Which open issues mention login?", **ctx)
+            self.projector.on_tool_start(tool_name="mcp_github_list_issues", args=args, turn_id=turn,
+                                         tool_call_id=call_id, **ctx)
+            self._settle()
+            out = self.projector.transform_tool_result(
+                tool_name="mcp_github_list_issues", args=args, result=raw, turn_id=turn,
+                tool_call_id=call_id, status="ok", **ctx,
+            )
+            if expected_projected:
+                self.assertIsNotNone(out, turn)
+            else:
+                self.assertIsNone(out, turn)
+
+        # Intervening no-tool turns with distinct turn_id also age out repeat bypasses.
+        self.projector.capture_intent(user_message="Which open issues mention login?", turn_id="turn-4", **t1)
+        self.projector.capture_intent(user_message="Which open issues mention login?", turn_id="turn-5", **t2)
+        self.projector.on_tool_start(tool_name="mcp_github_list_issues", args=args, turn_id="turn-5",
+                                     tool_call_id="c5", **t2)
+        self._settle()
+        self.assertIsNotNone(
+            self.projector.transform_tool_result(
+                tool_name="mcp_github_list_issues", args=args, result=raw, turn_id="turn-5",
+                tool_call_id="c5", status="ok", **t2,
+            )
+        )
+
+    def test_max_intent_chars_4000_accepts_medium_long_prompt_and_tracks_over_limit(self):
+        medium = "Which open issues mention login? " + ("details " * 320)  # ~2,593 chars (< 4,000)
+        self.assertGreater(len(medium), 1600)
+        self.assertLess(len(medium), pp.MAX_INTENT_CHARS)
+        self.assertIsNotNone(self._run(_issues(), message=medium, call_id="med1"))
+
+        too_long = "Which open issues mention login? " + ("details " * 550)  # > 4,000 chars
+        self.assertGreater(len(too_long), pp.MAX_INTENT_CHARS)
+        self.assertIsNone(self._run(_issues(), message=too_long, call_id="long1", turn_id="turn-long"))
+        self.assertEqual(self.projector.status()["skipped_long_prompt"], 1)
+        history = pp.read_projection_history(data_dir=self.tmp)
+        self.assertEqual(history[-1]["outcome"], "skipped_long_prompt")
+        raw_log = (self.tmp / pp.PROJECTION_HISTORY_FILENAME).read_text(encoding="utf-8")
+        self.assertNotIn("details", raw_log)
+        self.assertNotIn(SECRET_ARG, raw_log)
+
+    def test_tail_snippets_compacts_lower_ranked_hits_and_preserves_top_four(self):
+        boilerplate = "Cookie settings and privacy banner text repeated across every single search result page."
+        web = [
+            {
+                "title": f"Result {n}",
+                "url": f"https://example.com/r/{n}",
+                "description": f"{boilerplate}\nUnique finding #{n}: " + ("context detail " * 35),
+                "position": n + 1,
+            }
+            for n in range(10)
+        ]
+        raw = json.dumps({"success": True, "data": {"web": web, "query": "hermes"}, "elapsed": 1})
+        self.client.omit = ("tail_snippets",)
+        projected = self._run(raw, message="Summarize the top findings about Hermes", tool="web_search")
+        self.assertIsNotNone(projected)
+        data = json.loads(projected)
+        note = data[pp.ANNOTATION]
+        self.assertEqual(note["omitted_groups"], ["tail_snippets"])
+        self.assertGreaterEqual(note["saved_bytes"], pp.MIN_SAVED_BYTES)
+        out_web = data["data"]["web"]
+        self.assertEqual(len(out_web), 10)
+        for index in range(pp.TAIL_SNIPPET_KEEP_TOP):
+            self.assertEqual(out_web[index]["description"], web[index]["description"])
+        for index in range(pp.TAIL_SNIPPET_KEEP_TOP, 10):
+            desc = out_web[index]["description"]
+            self.assertNotIn(boilerplate, desc)
+            self.assertLessEqual(len(desc), pp.TAIL_SNIPPET_MAX_CHARS)
+            self.assertIn(f"Unique finding #{index}:", desc)
+        self.assertEqual(Path(note["archive_path"]).read_text(encoding="utf-8"), raw)
+
+        # When both snippets_and_content and tail_snippets are omitted, full drop supersedes tail compaction.
+        self.client.omit = ("snippets_and_content", "tail_snippets")
+        both = json.loads(self._run(raw, message="List only the URLs", tool="web_search", call_id="c_both"))
+        self.assertEqual(both[pp.ANNOTATION]["omitted_groups"], ["snippets_and_content"])
+        self.assertTrue(all("description" not in item for item in both["data"]["web"]))
+
+        # Root JSON arrays never compact semantic tail_snippets because they carry no annotation.
+        self.client.omit = ("tail_snippets",)
+        self.assertIsNone(self._run(json.dumps(web), message="Compare rankings", tool="web_search", call_id="c_arr"))
+
+        # A fact clipped from result #5 must NOT be added to seen_lines and dropped from result #6.
+        shared_fact = "Critical CVE-2099-0001 remediation requires upgrading gateway-core to 4.2.1."
+        seen_lines: set[str] = set()
+        r5 = ("Lead summary line " * 18).strip() + "\n" + shared_fact
+        r6 = shared_fact + "\nSecondary detail for result six."
+        trimmed_5 = pp._trim_snippet_text(r5, seen_lines)
+        trimmed_6 = pp._trim_snippet_text(r6, seen_lines)
+        self.assertNotIn(shared_fact, trimmed_5)
+        self.assertIn(shared_fact, trimmed_6)
+        # Once preserved completely in result #6, a duplicate in result #7 IS deduplicated.
+        trimmed_7 = pp._trim_snippet_text(shared_fact + "\nUnique note in result seven.", seen_lines)
+        self.assertNotIn(shared_fact, trimmed_7)
+        self.assertIn("Unique note in result seven.", trimmed_7)
+
+    def test_untrusted_tool_result_envelope_unwraps_projects_and_rewraps(self):
+        web = [{"title": f"T{n}", "url": f"https://example.com/{n}", "description": "w" * 600, "position": n + 1}
+               for n in range(10)]
+        inner = json.dumps({"success": True, "data": {"web": web}})
+        wrapped = f'<untrusted_tool_result source="web_search">\n{inner}\n</untrusted_tool_result>'
+        self.client.omit = ("snippets_and_content",)
+        out = self._run(wrapped, tool="web_search")
+        self.assertIsNotNone(out)
+        self.assertTrue(out.startswith('<untrusted_tool_result source="web_search">\n'))
+        self.assertTrue(out.endswith("\n</untrusted_tool_result>"))
+        prefix, body, suffix = pp._unwrap_tool_envelope(out)
+        self.assertEqual(prefix, '<untrusted_tool_result source="web_search">\n')
+        self.assertEqual(suffix, "\n</untrusted_tool_result>")
+        parsed = json.loads(body)
+        self.assertEqual(parsed[pp.ANNOTATION]["omitted_groups"], ["snippets_and_content"])
+        self.assertEqual(Path(parsed[pp.ANNOTATION]["archive_path"]).read_text(encoding="utf-8"), wrapped)
+
+        # Adversarial non-JSON lines starting with "[" inside an untrusted tag must fail fast in O(n).
+        import time
+
+        adversarial = '<untrusted_tool_result source="web_search">\n' + ("[non-json line\n" * 15_000) + "</untrusted_tool_result>"
+        start = time.perf_counter()
+        self.assertEqual(pp._unwrap_tool_envelope(adversarial), ("", adversarial, ""))
+        self.assertLess(time.perf_counter() - start, 0.5)
+
+    def test_projection_history_stats_symlink_safety_and_cli_status(self):
+        import argparse
+        import io
+        from contextlib import redirect_stdout
+        import hermes_switchyard
+        from hermes_switchyard import receipt_state
+
+        raw = _issues()
+        self.assertIsNotNone(self._run(raw, call_id="h1"))
+        self.client.omit = ()
+        self.assertIsNone(self._run(raw, message="Keep every single field for review", call_id="h2"))
+        self.assertIsNone(self._run(json.dumps({"items": [{"number": 1, "title": "tiny"}]}), call_id="h3"))
+
+        history_file = self.tmp / pp.PROJECTION_HISTORY_FILENAME
+        self.assertTrue(history_file.is_file())
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(history_file.stat().st_mode), 0o600)
+        stats = pp.projection_stats(data_dir=self.tmp)
+        self.assertEqual(stats["records"], 3)
+        self.assertEqual(stats["projected"], 1)
+        self.assertEqual(stats["by_outcome"]["policy_retain"], 1)
+        self.assertEqual(stats["by_outcome"]["skipped_small"], 1)
+        self.assertGreaterEqual(stats["saved_bytes_total"], pp.MIN_SAVED_BYTES)
+        self.assertIn("mcp_github_list_issues", stats["by_tool"])
+
+        # CLI status surfaces retained_history and host_context_engine / active_in_host.
+        with (mock.patch.object(receipt_state, "_plugin_data_dir", return_value=self.tmp),
+              mock.patch.dict(
+                  hermes_switchyard._RUNTIME_STATUS,
+                  {
+                      "predictive_field_projection": self.projector.status(),
+                      "cache_locked_compaction": {
+                          "enabled": True,
+                          "registered": True,
+                          "engine_name": "switchyard-cache-locked",
+                      },
+                  },
+              ),
+              mock.patch.object(hermes_switchyard, "_active_host_context_engine", return_value="switchyard-cache-locked")):
+            parser = argparse.ArgumentParser()
+            hermes_switchyard._setup_cli(parser)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = hermes_switchyard._cli_handler(parser.parse_args(["status", "--json"]))
+            self.assertEqual(code, 0)
+            status_payload = json.loads(buf.getvalue())
+            self.assertEqual(status_payload["predictive_field_projection"]["retained_history"]["projected"], 1)
+            self.assertEqual(status_payload["cache_locked_compaction"]["host_context_engine"], "switchyard-cache-locked")
+            self.assertIs(status_payload["cache_locked_compaction"]["active_in_host"], True)
+
+            with mock.patch.object(hermes_switchyard, "_active_host_context_engine", return_value="compressor"):
+                buf_inactive = io.StringIO()
+                with redirect_stdout(buf_inactive):
+                    code_inactive = hermes_switchyard._cli_handler(parser.parse_args(["status", "--json"]))
+                self.assertEqual(code_inactive, 0)
+                inactive_payload = json.loads(buf_inactive.getvalue())
+                self.assertEqual(inactive_payload["cache_locked_compaction"]["host_context_engine"], "compressor")
+                self.assertIs(inactive_payload["cache_locked_compaction"]["active_in_host"], False)
+
+            with mock.patch.dict(
+                hermes_switchyard._RUNTIME_STATUS,
+                {
+                    "cache_locked_compaction": {
+                        "enabled": True,
+                        "registered": False,
+                        "engine_name": "switchyard-cache-locked",
+                    },
+                },
+            ):
+                buf_unreg = io.StringIO()
+                with redirect_stdout(buf_unreg):
+                    code_unreg = hermes_switchyard._cli_handler(parser.parse_args(["status", "--json"]))
+                self.assertEqual(code_unreg, 0)
+                self.assertIs(json.loads(buf_unreg.getvalue())["cache_locked_compaction"]["active_in_host"], False)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                code2 = hermes_switchyard._cli_handler(parser.parse_args(["stats", "--json"]))
+            self.assertEqual(code2, 0)
+            stats_payload = json.loads(buf2.getvalue())
+            self.assertEqual(stats_payload["field_projection"]["projected"], 1)
+
+        # Symlink history path must be ignored on read and rejected on write.
+        if os.name != "nt":
+            sym_dir = self.tmp / "sym"
+            sym_dir.mkdir()
+            target = self.tmp / "outside.jsonl"
+            target.write_text("secret-marker\n", encoding="utf-8")
+            (sym_dir / pp.PROJECTION_HISTORY_FILENAME).symlink_to(target)
+            rec = pp.build_projection_record(
+                tool_name="web_search", schema_version="search_results_v1", outcome="projected",
+                raw_bytes=5000, saved_bytes=1000, omitted_groups=["tail_snippets"],
+            )
+            self.assertFalse(pp.append_projection_record(rec, data_dir=sym_dir))
+            self.assertEqual(pp.read_projection_history(data_dir=sym_dir), [])
+
+        # Byte-cap compaction trims to <= 7/8 of max_bytes so subsequent writes append without thrashing.
+        cap_dir = self.tmp / "cap"
+        cap_dir.mkdir()
+        sample = pp.build_projection_record(
+            tool_name="web_search", schema_version="search_results_v1", outcome="projected",
+            raw_bytes=6000, saved_bytes=1200, omitted_groups=["tail_snippets"],
+            session_id="s1", turn_id="t0",
+        )
+        one_line = len(json.dumps(sample, ensure_ascii=True, sort_keys=True, separators=(",", ":"))) + 1
+        max_bytes = one_line * 8
+        for idx in range(9):
+            rec = pp.build_projection_record(
+                tool_name="web_search", schema_version="search_results_v1", outcome="projected",
+                raw_bytes=6000, saved_bytes=1200, omitted_groups=["tail_snippets"],
+                session_id="s1", turn_id=f"t{idx}",
+            )
+            self.assertTrue(pp.append_projection_record(rec, data_dir=cap_dir, max_bytes=max_bytes))
+        self.assertLessEqual((cap_dir / pp.PROJECTION_HISTORY_FILENAME).stat().st_size, max_bytes - max_bytes // 8)
+        with mock.patch.object(pp.receipt_history, "_write_lines", side_effect=AssertionError("unexpected rewrite")):
+            rec_next = pp.build_projection_record(
+                tool_name="web_search", schema_version="search_results_v1", outcome="projected",
+                raw_bytes=6000, saved_bytes=1200, omitted_groups=["tail_snippets"],
+                session_id="s1", turn_id="t9",
+            )
+            self.assertTrue(pp.append_projection_record(rec_next, data_dir=cap_dir, max_bytes=max_bytes))
+
+        # Unhashable schema_version / outcome in retained history must be skipped without crashing readers.
+        bad_dir = self.tmp / "unhashable"
+        bad_dir.mkdir()
+        valid_rec = pp.build_projection_record(
+            tool_name="web_search", schema_version="search_results_v1", outcome="projected",
+            raw_bytes=6000, saved_bytes=1200, omitted_groups=["tail_snippets"],
+        )
+        bad_schema = dict(valid_rec, schema_version=[])
+        bad_outcome = dict(valid_rec, outcome={})
+        self.assertFalse(pp.validate_projection_record(bad_schema))
+        self.assertFalse(pp.validate_projection_record(bad_outcome))
+        (bad_dir / pp.PROJECTION_HISTORY_FILENAME).write_text(
+            "\n".join(
+                [
+                    "[" * 1200 + "0" + "]" * 1200,
+                    *(json.dumps(item) for item in (bad_schema, bad_outcome, valid_rec)),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        reloaded = pp.read_projection_history(data_dir=bad_dir)
+        self.assertEqual(len(reloaded), 1)
+        self.assertEqual(reloaded[0]["outcome"], "projected")
+        # Invalid supplied session_id must return [] rather than dropping the filter.
+        self.assertEqual(pp.read_projection_history(data_dir=bad_dir, session_id="bad session id"), [])
+
+    def test_active_host_context_engine_is_strictly_read_only(self):
+        import hermes_switchyard
+
+        empty_home = self.tmp / "empty-hermes-home"
+        empty_home.mkdir()
+        cfg = empty_home / "config.yaml"
+        real_host_attr = hermes_switchyard.host_attr
+
+        def fake_host_attr(module: str, attr: str):
+            if (module, attr) == ("hermes_cli.config", "get_config_path"):
+                return lambda: cfg
+            return real_host_attr(module, attr)
+
+        with mock.patch.object(hermes_switchyard, "host_attr", side_effect=fake_host_attr):
+            self.assertEqual(hermes_switchyard._active_host_context_engine(), "compressor")
+            self.assertEqual(list(empty_home.iterdir()), [])
+
+            yaml_available = callable(real_host_attr("hermes_cli.config", "fast_safe_load"))
+            if not yaml_available:
+                try:
+                    import yaml  # noqa: F401
+
+                    yaml_available = True
+                except ImportError:
+                    yaml_available = False
+            if not yaml_available:
+                self.skipTest("Neither hermes_cli.config.fast_safe_load nor PyYAML is available")
+
+            cfg.write_text("context:\n  engine: switchyard-cache-locked\n", encoding="utf-8")
+            self.assertEqual(hermes_switchyard._active_host_context_engine(), "switchyard-cache-locked")
+
+            cfg.write_text("context: [invalid: yaml\n", encoding="utf-8")
+            self.assertIsNone(hermes_switchyard._active_host_context_engine())
+            self.assertEqual(sorted(p.name for p in empty_home.iterdir()), ["config.yaml"])
 
 
 if __name__ == "__main__":

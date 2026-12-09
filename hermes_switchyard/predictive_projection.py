@@ -22,20 +22,22 @@ import math
 import os
 import re
 import secrets
+import stat
 import threading
-from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterable, Mapping
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import receipt_state
+from . import receipt_history, receipt_state
 from .async_decisions import AsyncDecisionService
 from .client import request_budget_scope
 from .egress_redaction import redact_for_jev
 from .output_pruning import OutputCompactionGuard, _preserve_request, _unique_object
 from .reasoning_effort_adapter import _clean_user_text, _effort_scan_reason
 
-MAX_INTENT_CHARS = 1_600
+MAX_INTENT_CHARS = 4_000
 MAX_SCANNED_CHARS = 16_000
 MAX_RESULT_BYTES = 4_000_000
 MIN_SAVED_BYTES = 512
@@ -47,6 +49,38 @@ PREWARM = "prewarm_v1"
 PREWARM_TURNS = 3
 MAX_REPEAT_KEYS = 32
 MAX_TRACKED_CALLS = 256
+PROJECTION_HISTORY_SCHEMA = 1
+PROJECTION_HISTORY_FILENAME = "projection-history.jsonl"
+PROJECTION_HISTORY_LOCK = "projection-history.lock"
+PROJECTION_HISTORY_MAX_RECORDS = 500
+PROJECTION_HISTORY_MAX_BYTES = 256 * 1024
+PROJECTION_HISTORY_COMPACT_SLACK_RECORDS = 64
+PROJECTION_OUTCOMES = frozenset({
+    "projected",
+    "policy_retain",
+    "miss_not_ready",
+    "skipped_long_prompt",
+    "skipped_small",
+    "skipped_preserve_request",
+    "skipped_ineligible_intent",
+    "skipped_unmatched_shape",
+    "repeat_bypass",
+    "archive_failed",
+})
+_SAFE_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_PROJECTION_RECORD_FIELDS = frozenset({
+    "schema",
+    "recorded_at",
+    "session_id",
+    "turn_id",
+    "tool_name",
+    "schema_version",
+    "outcome",
+    "raw_bytes",
+    "saved_bytes",
+    "omitted_groups",
+})
+_LAST_PROJECTION_LINE_COUNT: tuple[str, int, int, int, int] | None = None
 
 MANDATORY_KEYS = frozenset({
     "id", "node_id", "number", "key", "url", "html_url", "path", "name", "title", "state", "status",
@@ -69,6 +103,8 @@ SCHEMAS: dict[str, tuple[tuple[str, ...], bool, dict[str, tuple[str, tuple[str, 
     "search_results_v1": (("results", "hits", "entries", "records"), False, {
         "snippets_and_content": ("Page or document content and snippets", (
             "content", "raw_content", "body", "text", "markdown", "html", "snippet", "description")),
+        "tail_snippets": ("Long descriptions or snippets on lower-ranked search results beyond the top 4", (
+            "content", "raw_content", "body", "text", "markdown", "html", "snippet", "description")),
         "metadata": ("Raw metadata, headers, debug, and facet data", (
             "metadata", "headers", "raw", "debug", "trace", "facets")),
         "links_and_media": ("Images, thumbnails, favicons, links, and citations", (
@@ -77,6 +113,14 @@ SCHEMAS: dict[str, tuple[tuple[str, ...], bool, dict[str, tuple[str, tuple[str, 
             "created_at", "updated_at", "published_at", "score", "highlights")),
     }),
 }
+
+TAIL_SNIPPET_KEEP_TOP = 4
+TAIL_SNIPPET_MAX_CHARS = 280
+_TAIL_DEDUP_MIN_LINE_CHARS = 40
+_UNTRUSTED_OPEN_PREFIX = "<untrusted_tool_result"
+_UNTRUSTED_CLOSE_TAG = "</untrusted_tool_result>"
+_UNTRUSTED_MAX_OPEN_TAG = 512
+_ALL_GROUP_IDS = frozenset(gid for _, _, groups in SCHEMAS.values() for gid in groups)
 
 _SEARCH_EXACT_TOOLS = frozenset({"web_search", "search_web", "web_extract"})
 # Hermes native web tools wrap records one level down: {"success": true, "data": {"web": [...]}}.
@@ -259,6 +303,124 @@ def _project(record: dict[str, Any], drop: frozenset[str]) -> dict[str, Any]:
     return {key: value for key, value in record.items() if key in MANDATORY_KEYS or key not in drop}
 
 
+def _unwrap_tool_envelope(result: str) -> tuple[str, str, str]:
+    """Separate an optional Hermes ``<untrusted_tool_result>`` wrapper around JSON in O(n) time."""
+    stripped = result.lstrip()
+    if stripped.startswith(("{", "[")):
+        return "", result, ""
+    if not result.startswith(_UNTRUSTED_OPEN_PREFIX):
+        return "", result, ""
+    after_name = result[len(_UNTRUSTED_OPEN_PREFIX) : len(_UNTRUSTED_OPEN_PREFIX) + 1]
+    if after_name not in (">", " ", "\t"):
+        return "", result, ""
+    tag_end = result.find(">", len(_UNTRUSTED_OPEN_PREFIX), _UNTRUSTED_MAX_OPEN_TAG)
+    if tag_end < 0:
+        return "", result, ""
+    stripped_right = result.rstrip()
+    if not stripped_right.endswith(_UNTRUSTED_CLOSE_TAG):
+        return "", result, ""
+    close_idx = len(stripped_right) - len(_UNTRUSTED_CLOSE_TAG)
+    if close_idx <= tag_end + 1:
+        return "", result, ""
+    pos = tag_end + 1
+    if result.startswith("\r\n", pos):
+        pos += 2
+    elif result.startswith("\n", pos):
+        pos += 1
+    else:
+        return "", result, ""
+    if pos < close_idx and result[pos] not in "{[":
+        nl = result.find("\n", pos, close_idx)
+        if nl < 0:
+            return "", result, ""
+        pos = nl + 1
+        if result.startswith("\r\n", pos):
+            pos += 2
+        elif result.startswith("\n", pos):
+            pos += 1
+    if pos >= close_idx or result[pos] not in "{[":
+        return "", result, ""
+    body_end = close_idx
+    if body_end >= pos + 2 and result[body_end - 2 : body_end] == "\r\n":
+        body_end -= 2
+    elif body_end >= pos + 1 and result[body_end - 1] == "\n":
+        body_end -= 1
+    if body_end <= pos or result[body_end - 1] not in "}]":
+        return "", result, ""
+    return result[:pos], result[pos:body_end], result[body_end:]
+
+
+def _trim_snippet_text(text: str, seen_lines: set[str], max_chars: int = TAIL_SNIPPET_MAX_CHARS) -> str:
+    """Drop repeated boilerplate lines already seen in higher-ranked hits and bound tail length."""
+    kept_lines: list[str] = []
+    local_seen: set[str] = set()
+    for raw_line in text.splitlines():
+        normalized = " ".join(raw_line.split())
+        if len(normalized) >= _TAIL_DEDUP_MIN_LINE_CHARS and (
+            normalized in seen_lines or normalized in local_seen
+        ):
+            continue
+        if len(normalized) >= _TAIL_DEDUP_MIN_LINE_CHARS:
+            local_seen.add(normalized)
+        kept_lines.append(raw_line)
+    compact = "\n".join(kept_lines).strip()
+    if len(compact) <= max_chars:
+        for line in compact.split("\n"):
+            normalized = " ".join(line.split())
+            if len(normalized) >= _TAIL_DEDUP_MIN_LINE_CHARS:
+                seen_lines.add(normalized)
+        return compact
+    clipped = compact[: max_chars - 3].rstrip()
+    if " " in clipped and len(clipped) > max_chars // 2:
+        clipped = clipped.rsplit(" ", 1)[0].rstrip()
+    surviving_lines = clipped.split("\n")
+    if len(clipped) < len(compact) and compact[len(clipped) :].split("\n", 1)[0].strip():
+        complete_lines = surviving_lines[:-1]
+    else:
+        complete_lines = surviving_lines
+    for line in complete_lines:
+        normalized = " ".join(line.split())
+        if len(normalized) >= _TAIL_DEDUP_MIN_LINE_CHARS:
+            seen_lines.add(normalized)
+    return f"{clipped}..."
+
+
+def _project_records(
+    records: list[dict[str, Any]],
+    version: str,
+    omitted: list[str],
+) -> list[dict[str, Any]]:
+    """Apply full-group drops and optional ranked tail-snippet compaction."""
+    compact_tail = (
+        version == "search_results_v1"
+        and "tail_snippets" in omitted
+        and "snippets_and_content" not in omitted
+    )
+    drop_groups = [gid for gid in omitted if gid != "tail_snippets"]
+    drop = frozenset(key for gid in drop_groups for key in SCHEMAS[version][2][gid][1])
+    tail_fields = frozenset(SCHEMAS["search_results_v1"][2]["tail_snippets"][1]) if compact_tail else frozenset()
+    seen_lines: set[str] = set()
+    projected: list[dict[str, Any]] = []
+    for index, record in enumerate(records):
+        item = _project(record, drop) if drop else dict(record)
+        if compact_tail:
+            if index < TAIL_SNIPPET_KEEP_TOP:
+                for key in tail_fields:
+                    val = item.get(key)
+                    if isinstance(val, str):
+                        for raw_line in val.splitlines():
+                            norm = " ".join(raw_line.split())
+                            if len(norm) >= _TAIL_DEDUP_MIN_LINE_CHARS:
+                                seen_lines.add(norm)
+            else:
+                for key in tail_fields:
+                    val = item.get(key)
+                    if isinstance(val, str) and key not in MANDATORY_KEYS:
+                        item[key] = _trim_snippet_text(val, seen_lines)
+        projected.append(item)
+    return projected
+
+
 class PredictiveProjector:
     """Hook handlers sharing bounded per-turn intent and the async decision pool."""
 
@@ -282,14 +444,16 @@ class PredictiveProjector:
         self.data_dir = data_dir
         self._lock = threading.Lock()
         self._intents: OrderedDict[tuple[str, ...], tuple[str, str] | None] = OrderedDict()
+        self._intent_reasons: OrderedDict[tuple[str, ...], str | None] = OrderedDict()
         # (*scope, turn, call id) -> (intent hash, schema, call hash), recorded at tool start.
         self._calls: OrderedDict[tuple[str, ...], tuple[str, str, str]] = OrderedDict()
-        # Remaining turns to pre-warm a decision after an eligible tool was seen.
+        # Remaining turns to pre-warm a decision after an eligible tool was seen (session-scoped).
         self._eligible_turns: OrderedDict[tuple[str, ...], int] = OrderedDict()
-        # scope -> (turn, call hashes projected this turn, call hashes projected the turn before).
+        # session_scope -> (turn, call hashes projected this turn, call hashes projected the turn before).
         self._projected: OrderedDict[tuple[str, ...], tuple[str, dict[str, None], dict[str, None]]] = OrderedDict()
         self._counts = dict.fromkeys((
             "eligible_calls", "hits", "misses", "saved_bytes", "jev_calls", "jev_errors", "archives_written",
+            "skipped_long_prompt", "policy_retain", "skipped_small", "repeat_bypass",
         ), 0)
 
     def _count(self, key: str, delta: int = 1) -> None:
@@ -299,6 +463,20 @@ class PredictiveProjector:
     @staticmethod
     def _scope(session_id: Any, task_id: Any) -> tuple[str, ...] | None:
         return OutputCompactionGuard._scope(session_id, task_id)
+
+    @staticmethod
+    def _session_scope(session_id: Any, task_id: Any) -> tuple[str, ...] | None:
+        """Cross-turn scope keyed by session_id when present, falling back to per-turn scope.
+
+        Hermes v1.0.0 generates a fresh random UUID ``effective_task_id`` on each turn when
+        no explicit task_id is supplied; keying cross-turn pre-warm and repeat-call tracking
+        by session_id keeps them intact across turns while still rejecting invalid IDs.
+        """
+        scope = OutputCompactionGuard._scope(session_id, task_id)
+        if scope is None:
+            return None
+        session = OutputCompactionGuard._identity(session_id)
+        return ("session", session) if session else scope
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -312,32 +490,69 @@ class PredictiveProjector:
             **counts,
         }
 
-    def capture_intent(self, session_id: Any = "", task_id: Any = None, user_message: Any = "", **_: Any) -> None:
+    def capture_intent(
+        self,
+        session_id: Any = "",
+        task_id: Any = None,
+        user_message: Any = "",
+        turn_id: Any = None,
+        **_: Any,
+    ) -> None:
         scope = self._scope(session_id, task_id)
-        if scope is None:
+        session_scope = self._session_scope(session_id, task_id)
+        if scope is None or session_scope is None:
             return None
+        turn_key = OutputCompactionGuard._identity(turn_id, max_length=256)
         intent = None
+        reject_reason: str | None = None
         try:
             raw_text = _clean_user_text(user_message)
-            if (raw_text is not None and len(raw_text) <= MAX_SCANNED_CHARS
-                    and not _preserve_request(user_message) and _effort_scan_reason(raw_text) is None):
+            if raw_text is None:
+                reject_reason = "skipped_ineligible_intent"
+            elif _preserve_request(user_message):
+                reject_reason = "skipped_preserve_request"
+            elif len(raw_text) > MAX_SCANNED_CHARS:
+                reject_reason = "skipped_long_prompt"
+            elif _effort_scan_reason(raw_text) is not None:
+                reject_reason = "skipped_ineligible_intent"
+            else:
                 redacted, reason = redact_for_jev(raw_text)
-                if redacted is not None and reason is None:
+                if redacted is None or reason is not None:
+                    reject_reason = "skipped_ineligible_intent"
+                else:
                     text = " ".join(redacted.split())
                     # Do not authorize omissions when a long prompt would lose trailing requirements.
-                    if text and len(text) <= MAX_INTENT_CHARS:
+                    if not text:
+                        reject_reason = "skipped_ineligible_intent"
+                    elif len(text) > MAX_INTENT_CHARS:
+                        reject_reason = "skipped_long_prompt"
+                    else:
                         intent = (text, hashlib.sha256(text.encode("utf-8")).hexdigest()[:16])
         except Exception:  # noqa: BLE001 -- an unreadable turn is simply ineligible
             intent = None
+            reject_reason = "skipped_ineligible_intent"
         with self._lock:
             self._intents[scope] = intent
             self._intents.move_to_end(scope)
             while len(self._intents) > 128:
                 self._intents.popitem(last=False)
-            remaining = self._eligible_turns.get(scope, 0)
+            self._intent_reasons[scope] = reject_reason
+            self._intent_reasons.move_to_end(scope)
+            while len(self._intent_reasons) > 128:
+                self._intent_reasons.popitem(last=False)
+            if turn_key:
+                existing = self._projected.get(session_scope)
+                if existing is not None and existing[0] != turn_key:
+                    _, current_hashes, _ = existing
+                    if current_hashes:
+                        self._projected[session_scope] = (turn_key, {}, current_hashes)
+                        self._projected.move_to_end(session_scope)
+                    else:
+                        self._projected.pop(session_scope, None)
+            remaining = self._eligible_turns.get(session_scope, 0)
             prewarm = intent is not None and remaining > 0
             if prewarm:
-                self._eligible_turns[scope] = remaining - 1
+                self._eligible_turns[session_scope] = remaining - 1
         if prewarm:
             self._prewarm(scope, intent)
         return None
@@ -368,6 +583,12 @@ class PredictiveProjector:
         with self._lock:
             return self._intents.get(scope)
 
+    def _intent_reason(self, scope: tuple[str, ...] | None) -> str | None:
+        if scope is None:
+            return None
+        with self._lock:
+            return self._intent_reasons.get(scope)
+
     def on_tool_start(self, tool_name: Any = "", args: Any = None, session_id: Any = "",
                       task_id: Any = None, turn_id: Any = None, tool_call_id: Any = None, **_: Any) -> None:
         try:
@@ -375,13 +596,14 @@ class PredictiveProjector:
                 return None
             version = schema_for_tool(tool_name)
             scope = self._scope(session_id, task_id)
-            if version is None or scope is None:
+            session_scope = self._session_scope(session_id, task_id)
+            if version is None or scope is None or session_scope is None:
                 return None
             intent = self._intent(scope)
             turn_key = OutputCompactionGuard._identity(turn_id, max_length=256) or ""
             with self._lock:
-                self._eligible_turns[scope] = PREWARM_TURNS
-                self._eligible_turns.move_to_end(scope)
+                self._eligible_turns[session_scope] = PREWARM_TURNS
+                self._eligible_turns.move_to_end(session_scope)
                 while len(self._eligible_turns) > 128:
                     self._eligible_turns.popitem(last=False)
                 if intent is not None:
@@ -432,18 +654,28 @@ class PredictiveProjector:
     def _seen(self, scope: tuple[str, ...], turn_key: str, call_hash: str, *, record: bool = False) -> bool:
         """Whether this exact call was projected this turn or the turn before; optionally record it."""
         with self._lock:
-            turn, current, previous = self._projected.get(scope, (turn_key, {}, {}))
-            if turn != turn_key:
-                turn, current, previous = turn_key, {}, current
+            existing = self._projected.get(scope)
+            if existing is None:
+                turn, current, previous = turn_key, {}, {}
+                aged = False
+            else:
+                turn, current, previous = existing
+                aged = turn != turn_key
+                if aged:
+                    turn, current, previous = turn_key, {}, current
             seen = call_hash in current or call_hash in previous
             if record:
                 current[call_hash] = None
                 while len(current) > MAX_REPEAT_KEYS:
                     del current[next(iter(current))]
-                self._projected[scope] = (turn, current, previous)
-                self._projected.move_to_end(scope)
-                while len(self._projected) > 128:
-                    self._projected.popitem(last=False)
+            if record or aged:
+                if current or previous:
+                    self._projected[scope] = (turn, current, previous)
+                    self._projected.move_to_end(scope)
+                    while len(self._projected) > 128:
+                        self._projected.popitem(last=False)
+                else:
+                    self._projected.pop(scope, None)
             return seen
 
     def transform_tool_result(self, tool_name: Any = "", args: Any = None, result: Any = None,
@@ -458,6 +690,36 @@ class PredictiveProjector:
         except Exception:  # noqa: BLE001 -- fail open to the stock result
             return None
 
+    def _record_event(
+        self,
+        *,
+        tool_name: Any,
+        schema_version: str,
+        outcome: str,
+        raw_bytes: int,
+        saved_bytes: int = 0,
+        omitted_groups: Iterable[str] = (),
+        session_id: Any = None,
+        turn_id: Any = None,
+    ) -> None:
+        try:
+            base = (self.data_dir or receipt_state._plugin_data_dir)()
+            if base is None:
+                return
+            record = build_projection_record(
+                tool_name=tool_name,
+                schema_version=schema_version,
+                outcome=outcome,
+                raw_bytes=raw_bytes,
+                saved_bytes=saved_bytes,
+                omitted_groups=omitted_groups,
+                session_id=session_id,
+                turn_id=turn_id,
+            )
+            append_projection_record(record, data_dir=base)
+        except Exception:  # noqa: BLE001 -- telemetry must never affect tool results
+            pass
+
     def _transform(
         self, tool_name, args, result, session_id, task_id, turn_id, tool_call_id, status, error_type, error,
         error_message, ok,
@@ -466,15 +728,41 @@ class PredictiveProjector:
             return None
         if status is not None and (not isinstance(status, str) or status.lower() not in _OK_STATUSES):
             return None
-        size = len(result.encode("utf-8"))
-        scope = self._scope(session_id, task_id)
-        if size < self.min_bytes or size > MAX_RESULT_BYTES or scope is None or not isinstance(tool_call_id, str):
+        tool_schema = schema_for_tool(tool_name)
+        if tool_schema is None:
             return None
+        scope = self._scope(session_id, task_id)
+        session_scope = self._session_scope(session_id, task_id)
+        if scope is None or session_scope is None or not isinstance(tool_call_id, str):
+            return None
+        size = len(result.encode("utf-8"))
         turn_key = OutputCompactionGuard._identity(turn_id, max_length=256) or ""
         with self._lock:
             call = self._calls.pop((*scope, turn_key, tool_call_id), None)
+        if size < self.min_bytes:
+            self._count("skipped_small")
+            self._record_event(
+                tool_name=tool_name, schema_version=tool_schema, outcome="skipped_small",
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
+            return None
+        if size > MAX_RESULT_BYTES:
+            self._record_event(
+                tool_name=tool_name, schema_version=tool_schema, outcome="skipped_unmatched_shape",
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
+            return None
         intent = self._intent(scope)
-        if call is None or intent is None:
+        if intent is None:
+            reason = self._intent_reason(scope) or "skipped_ineligible_intent"
+            if reason == "skipped_long_prompt":
+                self._count("skipped_long_prompt")
+            self._record_event(
+                tool_name=tool_name, schema_version=tool_schema, outcome=reason,
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
+            return None
+        if call is None:
             return None
         intent_hash, version, call_hash = call
         if isinstance(args, Mapping):
@@ -482,13 +770,30 @@ class PredictiveProjector:
         if intent_hash != intent[1] or version not in SCHEMAS:
             return None
         # The same call again after a projection asks for what was left out: return it whole.
-        if self._seen(scope, turn_key, call_hash):
+        if self._seen(session_scope, turn_key, call_hash):
+            self._count("repeat_bypass")
+            self._record_event(
+                tool_name=tool_name, schema_version=version, outcome="repeat_bypass",
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
             return None
         policy = self._policy(scope, intent_hash, version)
         if policy is None:
             self._count("misses")
+            self._record_event(
+                tool_name=tool_name, schema_version=version, outcome="miss_not_ready",
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
             return None
-        data = json.loads(result, object_pairs_hook=_unique_object)
+        prefix, inner_result, suffix = _unwrap_tool_envelope(result)
+        try:
+            data = json.loads(inner_result, object_pairs_hook=_unique_object)
+        except (ValueError, TypeError):
+            self._record_event(
+                tool_name=tool_name, schema_version=version, outcome="skipped_unmatched_shape",
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
+            return None
         if isinstance(data, dict) and (
             data.get("error")
             or data.get("errors")
@@ -507,19 +812,36 @@ class PredictiveProjector:
         omitted = sorted(set(policy) & set(SCHEMAS[version][2]))
         if match is not None and match[0] is None:
             omitted = [gid for gid in omitted if gid in _ROOT_ARRAY_GROUPS]
-        if match is None or not omitted:
+        if match is None:
+            self._record_event(
+                tool_name=tool_name, schema_version=version, outcome="skipped_unmatched_shape",
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
             return None
-        drop = frozenset(key for gid in omitted for key in SCHEMAS[version][2][gid][1])
+        if not omitted:
+            self._count("policy_retain")
+            self._record_event(
+                tool_name=tool_name, schema_version=version, outcome="policy_retain",
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
+            return None
         container, records = match
-        projected_records = [_project(record, drop) for record in records]
+        if "tail_snippets" in omitted and "snippets_and_content" in omitted:
+            omitted = [gid for gid in omitted if gid != "tail_snippets"]
+        projected_records = _project_records(records, version, omitted)
         artifact_id = secrets.token_hex(12)
         archive_path = self._prepare_archive_path(artifact_id)
         if archive_path is None:
+            self._record_event(
+                tool_name=tool_name, schema_version=version, outcome="archive_failed",
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
             return None
         try:
             if container is None:
                 # Preserve root JSON array shape without wrapping or injecting synthetic elements.
-                text = json.dumps(projected_records, ensure_ascii=False, allow_nan=False)
+                body_text = json.dumps(projected_records, ensure_ascii=False, allow_nan=False)
+                text = f"{prefix}{body_text}{suffix}"
                 saved_bytes = size - len(text.encode("utf-8"))
             else:
                 if container == "":
@@ -535,23 +857,41 @@ class PredictiveProjector:
                 }
                 projected[ANNOTATION] = note
                 for _ in range(3):
-                    text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
+                    body_text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
+                    text = f"{prefix}{body_text}{suffix}"
                     saved_bytes = size - len(text.encode("utf-8"))
                     if note["saved_bytes"] == saved_bytes:
                         break
                     note["saved_bytes"] = saved_bytes
                 else:
-                    text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
+                    body_text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
+                    text = f"{prefix}{body_text}{suffix}"
                     saved_bytes = size - len(text.encode("utf-8"))
         except Exception:  # noqa: BLE001 -- fail open without touching the archive directory
             return None
-        if saved_bytes < MIN_SAVED_BYTES or not self._archive(archive_path, result):
+        if saved_bytes < MIN_SAVED_BYTES:
+            self._count("skipped_small")
+            self._record_event(
+                tool_name=tool_name, schema_version=version, outcome="skipped_small",
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
             return None
-        self._seen(scope, turn_key, call_hash, record=True)
+        if not self._archive(archive_path, result):
+            self._record_event(
+                tool_name=tool_name, schema_version=version, outcome="archive_failed",
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
+            return None
+        self._seen(session_scope, turn_key, call_hash, record=True)
         with self._lock:
             self._counts["hits"] += 1
             self._counts["saved_bytes"] += saved_bytes
             self._counts["archives_written"] += 1
+        self._record_event(
+            tool_name=tool_name, schema_version=version, outcome="projected",
+            raw_bytes=size, saved_bytes=saved_bytes, omitted_groups=omitted,
+            session_id=session_id, turn_id=turn_id,
+        )
         return text
 
     def _prepare_archive_path(self, artifact_id: str) -> Path | None:
@@ -613,3 +953,300 @@ class PredictiveProjector:
                     except OSError:
                         pass
                 return False
+
+
+# ---------------------------------------------------------------------------
+# Bounded, privacy-safe projection history (O(1) append-only JSONL)
+# ---------------------------------------------------------------------------
+
+
+def _safe_tool_name(value: Any) -> str:
+    if isinstance(value, str) and _SAFE_TOOL_NAME_RE.fullmatch(value):
+        return value
+    return "unknown"
+
+
+def _is_safe_regular_file(info: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and not (getattr(info, "st_file_attributes", 0) & receipt_state._WINDOWS_REPARSE_POINT)
+    )
+
+
+def _is_safe_directory(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & receipt_state._WINDOWS_REPARSE_POINT
+    )
+
+
+def projection_history_path(data_dir: Path | str | None = None) -> Path | None:
+    """Return the path to ``projection-history.jsonl``, or None when storage is unavailable."""
+    base = Path(data_dir) if data_dir is not None else receipt_state._plugin_data_dir()
+    if base is None:
+        return None
+    try:
+        return base.expanduser() / PROJECTION_HISTORY_FILENAME
+    except OSError:
+        return None
+
+
+def build_projection_record(
+    *,
+    tool_name: Any,
+    schema_version: Any,
+    outcome: Any,
+    raw_bytes: int,
+    saved_bytes: int = 0,
+    omitted_groups: Iterable[str] = (),
+    session_id: Any = None,
+    turn_id: Any = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Build a closed-set, privacy-safe projection observation record."""
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    safe_outcome = outcome if isinstance(outcome, str) and outcome in PROJECTION_OUTCOMES else "skipped_unmatched_shape"
+    safe_schema = schema_version if isinstance(schema_version, str) and schema_version in SCHEMAS else "search_results_v1"
+    safe_raw = int(raw_bytes) if type(raw_bytes) is int and raw_bytes >= 0 else 0
+    safe_saved = (
+        int(saved_bytes)
+        if safe_outcome == "projected" and type(saved_bytes) is int and 0 <= saved_bytes <= safe_raw
+        else 0
+    )
+    safe_groups = (
+        sorted({str(g) for g in omitted_groups if isinstance(g, str) and g in _ALL_GROUP_IDS})
+        if safe_outcome == "projected"
+        else []
+    )
+    return {
+        "schema": PROJECTION_HISTORY_SCHEMA,
+        "recorded_at": receipt_history.format_timestamp(moment),
+        "session_id": receipt_history.sanitize_session_id(session_id),
+        "turn_id": receipt_history.sanitize_turn_id(turn_id),
+        "tool_name": _safe_tool_name(tool_name),
+        "schema_version": safe_schema,
+        "outcome": safe_outcome,
+        "raw_bytes": safe_raw,
+        "saved_bytes": safe_saved,
+        "omitted_groups": safe_groups,
+    }
+
+
+def validate_projection_record(record: Any) -> bool:
+    """Return True only when ``record`` conforms strictly to the closed projection schema."""
+    if not isinstance(record, dict) or set(record) != _PROJECTION_RECORD_FIELDS:
+        return False
+    if type(record.get("schema")) is not int or record["schema"] != PROJECTION_HISTORY_SCHEMA:
+        return False
+    if receipt_history.parse_timestamp(record.get("recorded_at")) is None:
+        return False
+    session_value = record.get("session_id")
+    if session_value is not None and receipt_history.sanitize_session_id(session_value) != session_value:
+        return False
+    turn_value = record.get("turn_id")
+    if turn_value is not None and receipt_history.sanitize_turn_id(turn_value) != turn_value:
+        return False
+    tool_value = record.get("tool_name")
+    if type(tool_value) is not str or not _SAFE_TOOL_NAME_RE.fullmatch(tool_value):
+        return False
+    schema_version = record.get("schema_version")
+    if type(schema_version) is not str or schema_version not in SCHEMAS:
+        return False
+    outcome = record.get("outcome")
+    if type(outcome) is not str or outcome not in PROJECTION_OUTCOMES:
+        return False
+    raw_bytes = record.get("raw_bytes")
+    saved_bytes = record.get("saved_bytes")
+    if type(raw_bytes) is not int or raw_bytes < 0 or type(saved_bytes) is not int or saved_bytes < 0:
+        return False
+    if outcome != "projected" and saved_bytes != 0:
+        return False
+    if saved_bytes > raw_bytes:
+        return False
+    groups = record.get("omitted_groups")
+    if (
+        not isinstance(groups, list)
+        or len(groups) > len(_ALL_GROUP_IDS)
+        or any(type(g) is not str or g not in _ALL_GROUP_IDS for g in groups)
+        or len(set(groups)) != len(groups)
+    ):
+        return False
+    if outcome != "projected" and groups:
+        return False
+    return True
+
+
+def append_projection_record(
+    record: Mapping[str, Any],
+    *,
+    data_dir: Path | str | None = None,
+    max_records: int = PROJECTION_HISTORY_MAX_RECORDS,
+    max_bytes: int = PROJECTION_HISTORY_MAX_BYTES,
+    slack_records: int = PROJECTION_HISTORY_COMPACT_SLACK_RECORDS,
+) -> bool:
+    """Append one closed-set projection record to ``projection-history.jsonl``; never raises."""
+    try:
+        global _LAST_PROJECTION_LINE_COUNT
+        plain = dict(record) if isinstance(record, Mapping) else None
+        if not validate_projection_record(plain):
+            return False
+        base = Path(data_dir) if data_dir is not None else receipt_state._plugin_data_dir()
+        if base is None:
+            return False
+        directory = receipt_state._ensure_private_dir(base.expanduser())
+        if not _is_safe_directory(directory):
+            return False
+        path = directory / PROJECTION_HISTORY_FILENAME
+        if path.is_symlink():
+            return False
+        encoded = json.dumps(
+            plain,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        if len(encoded) + 1 > max_bytes:
+            return False
+        with receipt_history._HistoryLock(directory / PROJECTION_HISTORY_LOCK) as locked:
+            if not locked:
+                return False
+            try:
+                before = path.lstat()
+            except FileNotFoundError:
+                before = None
+            if before is not None and not _is_safe_regular_file(before):
+                return False
+            key = str(path)
+            cached = _LAST_PROJECTION_LINE_COUNT
+            if (
+                before is not None
+                and before.st_size + len(encoded) + 1 <= max_bytes
+                and receipt_history._ends_with_newline(path, before.st_size)
+                and (os.name == "nt" or not before.st_mode & 0o077)
+            ):
+                identity = (key, before.st_dev, before.st_ino, before.st_size)
+                if cached is not None and cached[:4] == identity:
+                    line_count = cached[4]
+                else:
+                    line_count = len(receipt_history._read_lines(path, max_bytes))
+                if line_count + 1 <= max_records + max(0, slack_records):
+                    if receipt_history._append_line(path, encoded, before):
+                        after = path.lstat()
+                        _LAST_PROJECTION_LINE_COUNT = (
+                            key, after.st_dev, after.st_ino, after.st_size, line_count + 1,
+                        )
+                        return True
+                    return False
+            raw_lines = receipt_history._read_lines(path, max_bytes) if before is not None else []
+            valid_lines: list[str] = []
+            for line in raw_lines:
+                try:
+                    parsed = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if validate_projection_record(parsed):
+                    valid_lines.append(
+                        json.dumps(parsed, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    )
+            valid_lines.append(encoded)
+            compact_bytes = max(len(encoded) + 1, max_bytes - max_bytes // 8)
+            trimmed = receipt_history._trim(valid_lines, max_records, compact_bytes)
+            ok = receipt_history._write_lines(path, trimmed)
+            if ok:
+                after = path.lstat()
+                _LAST_PROJECTION_LINE_COUNT = (
+                    key, after.st_dev, after.st_ino, after.st_size, len(trimmed),
+                )
+            return ok
+    except Exception:  # noqa: BLE001 -- history is diagnostic; never break a turn
+        return False
+
+
+def read_projection_history(
+    *,
+    data_dir: Path | str | None = None,
+    session_id: str | None = None,
+    since: timedelta | None = None,
+    now: datetime | None = None,
+    max_bytes: int = PROJECTION_HISTORY_MAX_BYTES,
+) -> list[dict[str, Any]]:
+    """Read and validate retained projection records, newest-last."""
+    path = projection_history_path(data_dir)
+    if path is None:
+        return []
+    if not _is_safe_directory(path.parent):
+        return []
+    try:
+        info = path.lstat()
+    except OSError:
+        return []
+    if not _is_safe_regular_file(info):
+        return []
+    cutoff = None
+    if since is not None:
+        moment = now or datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        cutoff = moment - since
+    session_filter = None
+    if session_id is not None:
+        session_filter = receipt_history.sanitize_session_id(session_id)
+        if session_filter is None:
+            return []
+    records: list[dict[str, Any]] = []
+    for line in receipt_history._read_lines(path, max_bytes):
+        try:
+            parsed = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not validate_projection_record(parsed):
+            continue
+        if session_filter is not None and parsed.get("session_id") != session_filter:
+            continue
+        if cutoff is not None:
+            stamp = receipt_history.parse_timestamp(parsed.get("recorded_at"))
+            if stamp is None or stamp < cutoff:
+                continue
+        records.append(parsed)
+    return records
+
+
+def projection_stats(
+    *,
+    since: timedelta | None = None,
+    session_id: str | None = None,
+    data_dir: Path | str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Summarize retained field-projection outcomes over the requested window."""
+    records = read_projection_history(data_dir=data_dir, session_id=session_id, since=since, now=now)
+    by_outcome = Counter(str(item["outcome"]) for item in records)
+    by_schema = Counter(str(item["schema_version"]) for item in records)
+    by_tool = Counter(str(item["tool_name"]) for item in records)
+    projected = by_outcome.get("projected", 0)
+    raw_bytes_total = sum(int(item["raw_bytes"]) for item in records)
+    saved_bytes_total = sum(int(item["saved_bytes"]) for item in records)
+    projected_raw_bytes = sum(int(item["raw_bytes"]) for item in records if item["outcome"] == "projected")
+    stamps = sorted(str(item["recorded_at"]) for item in records)
+    sessions = {item.get("session_id") for item in records if item.get("session_id")}
+    return {
+        "records": len(records),
+        "sessions": len(sessions),
+        "projected": projected,
+        "projection_rate": round(projected / len(records), 4) if records else None,
+        "raw_bytes_total": raw_bytes_total,
+        "projected_raw_bytes": projected_raw_bytes,
+        "saved_bytes_total": saved_bytes_total,
+        "by_outcome": dict(sorted(by_outcome.items())),
+        "by_schema": dict(sorted(by_schema.items())),
+        "by_tool": dict(sorted(by_tool.items())),
+        "first_recorded_at": stamps[0] if stamps else None,
+        "last_recorded_at": stamps[-1] if stamps else None,
+    }
