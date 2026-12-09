@@ -206,7 +206,7 @@ class CliAndValidityTests(unittest.TestCase):
         self.assertFalse(p4.fact_recalled("return a_start < b_end and b_start <= a_end", overlap_fact))
         self.assertTrue(p4.fact_recalled("return a_start < b_end and b_start < a_end", overlap_fact))
 
-    def test_cohort_rejects_skipped_delegation_and_effort_warm_checks_observed_prefix(self):
+    def test_cohort_rejects_skipped_uneven_or_failed_batches_and_effort_checks_prefix(self):
         class DirectCohort(p4.DryRunner):
             def run_session(self, session_id, turns, *, plan):
                 stripped = {k: {**v, "tools": []} for k, v in plan.items()}
@@ -214,7 +214,45 @@ class CliAndValidityTests(unittest.TestCase):
 
         code, report, err = run_dry("--suite", "cohort", runner=DirectCohort())
         self.assertEqual((code, report), (1, None))
-        self.assertIn("skipped delegation", err)
+        self.assertIn("cohort batch incomplete", err)
+
+        class UnevenCohort(p4.DryRunner):
+            counts = {"cohort.0": 4, "cohort.1": 5, "cohort.2": 0}
+
+            def run_session(self, session_id, turns, *, plan):
+                task_id, prompt = turns[0]
+                self.obs.on_pre_llm_call(user_message=prompt, is_first_turn=True, task_id=task_id, session_id=session_id)
+                self.obs.on_pre_api_request(api_call_count=1, request={"reasoning_effort": "high"}, task_id=task_id, session_id=session_id)
+                self.obs.on_post_api_request(api_call_count=1, api_duration=0.4, usage={
+                    "input_tokens": 1000, "output_tokens": 80, "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0, "reasoning_tokens": 20}, task_id=task_id, session_id=session_id)
+                for child_i in range(self.counts[task_id]):
+                    cid = {"task_id": f"{task_id}.child{child_i}", "session_id": f"{session_id}.child{child_i}"}
+                    self.obs.on_pre_api_request(api_call_count=1, request={"reasoning_effort": "high"}, **cid)
+                    self.obs.on_post_api_request(api_call_count=1, api_duration=0.3, usage={
+                        "input_tokens": 500, "output_tokens": 50, "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0, "reasoning_tokens": 10}, **cid)
+                self.obs.on_post_tool_call(tool_name="delegate_task", args={}, duration_ms=5, task_id=task_id, session_id=session_id)
+                res = json.dumps({"results": [{"task_index": i, "status": "completed"} for i in range(self.counts[task_id])]})
+                return [p4.Turn(task_id, 400.0, None, "ok", [["delegate_task", res]])]
+
+        code, report, err = run_dry("--suite", "cohort", runner=UnevenCohort())
+        self.assertEqual((code, report), (1, None))
+        self.assertIn("cohort.2", err)
+
+        class FailedChildCohort(p4.DryRunner):
+            def _tool(self, name, prompt, spec):
+                if name == "delegate_task":
+                    return json.dumps({"results": [
+                        {"task_index": 0, "status": "completed"},
+                        {"task_index": 1, "status": "completed"},
+                        {"task_index": 2, "status": "failed", "error": "timeout"},
+                    ]})
+                return super()._tool(name, prompt, spec)
+
+        code, report, err = run_dry("--suite", "cohort", runner=FailedChildCohort())
+        self.assertEqual((code, report), (1, None))
+        self.assertIn("completed_results=2/3", err)
 
         class ColdEffort(p4.DryRunner):
             def _tool(self, name, prompt, spec):

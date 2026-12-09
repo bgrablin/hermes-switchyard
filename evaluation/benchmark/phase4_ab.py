@@ -390,7 +390,11 @@ class DryRunner:
         elif name == "terminal":
             return "ALL TESTS PASSED" if calc_tests_pass(ws) else "FAILED"
         rendered = [" and ".join(f) if isinstance(f, tuple) else f for f in spec["expected"]]
-        return json.dumps({"success": True, "results": rendered if name == "delegate_task" else []})
+        if name == "delegate_task":
+            return json.dumps({
+                "results": [{"task_index": i, "status": "completed", "summary": item} for i, item in enumerate(rendered)],
+            })
+        return json.dumps({"success": True, "results": []})
 
     def run_session(self, session_id: str, turns: Sequence[tuple[str, str]],
                     *, plan: dict[str, dict[str, Any]]) -> list[Turn]:
@@ -603,15 +607,17 @@ def run_arm(runner, args, arm: P4Arm, label: str, sessions, plan,
     config = render_config(arm, workspace=home.cwd, provider=args.provider, model=args.model,
                            max_turns=args.max_iterations)
     (home.home_dir / "config.yaml").write_text(config, encoding="utf-8", newline="\n")
-    outcomes, checks = [], {}
+    outcomes, checks, session_spans = [], {}, {}
     runner.open_arm(home, [], toolsets=arm.toolsets)
     try:
         for session_id, turns in sessions:
             if reset:
                 reset(home.cwd, session_id)
+            start_idx = len(nab.read_observer_log(home.observer_log))
             outcomes += runner.run_session(
                 session_id, [(t, p.replace("{ws}", str(home.cwd))) for t, p in turns], plan=plan,
             )
+            session_spans[session_id] = (start_idx, len(nab.read_observer_log(home.observer_log)))
             if check:
                 checks[session_id] = check(home.cwd)
         status = runner.switchyard_status(home)
@@ -628,8 +634,9 @@ def run_arm(runner, args, arm: P4Arm, label: str, sessions, plan,
         rows.append({**metrics, "wall_ms": turn.wall_ms, "error_type": turn.error_type,
                      "recall": [sum(1 for fact in expected if fact_recalled(turn.text, fact)), len(expected)]})
     holds = count_warm_holds(home.root) if count_holds else 0
+    session_events = {sid: events[lo:hi] for sid, (lo, hi) in session_spans.items()}
     return {"arm": arm.name, "credential_names": sorted(home.credentials), "switchyard_status": status,
-            "summary": summarize(rows, events), "rows": rows}, outcomes, checks, holds, events
+            "summary": summarize(rows, events), "rows": rows}, outcomes, checks, holds, events, session_events
 
 
 def suite_projection(runner, args) -> dict[str, Any]:
@@ -640,13 +647,33 @@ def suite_projection(runner, args) -> dict[str, Any]:
             sessions.append((f"projection.{task}", [(f"{task}.t{n}", prompt) for n, (prompt, _) in enumerate(turns)]))
             plan |= {f"{task}.t{n}": {"expected": facts, "omit": omit, "tools": [] if n else ["github_list_issues"]}
                      for n, (_, facts) in enumerate(turns)}
-        result, outcomes, _, _, _ = run_arm(runner, args, arm, f"projection.{arm.name}", sessions, plan)
+        result, outcomes, _, _, _, _ = run_arm(runner, args, arm, f"projection.{arm.name}", sessions, plan)
         listed = [content for turn in outcomes for name, content in turn.tools if name == "github_list_issues"]
         hits = sum(1 for content in listed if ANNOTATION in content)
         result["projection"] = {"calls": len(listed), "hits": hits, "misses": len(listed) - hits,
                                 "raw_chars": raw_chars * len(listed), "projected_chars": sum(map(len, listed))}
         results.append(result)
     return {"suite": "projection", "tool_delay_ms": args.tool_delay_ms if args.live else 0, "results": results}
+
+
+def _completed_delegate_children(turn: Turn) -> int:
+    """Count completed child entries in a turn's delegate_task JSON tool output (highest batch)."""
+    best = 0
+    for name, content in turn.tools:
+        if name != "delegate_task":
+            continue
+        try:
+            payload = json.loads(content)
+        except ValueError:
+            continue
+        entries = payload.get("results") if isinstance(payload, dict) else None
+        if isinstance(entries, list):
+            done = sum(
+                1 for item in entries
+                if isinstance(item, dict) and item.get("status") == "completed" and not item.get("error")
+            )
+            best = max(best, done)
+    return best
 
 
 def suite_cohort(runner, args) -> dict[str, Any]:
@@ -666,21 +693,27 @@ def suite_cohort(runner, args) -> dict[str, Any]:
 
     results = []
     for arm in cohort_arms(args.provider, args.model, args.max_iterations):
-        result, _, _, _, events = run_arm(runner, args, arm, f"cohort.{arm.name}", sessions, plan, setup=setup)
+        result, outcomes, _, _, events, session_events = run_arm(
+            runner, args, arm, f"cohort.{arm.name}", sessions, plan, setup=setup,
+        )
         parent_ids = set(plan)
+        for turn in outcomes:
+            sid = turn.task_id
+            batch_events = session_events.get(sid, ())
+            delegated = any(
+                e.get("event") == "post_tool_call" and e.get("tool_name") == "delegate_task"
+                and e.get("task_id") == sid
+                for e in batch_events
+            )
+            batch_subs = summarize_subagents(batch_events, {sid})
+            completed = _completed_delegate_children(turn)
+            if not delegated or batch_subs["distinct_child_tasks"] < 3 or completed < 3:
+                raise nab.ValidityError(
+                    f"{arm.name} {sid}: cohort batch incomplete (delegated={delegated}, "
+                    f"observed_children={batch_subs['distinct_child_tasks']}/3, completed_results={completed}/3)"
+                )
         subs = summarize_subagents(events, parent_ids)
         parent = result["summary"]
-        delegated_turns = {
-            e.get("task_id") for e in events
-            if e.get("event") == "post_tool_call" and e.get("tool_name") == "delegate_task"
-            and e.get("task_id") in parent_ids
-        }
-        expected_children = len(sessions) * 3
-        if len(delegated_turns) < len(sessions) or subs["distinct_child_tasks"] < expected_children:
-            raise nab.ValidityError(
-                f"{arm.name}: cohort batch skipped delegation (delegated turns {len(delegated_turns)}/{len(sessions)}, "
-                f"distinct child tasks {subs['distinct_child_tasks']}/{expected_children})"
-            )
         result["subagents"] = subs
         result["combined"] = {
             "api_calls": parent["api_calls"] + subs["api_calls"],
@@ -712,7 +745,7 @@ def suite_speculative(runner, args) -> dict[str, Any]:
                 f"{sid}.t1": {"expected": ["ALL TESTS PASSED"], "tools": ["terminal"]},
             }
             # Isolate each session in its own hermetic home so background speculation never races reset().
-            result, _, check_map, _, events = run_arm(
+            result, _, check_map, _, events, _ = run_arm(
                 runner, args, arm, f"speculative.{arm.name}.{n}", [(sid, turns)], plan,
                 setup=lambda ws, s=sid: write_speculative_workspace(ws, s, sleep), check=calc_tests_pass,
             )
@@ -747,7 +780,7 @@ def suite_effort(runner, args) -> dict[str, Any]:
         turns = [(f"{session_id}.t{n}", prompt) for n, (prompt, _, _) in enumerate(EFFORT_TURNS)]
         plan = {f"{session_id}.t{n}": {"expected": expected, "tools": tools}
                 for n, (_, expected, tools) in enumerate(EFFORT_TURNS)}
-        result, _, _, held, events = run_arm(
+        result, _, _, held, events, _ = run_arm(
             runner, args, arm, session_id, [(session_id, turns)], plan, setup=setup, count_holds=True,
         )
         arm_rows.setdefault(arm.name, []).extend(result["rows"])
