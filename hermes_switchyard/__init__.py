@@ -2341,6 +2341,19 @@ def register(ctx):
 
 
 
+    def _recorded_provider(parsed: Any, *, allow_secret_lookup: bool) -> str:
+        if isinstance(parsed, dict) and parsed.get("provider") in PROVIDERS:
+            return str(parsed["provider"])
+        configured_provider = ctx_get_config(ctx, "jev_provider", default="auto")
+        configured_endpoint = ctx_get_config(ctx, "api_endpoint", default=DEFAULT_ENDPOINT)
+        if configured_endpoint == TYPESAFE_ENDPOINT:
+            return "typesafe"
+        if configured_provider in PROVIDERS:
+            return str(configured_provider)
+        if allow_secret_lookup:
+            return effective_provider() or "unknown"
+        return "unknown"
+
     def register_tool(name, schema, handler, check_fn):
         @functools.wraps(handler)
         def recorded_handler(args, **kwargs):
@@ -2350,16 +2363,19 @@ def register(ctx):
                 elapsed_ms = (time.monotonic() - started) * 1000.0
                 parsed = json.loads(raw_output) if isinstance(raw_output, str) else None
                 ok = isinstance(parsed, dict) and "error" not in parsed
-                req_count, latency_ms, cost, total_tokens = tool_history.extract_usage_metrics(
-                    parsed, fallback_latency_ms=elapsed_ms
+                req_count, latency_ms, cost, total_tokens, cost_incomplete = (
+                    tool_history.extract_usage_metrics(
+                        parsed, fallback_latency_ms=elapsed_ms
+                    )
                 )
                 record = tool_history.build_tool_record(
                     tool_name=name,
-                    provider=effective_provider() or "unknown",
+                    provider=_recorded_provider(parsed, allow_secret_lookup=bool(ok or req_count > 0)),
                     status="ok" if ok else "error",
                     request_count=req_count,
                     latency_ms=latency_ms,
                     cost=cost,
+                    cost_incomplete=cost_incomplete,
                     total_tokens=total_tokens,
                 )
                 if record is not None:

@@ -2009,6 +2009,8 @@ def _preload_block_present(messages: list[Any], name: str, body: str) -> bool:
 
 
 _PRELOAD_MARKER_PREFIX = "[Switchyard pre-loaded skill: "
+_SKILL_BLOCK_HEADER_PREFIX = "--- SKILL.md: "
+_SKILL_BLOCK_HEADER_SUFFIX = " ---"
 _SLASH_SKILL_PREFIX = '[IMPORTANT: The user has invoked the "'
 _SLASH_SKILL_SUFFIX = '" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]'
 
@@ -2016,25 +2018,40 @@ _SLASH_SKILL_SUFFIX = '" skill, indicating they want you to follow its instructi
 def _extract_marker_names(text: str) -> set[str]:
     """Extract intact Switchyard preload or Hermes slash-invoked skill names in O(n) time."""
     names: set[str] = set()
-    pos = 0
-    while True:
-        start = text.find(_PRELOAD_MARKER_PREFIX, pos)
-        if start < 0:
-            break
-        val_start = start + len(_PRELOAD_MARKER_PREFIX)
-        end = text.find("]", val_start, val_start + 160)
-        if end < 0:
-            pos = val_start
-            continue
-        try:
-            parsed = json.loads(text[val_start:end])
-        except ValueError:
-            parsed = None
-        if isinstance(parsed, str) and parsed and f"--- SKILL.md: {parsed} ---" in text:
-            safe = receipt_state.safe_identifier(parsed)
-            if safe:
-                names.add(safe)
-        pos = end + 1
+    if _PRELOAD_MARKER_PREFIX in text:
+        block_names: set[str] = set()
+        bpos = 0
+        while True:
+            bstart = text.find(_SKILL_BLOCK_HEADER_PREFIX, bpos)
+            if bstart < 0:
+                break
+            nstart = bstart + len(_SKILL_BLOCK_HEADER_PREFIX)
+            bend = text.find(_SKILL_BLOCK_HEADER_SUFFIX, nstart, nstart + 160)
+            if bend < 0:
+                bpos = nstart
+                continue
+            block_names.add(text[nstart:bend])
+            bpos = bend + len(_SKILL_BLOCK_HEADER_SUFFIX)
+        if block_names:
+            pos = 0
+            while True:
+                start = text.find(_PRELOAD_MARKER_PREFIX, pos)
+                if start < 0:
+                    break
+                val_start = start + len(_PRELOAD_MARKER_PREFIX)
+                end = text.find("]", val_start, val_start + 160)
+                if end < 0:
+                    pos = val_start
+                    continue
+                try:
+                    parsed = json.loads(text[val_start:end])
+                except (ValueError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, str) and parsed in block_names:
+                    safe = receipt_state.safe_identifier(parsed)
+                    if safe:
+                        names.add(safe)
+                pos = end + 1
     pos = 0
     while True:
         start = text.find(_SLASH_SKILL_PREFIX, pos)
@@ -2062,7 +2079,7 @@ def _extract_tool_skill_view_name(content: Any) -> str | None:
         return None
     try:
         payload = json.loads(content[start : end + 1])
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if (
         not isinstance(payload, Mapping)

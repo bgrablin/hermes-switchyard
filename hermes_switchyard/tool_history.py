@@ -30,9 +30,9 @@ TOOL_NAMES = frozenset(
     {
         "jev_assess",
         "jev_skill_select",
-        "jev_skill_select_multi",
-        "jev_recommend_model",
-        "jev_recommend_approved_model",
+        "jev_skill_select_many",
+        "jev_model_route",
+        "jev_model_route_approved",
         "jev_session_search_rerank",
         "jev_computer_use",
     }
@@ -49,6 +49,7 @@ _TOOL_RECORD_FIELDS = frozenset(
         "request_count",
         "latency_ms",
         "cost",
+        "cost_incomplete",
         "total_tokens",
     }
 )
@@ -75,8 +76,14 @@ def _is_safe_directory(path: Path) -> bool:
 
 
 def _finite_nonneg(value: Any) -> float | None:
-    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
-        return float(value)
+    if type(value) not in (int, float):
+        return None
+    try:
+        numeric = float(value)
+    except OverflowError:
+        return None
+    if math.isfinite(numeric) and numeric >= 0:
+        return numeric
     return None
 
 
@@ -95,34 +102,55 @@ def extract_usage_metrics(
     result: Any,
     *,
     fallback_latency_ms: float = 0.0,
-) -> tuple[int, float, float | None, float | None]:
-    """Return ``(request_count, latency_ms, cost, total_tokens)`` from one tool result dict."""
+) -> tuple[int, float, float | None, float | None, bool]:
+    """Return ``(request_count, latency_ms, cost, total_tokens, cost_incomplete)``."""
     latency_fallback = _finite_nonneg(fallback_latency_ms) or 0.0
     if not isinstance(result, Mapping):
-        return 0, round(latency_fallback, 3), None, None
+        return 0, round(latency_fallback, 3), None, None, False
 
-    usage = result.get("total_usage") if isinstance(result.get("total_usage"), Mapping) else None
-    if usage is None and isinstance(result.get("usage"), Mapping):
-        usage = result.get("usage")
+    err_obj = result.get("error") if isinstance(result.get("error"), Mapping) else None
+    partial = (
+        err_obj.get("partial_accounting")
+        if err_obj is not None and isinstance(err_obj.get("partial_accounting"), Mapping)
+        else None
+    )
+    incomplete_flag = bool(err_obj is not None and err_obj.get("total_usage_incomplete") is True)
+    source = partial if partial is not None else result
 
-    decisions = result.get("decisions") if isinstance(result.get("decisions"), list) else None
-    req_raw = result.get("request_count")
+    usage = source.get("total_usage") if isinstance(source.get("total_usage"), Mapping) else None
+    if usage is None and isinstance(source.get("usage"), Mapping):
+        usage = source.get("usage")
+
+    decisions = source.get("decisions") if isinstance(source.get("decisions"), list) else None
+    provider_decisions = (
+        [
+            item
+            for item in decisions
+            if isinstance(item, Mapping) and item.get("source") != "plan_cache"
+        ]
+        if decisions is not None
+        else None
+    )
+    req_raw = source.get("request_count")
+    if type(req_raw) is not int or req_raw < 0:
+        req_raw = source.get("jev_request_count")
     if type(req_raw) is int and req_raw >= 0:
         request_count = req_raw
-    elif decisions is not None:
-        request_count = sum(1 for item in decisions if isinstance(item, Mapping))
-    elif usage is not None or isinstance(result.get("answers"), Mapping):
+    elif provider_decisions is not None:
+        request_count = len(provider_decisions)
+    elif usage is not None or isinstance(source.get("answers"), Mapping):
         request_count = 1
     else:
         request_count = 0
 
-    latency = _finite_nonneg(result.get("total_latency_ms"))
+    latency = _finite_nonneg(source.get("total_latency_ms"))
     if latency is None:
-        latency = _finite_nonneg(result.get("latency_ms"))
-    if latency is None and decisions is not None:
+        latency = _finite_nonneg(source.get("latency_ms"))
+    if latency is None and provider_decisions is not None:
         lat_parts = [
-            val for item in decisions
-            if isinstance(item, Mapping) and (val := _finite_nonneg(item.get("latency_ms"))) is not None
+            val
+            for item in provider_decisions
+            if (val := _finite_nonneg(item.get("latency_ms"))) is not None
         ]
         if lat_parts:
             latency = math.fsum(lat_parts)
@@ -132,15 +160,13 @@ def extract_usage_metrics(
     cost: float | None = None
     total_tokens: float | None = None
     if usage is not None:
-        cost = _finite_nonneg(usage.get("cost"))
+        cost = None if source.get("cost_known") is False else _finite_nonneg(usage.get("cost"))
         total_tokens = _finite_nonneg(usage.get("total_tokens"))
-    elif decisions is not None and request_count > 0:
+    elif provider_decisions is not None and request_count > 0:
         decision_costs: list[float] = []
         decision_tokens: list[float] = []
-        all_costed = True
-        for item in decisions:
-            if not isinstance(item, Mapping):
-                continue
+        all_costed = len(provider_decisions) >= request_count
+        for item in provider_decisions:
             item_usage = item.get("usage") if isinstance(item.get("usage"), Mapping) else {}
             item_cost = _finite_nonneg(item_usage.get("cost"))
             if item_cost is None:
@@ -157,9 +183,12 @@ def extract_usage_metrics(
             total_t = math.fsum(decision_tokens)
             total_tokens = total_t if math.isfinite(total_t) else None
 
-    if request_count == 0 and cost is None:
+    cost_incomplete = bool(
+        incomplete_flag or (partial is not None and partial.get("cost_known") is False)
+    )
+    if request_count == 0 and not cost_incomplete and cost is None:
         cost = 0.0
-    return request_count, round(latency, 3), cost, total_tokens
+    return request_count, round(latency, 3), cost, total_tokens, cost_incomplete
 
 
 def build_tool_record(
@@ -170,6 +199,7 @@ def build_tool_record(
     request_count: int = 0,
     latency_ms: float = 0.0,
     cost: float | None = None,
+    cost_incomplete: bool = False,
     total_tokens: float | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
@@ -184,6 +214,7 @@ def build_tool_record(
     safe_req = int(request_count) if type(request_count) is int and request_count >= 0 else 0
     safe_latency = _finite_nonneg(latency_ms)
     safe_cost = _finite_nonneg(cost) if cost is not None else None
+    safe_incomplete = bool(cost_incomplete)
     safe_tokens = _finite_nonneg(total_tokens) if total_tokens is not None else None
     return {
         "schema": TOOL_HISTORY_SCHEMA,
@@ -194,6 +225,7 @@ def build_tool_record(
         "request_count": safe_req,
         "latency_ms": round(safe_latency if safe_latency is not None else 0.0, 3),
         "cost": safe_cost,
+        "cost_incomplete": safe_incomplete,
         "total_tokens": safe_tokens,
     }
 
@@ -222,6 +254,8 @@ def validate_tool_record(record: Any) -> bool:
         return False
     cost = record.get("cost")
     if cost is not None and _finite_nonneg(cost) is None:
+        return False
+    if type(record.get("cost_incomplete")) is not bool:
         return False
     tokens = record.get("total_tokens")
     if tokens is not None and _finite_nonneg(tokens) is None:
@@ -370,7 +404,11 @@ def tool_stats(
     ok_calls = sum(1 for item in records if item["status"] == "ok")
     error_calls = len(records) - ok_calls
     request_count = sum(int(item["request_count"]) for item in records)
-    hosted_records = [item for item in records if item["request_count"] > 0]
+    hosted_records = [item for item in records if item["request_count"] > 0 or item["cost_incomplete"]]
+    complete_costed = [
+        item for item in hosted_records if item["cost"] is not None and not item["cost_incomplete"]
+    ]
+    incomplete_cost_calls = sum(1 for item in hosted_records if item["cost_incomplete"])
     costs = [float(item["cost"]) for item in hosted_records if item["cost"] is not None]
     total_cost: float | None
     if costs:
@@ -380,7 +418,11 @@ def tool_stats(
         total_cost = 0.0
     else:
         total_cost = None
-    latencies = [float(item["latency_ms"]) for item in hosted_records if item["latency_ms"] > 0]
+    latencies = [
+        float(item["latency_ms"])
+        for item in records
+        if item["request_count"] > 0 and item["latency_ms"] > 0
+    ]
     stamps = sorted(str(item["recorded_at"]) for item in records)
     return {
         "records": len(records),
@@ -388,8 +430,9 @@ def tool_stats(
         "error_calls": error_calls,
         "request_count": request_count,
         "hosted_calls": len(hosted_records),
-        "costed_calls": len(costs),
-        "uncosted_calls": len(hosted_records) - len(costs),
+        "costed_calls": len(complete_costed),
+        "incomplete_cost_calls": incomplete_cost_calls,
+        "uncosted_calls": len(hosted_records) - len(complete_costed),
         "total_cost": total_cost,
         "median_latency_ms": receipt_history._percentile(latencies, 0.5) if latencies else None,
         "by_tool": dict(sorted(by_tool.items())),

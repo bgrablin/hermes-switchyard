@@ -182,11 +182,29 @@ def _build_recorded_cost(
         uncosted_tool_calls: int | None = None
         uncosted_tool_calls_status = "unknown"
         tool_costs: list[float] = []
+        complete_costed_tools = 0
+        incomplete_cost_tools = 0
     else:
-        hosted_tools = [r for r in tool_records if int(r.get("request_count") or 0) > 0]
+        hosted_tools = [
+            r
+            for r in tool_records
+            if int(r.get("request_count") or 0) > 0 or r.get("cost_incomplete") is True
+        ]
+        complete_costed_tools = sum(
+            1
+            for r in hosted_tools
+            if r.get("cost") is not None and not r.get("cost_incomplete")
+        )
+        incomplete_cost_tools = sum(
+            1
+            for r in hosted_tools
+            if r.get("cost") is not None and r.get("cost_incomplete") is True
+        )
         tool_costs = [float(r["cost"]) for r in hosted_tools if r.get("cost") is not None]
-        uncosted_tool_calls = len(hosted_tools) - len(tool_costs)
-        uncosted_tool_calls_status = "partial" if tool_status == "partial" else "observed"
+        uncosted_tool_calls = len(hosted_tools) - complete_costed_tools
+        uncosted_tool_calls_status = (
+            "partial" if tool_status == "partial" or incomplete_cost_tools > 0 else "observed"
+        )
     if tool_costs:
         explicit_tool_jev_cost: float | None = _sum_finite_costs(tool_costs)
     elif tool_status == "available" and uncosted_tool_calls == 0:
@@ -195,7 +213,8 @@ def _build_recorded_cost(
         explicit_tool_jev_cost = None
     tool_fields = {
         "explicit_tool_jev_cost": explicit_tool_jev_cost,
-        "costed_explicit_tool_calls": len(tool_costs) if uncosted_tool_calls is not None else None,
+        "costed_explicit_tool_calls": complete_costed_tools if uncosted_tool_calls is not None else None,
+        "incomplete_explicit_tool_calls": incomplete_cost_tools if uncosted_tool_calls is not None else None,
         "uncosted_explicit_tool_calls": uncosted_tool_calls,
         "uncosted_explicit_tool_calls_status": uncosted_tool_calls_status,
     }
@@ -386,6 +405,20 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
     median = receipt_history._percentile(latencies, 0.5) if routing_status != "unavailable" and effort_status != "unavailable" else None
     if median is None:
         latencies = []
+    tool_latencies = [
+        float(record["latency_ms"])
+        for record in tool_records
+        if record.get("request_count") == 1
+        and type(record.get("latency_ms")) in (int, float)
+        and record["latency_ms"] > 0
+    ]
+    tool_median = (
+        receipt_history._percentile(tool_latencies, 0.5)
+        if tool_status != "unavailable"
+        else None
+    )
+    if tool_median is None:
+        tool_latencies = []
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -437,6 +470,12 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
             "median_latency_ms": {"value": median, "n": len(latencies),
                                   "status": "partial" if median is not None and "partial" in {routing_status, effort_status} else
                                   "observed" if median is not None else "unknown"},
+            "explicit_tool_median_latency_ms": {
+                "value": tool_median,
+                "n": len(tool_latencies),
+                "status": "partial" if tool_median is not None and tool_status == "partial" else
+                "observed" if tool_median is not None else "unknown",
+            },
         },
         "recorded_cost": _build_recorded_cost(
             receipts,
@@ -472,6 +511,7 @@ def format_text(report: dict[str, Any]) -> str:
         ("hosted_failures", "Hosted failures"),
         ("hosted_abstentions", "Hosted abstentions"),
         ("median_latency_ms", "Jev latency p50 (one-call samples, ms)"),
+        ("explicit_tool_median_latency_ms", "Explicit-tool Jev latency p50 (one-call samples, ms)"),
     )
     for name, label in labels:
         metric = report["metrics"][name]
@@ -505,10 +545,18 @@ def format_text(report: dict[str, Any]) -> str:
             "Recorded adaptive-effort Jev cost (provider-reported): "
             f"{_format_cost_value(rc['effort_jev_cost'])} ({rc['costed_effort_jev_calls']} calls costed)"
         )
-    if rc.get("costed_explicit_tool_calls"):
+    if rc.get("costed_explicit_tool_calls") or (
+        rc.get("incomplete_explicit_tool_calls") and rc.get("explicit_tool_jev_cost") is not None
+    ):
+        incomplete_note = (
+            f" + {rc['incomplete_explicit_tool_calls']} partial"
+            if rc.get("incomplete_explicit_tool_calls")
+            else ""
+        )
         lines.append(
             "Recorded explicit-tool Jev cost (provider-reported): "
-            f"{_format_cost_value(rc['explicit_tool_jev_cost'])} ({rc['costed_explicit_tool_calls']} calls costed)"
+            f"{_format_cost_value(rc['explicit_tool_jev_cost'])} "
+            f"({rc['costed_explicit_tool_calls']} calls costed{incomplete_note})"
         )
     if rc.get("uncosted_explicit_tool_calls") is None:
         tool_uncosted_clause = "explicit Jev tools"

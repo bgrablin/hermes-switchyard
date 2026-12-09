@@ -26,12 +26,15 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
         self.addCleanup(scratch.cleanup)
         self.data = Path(scratch.name)
 
+    def test_tool_names_allowlist_matches_registered_tool_toolsets(self):
+        self.assertEqual(tool_history.TOOL_NAMES, frozenset(hermes_switchyard.TOOL_TOOLSETS))
+
     def test_extract_usage_metrics_supports_single_and_multi_decision_payloads(self):
         self.assertEqual(
             tool_history.extract_usage_metrics(
                 {"answers": {"a": {}}, "usage": {"cost": 0.000017, "total_tokens": 112}, "latency_ms": 198.4}
             ),
-            (1, 198.4, 0.000017, 112.0),
+            (1, 198.4, 0.000017, 112.0, False),
         )
         self.assertEqual(
             tool_history.extract_usage_metrics(
@@ -41,7 +44,7 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
                     "total_usage": {"cost": 0.00005, "total_tokens": 250},
                 }
             ),
-            (2, 340.5, 0.00005, 250.0),
+            (2, 340.5, 0.00005, 250.0, False),
         )
         # Computer-use / browser-use multi-decision payloads aggregate decision costs only when complete.
         self.assertEqual(
@@ -53,7 +56,7 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
                     ]
                 }
             ),
-            (2, 205.0, 0.00005, 170.0),
+            (2, 205.0, 0.00005, 170.0, False),
         )
         self.assertEqual(
             tool_history.extract_usage_metrics(
@@ -64,11 +67,73 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
                     ]
                 }
             ),
-            (2, 205.0, None, 170.0),
+            (2, 205.0, None, 170.0, False),
+        )
+        # Browser results expose jev_request_count and mark replayed hits with source == "plan_cache".
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {
+                    "jev_request_count": 1,
+                    "plan_cache_hits": 1,
+                    "decisions": [
+                        {"source": "plan_cache", "usage": {}},
+                        {"latency_ms": 82.5, "usage": {"cost": 0.00002, "total_tokens": 75}},
+                    ],
+                }
+            ),
+            (1, 82.5, 0.00002, 75.0, False),
+        )
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {
+                    "jev_request_count": 0,
+                    "plan_cache_hits": 2,
+                    "decisions": [{"source": "plan_cache", "usage": {}}],
+                },
+                fallback_latency_ms=3.1,
+            ),
+            (0, 3.1, 0.0, None, False),
+        )
+        # Partial accounting on failed multi-partition errors preserves known spend and marks incomplete.
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {
+                    "status": "error",
+                    "error": {
+                        "code": "execution_failed",
+                        "partial_accounting": {
+                            "request_count": 2,
+                            "total_latency_ms": 145.0,
+                            "total_usage": {"cost": 0.0004, "total_tokens": 210},
+                            "cost_known": True,
+                        },
+                        "total_usage_incomplete": True,
+                    },
+                }
+            ),
+            (2, 145.0, 0.0004, 210.0, True),
+        )
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {
+                    "status": "error",
+                    "error": {
+                        "code": "execution_failed",
+                        "partial_accounting": {
+                            "request_count": 2,
+                            "total_latency_ms": 145.0,
+                            "total_usage": {"total_tokens": 210},
+                            "cost_known": False,
+                        },
+                        "total_usage_incomplete": True,
+                    },
+                }
+            ),
+            (2, 145.0, None, 210.0, True),
         )
         self.assertEqual(
             tool_history.extract_usage_metrics({"error": "ack required"}, fallback_latency_ms=4.2),
-            (0, 4.2, 0.0, None),
+            (0, 4.2, 0.0, None, False),
         )
 
     def test_append_validate_permissions_compaction_and_corrupt_records(self):
@@ -90,16 +155,19 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
-        # Reject unknown tools, unhashable values, and deeply nested lines cleanly.
+        # Reject unknown tools, unhashable values, overflowing huge ints, and deeply nested lines cleanly.
         self.assertIsNone(tool_history.build_tool_record(tool_name="not_a_tool"))
         self.assertFalse(tool_history.validate_tool_record(dict(rec, tool_name=[])))
         self.assertFalse(tool_history.validate_tool_record(dict(rec, provider={})))
         self.assertFalse(tool_history.validate_tool_record(dict(rec, status=[])))
+        self.assertFalse(tool_history.validate_tool_record(dict(rec, latency_ms=10**400)))
+        self.assertFalse(tool_history.validate_tool_record(dict(rec, cost=10**400)))
         self.assertFalse(tool_history.validate_tool_record(dict(rec, extra="secret")))
 
         with path.open("a", encoding="utf-8") as handle:
             handle.write("[" * 1200 + "0" + "]" * 1200 + "\n")
             handle.write(json.dumps(dict(rec, tool_name=[])) + "\n")
+            handle.write(json.dumps(dict(rec, cost=10**400)) + "\n")
         reloaded = tool_history.read_tool_history(data_dir=self.data)
         self.assertEqual(len(reloaded), 1)
         stats = tool_history.tool_stats(data_dir=self.data)
@@ -175,6 +243,59 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
                 )
             )
             self.assertIn("answers", out)
+            with (
+                mock.patch.object(
+                    hermes_switchyard,
+                    "select_skills",
+                    return_value={
+                        "selected": ["docker-management"],
+                        "request_count": 1,
+                        "total_latency_ms": 115.0,
+                        "total_usage": {"cost": 0.000021, "total_tokens": 96},
+                    },
+                ),
+                mock.patch.object(
+                    hermes_switchyard,
+                    "route_model",
+                    return_value={
+                        "recommendation": "fast",
+                        "request_count": 1,
+                        "total_latency_ms": 120.0,
+                        "total_usage": {"cost": 0.000015, "total_tokens": 70},
+                    },
+                ),
+                mock.patch.object(
+                    hermes_switchyard,
+                    "recommend_approved_model",
+                    return_value={
+                        "status": "recommended",
+                        "request_count": 1,
+                        "total_latency_ms": 130.0,
+                        "total_usage": {"cost": 0.000018, "total_tokens": 72},
+                    },
+                ),
+            ):
+                ctx.tools["jev_skill_select_many"](
+                    {
+                        "task": "Fix docker container",
+                        "candidates": [{"name": "docker-management", "description": "Docker"}],
+                        "public_or_sanitized_data_ack": True,
+                    }
+                )
+                ctx.tools["jev_model_route"](
+                    {
+                        "task": "Summarize changelog",
+                        "tiers": {"fast": "small model"},
+                        "public_or_sanitized_data_ack": True,
+                    }
+                )
+                ctx.tools["jev_model_route_approved"](
+                    {
+                        "task": "Summarize changelog",
+                        "registry": {"version": 1, "models": [{"id": "fast", "description": "small"}]},
+                        "public_or_sanitized_data_ack": True,
+                    }
+                )
             raw_log = (self.data / tool_history.TOOL_HISTORY_FILENAME).read_text(encoding="utf-8")
             self.assertNotIn("DO_NOT_LOG_TO_HISTORY", raw_log)
             self.assertNotIn("Test question", raw_log)
@@ -186,9 +307,17 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
                 code = hermes_switchyard._cli_handler(parser.parse_args(["stats", "--json"]))
             self.assertEqual(code, 0)
             payload = json.loads(buf.getvalue())
-            self.assertEqual(payload["explicit_tools"]["records"], 1)
-            self.assertEqual(payload["explicit_tools"]["by_tool"], {"jev_assess": 1})
-            self.assertAlmostEqual(payload["explicit_tools"]["total_cost"], 0.000019, places=9)
+            self.assertEqual(payload["explicit_tools"]["records"], 4)
+            self.assertEqual(
+                payload["explicit_tools"]["by_tool"],
+                {
+                    "jev_assess": 1,
+                    "jev_model_route": 1,
+                    "jev_model_route_approved": 1,
+                    "jev_skill_select_many": 1,
+                },
+            )
+            self.assertAlmostEqual(payload["explicit_tools"]["total_cost"], 0.000073, places=9)
 
 
 class CwdShadowWarningTests(HermesHomeTestCase):

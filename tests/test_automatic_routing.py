@@ -335,6 +335,40 @@ class SessionLoadedExclusionTests(HermesHomeTestCase):
         self.assertEqual(hook.last_receipt["excluded_count"], 2)
         self.assertEqual(hook.last_receipt["candidate_count"], 2)
 
+    def test_untrusted_deeply_nested_json_and_many_markers_never_crash_or_stall(self):
+        import time
+
+        from hermes_switchyard.automatic import _extract_marker_names, _live_session_loaded_skills
+
+        nested_tool = '{"success": true, "content": ' + ("[" * 1200) + "0" + ("]" * 1200) + "}"
+        nested_marker = "[Switchyard pre-loaded skill: " + ("[" * 1200) + "]"
+        poisoned_history = [
+            {"role": "tool", "content": nested_tool},
+            {"role": "tool", "name": "skill_view", "content": nested_tool},
+            {"role": "user", "content": nested_marker},
+        ]
+        self.assertEqual(_live_session_loaded_skills(poisoned_history), frozenset())
+
+        offered_log: list[list[str]] = []
+        hook = self._hosted_hook(CANDIDATES, offered_log)
+        res = hook(
+            user_message="Diagnose an exiting Docker Compose container",
+            session_id="s-nested",
+            turn_id="t1",
+            conversation_history=poisoned_history,
+        )
+        self.assertIn("metadata", res)
+        self.assertEqual(len(offered_log), 1)
+
+        # Thousands of pasted preload markers must scan in linear O(n) time.
+        noisy = ("[Switchyard pre-loaded skill: \"fake-skill\"] " * 8000) + format_preloaded_skill(
+            SKILL, BODIES[SKILL]
+        )
+        start = time.perf_counter()
+        found = _extract_marker_names(noisy)
+        self.assertLess(time.perf_counter() - start, 0.5)
+        self.assertEqual(found, {SKILL})
+
 
 if __name__ == "__main__":
     unittest.main()
