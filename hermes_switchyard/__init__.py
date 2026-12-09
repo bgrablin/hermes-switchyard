@@ -134,6 +134,7 @@ def _publish_runtime_status(
             "model_route_adapter": _RUNTIME_STATUS.get("model_route_adapter"),
             "reasoning_effort_adapter": _RUNTIME_STATUS.get("reasoning_effort_adapter"),
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
+            "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
         }
     )
 
@@ -1060,6 +1061,7 @@ def _cli_handler(args):
             "model_route_adapter": _RUNTIME_STATUS.get("model_route_adapter"),
             "reasoning_effort_adapter": _RUNTIME_STATUS.get("reasoning_effort_adapter"),
             "defer_tool_schemas": _RUNTIME_STATUS.get("defer_tool_schemas"),
+            "predictive_field_projection": _RUNTIME_STATUS.get("predictive_field_projection"),
             "tool_exposure": exposure,
             "toolset_composition": _toolset_composition(),
         }

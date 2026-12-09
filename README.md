@@ -179,7 +179,7 @@ What each tool is for:
 - **`jev_session_search_rerank`** reorders Hermes' past-session search results for recall questions.
 - **`jev_computer_use`** drives a public web page or a desktop app, one Jev decision per step.
 
-`hermes plugins doctor` reports zero hook registrations by default, or one with source prefetch enabled. With the opt-in features on, several handlers share `pre_llm_call` and `post_tool_call`. The manifest lists six distinct hook kinds, including two optional tool hooks.
+`hermes plugins doctor` reports zero hook registrations by default, or one with source prefetch enabled. With the opt-in features on, several handlers share `pre_llm_call`, `post_tool_call`, and `transform_tool_result`. The manifest lists seven distinct hook kinds, including three optional tool hooks (`pre_tool_call`, `on_tool_start`, and `transform_tool_result`).
 
 ### Automatic source prefetch (opt-in pilot)
 

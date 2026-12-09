@@ -1,25 +1,26 @@
-"""Bounded off-path executor for small Jev decisions.
+"""Bounded off-path daemon worker pool for small Jev decisions.
 
 Callers submit work under a local key and later poll it without waiting. A full
 queue drops the new work, and a failed, cancelled, expired, or unfinished
-decision reads as "no decision", so callers always keep stock behavior.
+decision reads as "no decision", so callers always keep stock behavior. Workers
+are daemon threads so in-flight network calls never stall interpreter exit.
 """
 
 from __future__ import annotations
 
-import atexit
+import queue
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from typing import Any
 
 _COUNTERS = ("submitted", "dropped_full", "ready_hits", "not_ready_misses", "errors")
 
 
 class AsyncDecisionService:
-    """Run at most ``max_pending`` decisions on a small lazily created pool."""
+    """Run at most ``max_pending`` decisions on lazily created daemon threads."""
 
     def __init__(
         self,
@@ -29,14 +30,15 @@ class AsyncDecisionService:
         max_entries: int = 64,
         ttl_seconds: float = 120.0,
     ) -> None:
-        self._max_workers = max_workers
-        self._max_pending = max_pending
-        self._max_entries = max_entries
-        self._ttl = ttl_seconds
+        self._max_workers = max(1, int(max_workers))
+        self._max_pending = max(1, int(max_pending))
+        self._max_entries = max(1, int(max_entries))
+        self._ttl = float(ttl_seconds)
         self._lock = threading.Lock()
-        self._executor: ThreadPoolExecutor | None = None
-        self._exit_hook = False
-        self._entries: OrderedDict[Hashable, tuple[Future, float, dict[str, Any]]] = OrderedDict()
+        self._closed = False
+        self._queue: queue.SimpleQueue[tuple[Future[Any], Callable[[], Any]] | None] = queue.SimpleQueue()
+        self._workers: list[threading.Thread] = []
+        self._entries: OrderedDict[Hashable, tuple[Future[Any], float, dict[str, Any]]] = OrderedDict()
         self._counts = dict.fromkeys(_COUNTERS, 0)
 
     def _evict(self, now: float) -> None:
@@ -45,32 +47,51 @@ class AsyncDecisionService:
         while len(self._entries) > self._max_entries:
             self._entries.popitem(last=False)[1][0].cancel()
 
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, fn = item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(fn())
+            except BaseException as exc:  # noqa: BLE001 -- stored on Future, never leaked
+                future.set_exception(exc)
+
+    def _ensure_workers_locked(self) -> None:
+        if len(self._workers) >= self._max_workers:
+            return
+        idx = len(self._workers)
+        worker = threading.Thread(
+            target=self._worker_loop,
+            name=f"switchyard-async-{idx}",
+            daemon=True,
+        )
+        self._workers.append(worker)
+        worker.start()
+
     def submit(self, key: Hashable, fn: Callable[[], Any], *, metadata: dict[str, Any] | None = None) -> bool:
         """Queue ``fn`` without blocking; return False when the work was dropped."""
         with self._lock:
             now = time.monotonic()
             self._evict(now)
+            if self._closed:
+                self._counts["dropped_full"] += 1
+                return False
             if sum(1 for future, _, _ in self._entries.values() if not future.done()) >= self._max_pending:
                 self._counts["dropped_full"] += 1
                 return False
-            try:
-                if self._executor is None:
-                    self._executor = ThreadPoolExecutor(
-                        max_workers=self._max_workers, thread_name_prefix="switchyard-async"
-                    )
-                    if not self._exit_hook:
-                        atexit.register(self.shutdown)
-                        self._exit_hook = True
-                future = self._executor.submit(fn)
-            except RuntimeError:  # interpreter or pool shutting down
-                self._counts["dropped_full"] += 1
-                return False
+            self._ensure_workers_locked()
+            future: Future[Any] = Future()
             previous = self._entries.pop(key, None)
             if previous is not None:
                 previous[0].cancel()
             self._entries[key] = (future, now, dict(metadata or {}))
             self._counts["submitted"] += 1
             self._evict(now)
+            self._queue.put((future, fn))
             return True
 
     def pop_ready(self, key: Hashable) -> tuple[Any, dict[str, Any]] | None:
@@ -97,11 +118,13 @@ class AsyncDecisionService:
             return counts
 
     def shutdown(self) -> None:
-        """Cancel queued work and release the pool without waiting for running calls."""
+        """Cancel queued work and stop workers without waiting for running calls."""
         with self._lock:
-            executor, self._executor = self._executor, None
+            self._closed = True
             for future, _, _ in self._entries.values():
                 future.cancel()
             self._entries.clear()
-        if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=True)
+            workers = len(self._workers)
+            self._workers.clear()
+        for _ in range(workers):
+            self._queue.put(None)

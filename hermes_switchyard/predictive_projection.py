@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -27,8 +28,8 @@ from . import receipt_state
 from .async_decisions import AsyncDecisionService
 from .client import request_budget_scope
 from .egress_redaction import redact_for_jev
-from .output_pruning import _preserve_request, _unique_object
-from .reasoning_effort_adapter import _effort_scan_reason
+from .output_pruning import OutputCompactionGuard, _preserve_request, _unique_object
+from .reasoning_effort_adapter import _clean_user_text, _effort_scan_reason
 
 MAX_INTENT_CHARS = 800
 MAX_SCANNED_CHARS = 16_000
@@ -36,8 +37,8 @@ MAX_RESULT_BYTES = 4_000_000
 MIN_SAVED_BYTES = 512
 MAX_ARTIFACTS = 32
 ARTIFACT_DIR = "projected-artifacts"
-OUTCOMES = ("complete", "partial", "warning")
 ANNOTATION = "_switchyard_projection"
+_OK_STATUSES = frozenset({"", "ok", "success", "completed"})
 
 MANDATORY_KEYS = frozenset({
     "id", "number", "key", "url", "html_url", "path", "name", "title", "state", "status",
@@ -78,6 +79,7 @@ _MUTATION_WORDS = frozenset({
     "lock", "unlock", "fork", "upload", "move", "rename", "dispatch", "cancel", "submit", "star", "react",
 })
 _READ_WORDS = frozenset({"list", "get", "search", "view", "read", "fetch", "query", "find", "lookup"})
+_MCP_LIST_WORDS = frozenset({"list", "search", "query", "find"})
 _SPLIT = re.compile(r"[^a-z0-9]+")
 
 
@@ -91,26 +93,27 @@ def schema_for_tool(tool_name: Any) -> str | None:
         return None
     if words & {"github", "gh"}:
         return "github_items_v1"
-    if name.startswith("mcp") or words & {"web", "search"}:
+    if words & {"web", "search"}:
+        return "search_results_v1"
+    if name.startswith("mcp") and words & _MCP_LIST_WORDS:
         return "search_results_v1"
     return None
 
 
 def _questions(version: str) -> dict[str, dict[str, Any]]:
     return {
-        f"{outcome}_{gid}": {
+        gid: {
             "type": "choice",
             "instructions": (
-                "Given state.intent and state.field_groups, assume the tool result condition is "
-                f"{outcome}. Must field group {gid!r} be retained to answer the task accurately?"
+                "Given state.intent and state.field_groups, must field group "
+                f"{gid!r} be retained to answer the task accurately?"
             ),
             "criteria": {
                 "retain": "The task may need this field group",
-                "omit": "This group is immaterial under the stated condition",
+                "omit": "This group is immaterial for the stated task",
                 "uncertain": "Available information does not justify omission",
             },
         }
-        for outcome in OUTCOMES
         for gid in SCHEMAS[version][2]
     }
 
@@ -118,21 +121,25 @@ def _questions(version: str) -> dict[str, dict[str, Any]]:
 QUESTIONS = {version: _questions(version) for version in SCHEMAS}
 
 
-def parse_policy(answers: Any, version: str, threshold: float) -> dict[str, list[str]]:
-    """Omit a group only on an ``omit`` choice at or above ``threshold``."""
-    policy: dict[str, list[str]] = {outcome: [] for outcome in OUTCOMES}
+def parse_policy(answers: Any, version: str, threshold: float) -> list[str]:
+    """Return group IDs whose ``omit`` choice has finite probability in [threshold, 1.0]."""
+    omitted: list[str] = []
     if not isinstance(answers, dict):
-        return policy
-    for outcome in OUTCOMES:
-        for gid in SCHEMAS[version][2]:
-            answer = answers.get(f"{outcome}_{gid}")
-            if not isinstance(answer, dict) or answer.get("choice") != "omit":
-                continue
-            probabilities = answer.get("probabilities")
-            probability = probabilities.get("omit", 0.0) if isinstance(probabilities, dict) else 0.0
-            if type(probability) in (int, float) and probability >= threshold:
-                policy[outcome].append(gid)
-    return policy
+        return omitted
+    for gid in SCHEMAS[version][2]:
+        answer = answers.get(gid)
+        if not isinstance(answer, dict) or answer.get("choice") != "omit":
+            continue
+        probabilities = answer.get("probabilities")
+        probability = probabilities.get("omit", 0.0) if isinstance(probabilities, dict) else 0.0
+        if (
+            type(probability) in (int, float)
+            and math.isfinite(probability)
+            and 0.0 <= probability <= 1.0
+            and probability >= threshold
+        ):
+            omitted.append(gid)
+    return omitted
 
 
 def _records(data: Any, version: str) -> tuple[str | None, list[dict[str, Any]]] | None:
@@ -193,14 +200,11 @@ class PredictiveProjector:
         self.deadline_seconds = deadline_seconds
         self.data_dir = data_dir
         self._lock = threading.Lock()
-        self._intents: OrderedDict[tuple[str, str], tuple[str, str] | None] = OrderedDict()
+        self._intents: OrderedDict[tuple[str, ...], tuple[str, str] | None] = OrderedDict()
 
     @staticmethod
-    def _scope(session_id: Any, task_id: Any) -> tuple[str, str] | None:
-        parts = (session_id or "", task_id or "")
-        if not all(isinstance(part, str) and len(part) <= 256 for part in parts) or not any(parts):
-            return None
-        return parts
+    def _scope(session_id: Any, task_id: Any) -> tuple[str, ...] | None:
+        return OutputCompactionGuard._scope(session_id, task_id)
 
     def status(self) -> dict[str, Any]:
         return {
@@ -217,12 +221,14 @@ class PredictiveProjector:
             return None
         intent = None
         try:
-            if (isinstance(user_message, str) and len(user_message) <= MAX_SCANNED_CHARS
-                    and not _preserve_request(user_message) and _effort_scan_reason(user_message) is None):
-                redacted, reason = redact_for_jev(user_message)
+            raw_text = _clean_user_text(user_message)
+            if (raw_text is not None and len(raw_text) <= MAX_SCANNED_CHARS
+                    and not _preserve_request(user_message) and _effort_scan_reason(raw_text) is None):
+                redacted, reason = redact_for_jev(raw_text)
                 if redacted is not None and reason is None:
                     text = " ".join(redacted.split())[:MAX_INTENT_CHARS]
-                    intent = (text, hashlib.sha256(text.encode("utf-8")).hexdigest()[:16])
+                    if text:
+                        intent = (text, hashlib.sha256(text.encode("utf-8")).hexdigest()[:16])
         except Exception:  # noqa: BLE001 -- an unreadable turn is simply ineligible
             intent = None
         with self._lock:
@@ -232,7 +238,7 @@ class PredictiveProjector:
                 self._intents.popitem(last=False)
         return None
 
-    def _intent(self, scope: tuple[str, str] | None) -> tuple[str, str] | None:
+    def _intent(self, scope: tuple[str, ...] | None) -> tuple[str, str] | None:
         if scope is None:
             return None
         with self._lock:
@@ -262,7 +268,7 @@ class PredictiveProjector:
             pass
         return None
 
-    def _decide(self, state: dict[str, Any], version: str) -> dict[str, list[str]]:
+    def _decide(self, state: dict[str, Any], version: str) -> list[str]:
         client = self.client_factory()
         try:
             with request_budget_scope(client, max_requests=1, deadline_seconds=self.deadline_seconds):
@@ -273,14 +279,16 @@ class PredictiveProjector:
 
     def transform_tool_result(self, tool_name: Any = "", args: Any = None, result: Any = None,
                               session_id: Any = "", task_id: Any = None, tool_call_id: Any = None,
-                              status: Any = None, error_type: Any = None, **_: Any) -> str | None:
+                              status: Any = None, error_type: Any = None, ok: Any = None, **_: Any) -> str | None:
         try:
-            return self._transform(result, session_id, task_id, tool_call_id, status, error_type)
+            return self._transform(result, session_id, task_id, tool_call_id, status, error_type, ok)
         except Exception:  # noqa: BLE001 -- fail open to the stock result
             return None
 
-    def _transform(self, result, session_id, task_id, tool_call_id, status, error_type) -> str | None:
-        if not self.enabled() or status == "error" or error_type or not isinstance(result, str):
+    def _transform(self, result, session_id, task_id, tool_call_id, status, error_type, ok) -> str | None:
+        if not self.enabled() or error_type or ok is False or not isinstance(result, str):
+            return None
+        if status is not None and (not isinstance(status, str) or status.lower() not in _OK_STATUSES):
             return None
         size = len(result.encode("utf-8"))
         scope = self._scope(session_id, task_id)
@@ -292,14 +300,24 @@ class PredictiveProjector:
             return None
         policy, metadata = ready
         version = metadata.get("schema")
-        if metadata.get("intent_hash") != intent[1] or version not in SCHEMAS or not isinstance(policy, dict):
+        if metadata.get("intent_hash") != intent[1] or version not in SCHEMAS or not isinstance(policy, list):
             return None
         data = json.loads(result, object_pairs_hook=_unique_object)
-        if isinstance(data, dict) and (data.get("error") or data.get("errors") or ANNOTATION in data):
+        if isinstance(data, dict) and (
+            data.get("error")
+            or data.get("errors")
+            or data.get("error_message")
+            or data.get("ok") is False
+            or data.get("success") is False
+            or data.get("isError") is True
+            or ANNOTATION in data
+        ):
+            return None
+        outcome = detect_outcome(data)
+        if outcome == "warning":
             return None
         match = _records(data, version)
-        outcome = detect_outcome(data)
-        omitted = sorted(set(policy.get(outcome) or ()) & set(SCHEMAS[version][2]))
+        omitted = sorted(set(policy) & set(SCHEMAS[version][2]))
         if match is None or not omitted:
             return None
         drop = frozenset(key for gid in omitted for key in SCHEMAS[version][2][gid][1])

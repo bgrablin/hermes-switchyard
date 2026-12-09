@@ -54,10 +54,11 @@ class AsyncDecisionServiceTests(unittest.TestCase):
     def test_lazy_pool_nonblocking_poll_and_counters(self):
         service = AsyncDecisionService(max_pending=1)
         self.addCleanup(service.shutdown)
-        self.assertIsNone(service._executor)
+        self.assertEqual(service._workers, [])
         gate = threading.Event()
         self.assertTrue(service.submit("a", lambda: gate.wait(5) and "value", metadata={"m": 1}))
-        self.assertIsNotNone(service._executor)
+        self.assertEqual(len(service._workers), 1)
+        self.assertTrue(service._workers[0].daemon)
         self.assertFalse(service.submit("b", lambda: "dropped"))
         self.assertIsNone(service.pop_ready("a"))
         self.assertIsNone(service.pop_ready("missing"))
@@ -78,7 +79,8 @@ class AsyncDecisionServiceTests(unittest.TestCase):
 class ToolEligibilityAndPolicyTests(unittest.TestCase):
     def test_only_explicit_read_tools_are_eligible(self):
         for name in ("terminal", "execute_code", "write_file", "patch", "read_file", "skill_view",
-                     "delegate_task", "mcp_github_create_issue", "mcp_github_add_comment", "web_extract", ""):
+                     "delegate_task", "mcp_github_create_issue", "mcp_github_add_comment",
+                     "mcp_filesystem_read_file", "mcp_kv_get", "web_extract", ""):
             self.assertIsNone(pp.schema_for_tool(name), name)
         self.assertEqual(pp.schema_for_tool("mcp_github_list_issues"), "github_items_v1")
         self.assertEqual(pp.schema_for_tool("github_get_pull_request"), "github_items_v1")
@@ -87,18 +89,19 @@ class ToolEligibilityAndPolicyTests(unittest.TestCase):
 
     def test_questions_stay_bounded(self):
         for version, questions in pp.QUESTIONS.items():
-            self.assertLessEqual(len(questions), 60)
+            self.assertLessEqual(len(questions), 16)
             self.assertLess(len(json.dumps(questions).encode()), 96_000)
 
-    def test_policy_omits_only_confident_omit_choices(self):
+    def test_policy_omits_only_confident_finite_omit_choices(self):
         answers = {
-            "complete_body": {"choice": "omit", "probabilities": {"omit": 0.9}},
-            "complete_diff": {"choice": "omit", "probabilities": {"omit": 0.6}},
-            "complete_comments": {"choice": "uncertain", "probabilities": {"omit": 0.95}},
+            "body": {"choice": "omit", "probabilities": {"omit": 0.9}},
+            "diff": {"choice": "omit", "probabilities": {"omit": 0.6}},
+            "comments": {"choice": "uncertain", "probabilities": {"omit": 0.95}},
+            "reactions_and_meta": {"choice": "omit", "probabilities": {"omit": float("inf")}},
         }
         policy = pp.parse_policy(answers, "github_items_v1", 0.85)
-        self.assertEqual(policy, {"complete": ["body"], "partial": [], "warning": []})
-        self.assertEqual(pp.parse_policy(None, "github_items_v1", 0.85)["complete"], [])
+        self.assertEqual(policy, ["body"])
+        self.assertEqual(pp.parse_policy(None, "github_items_v1", 0.85), [])
 
 
 class ProjectorTests(unittest.TestCase):
@@ -117,7 +120,8 @@ class ProjectorTests(unittest.TestCase):
              call_id="c1", **transform):
         self.projector.capture_intent(user_message=message, **SCOPE)
         self.projector.on_tool_start(tool_name=tool, args={"repo": SECRET_ARG}, tool_call_id=call_id, **SCOPE)
-        entry = self.service._entries.get(("s1", "t1", call_id))
+        scope = self.projector._scope(SCOPE["session_id"], SCOPE["task_id"])
+        entry = self.service._entries.get((*scope, call_id)) if scope is not None else None
         if entry is not None:
             entry[0].result(timeout=5)
         return self.projector.transform_tool_result(
@@ -148,16 +152,18 @@ class ProjectorTests(unittest.TestCase):
         for leaked in (SECRET_ARG, "Long synthetic body", "octo", "Issue 3"):
             self.assertNotIn(leaked, sent)
 
-    def test_partial_outcome_uses_its_own_policy_and_list_payloads_are_wrapped(self):
-        self.client.omit = ("partial_snippets_and_content",)
+    def test_partial_multimodal_and_list_payloads_project_while_warnings_fail_open(self):
+        self.client.omit = ("snippets_and_content",)
         results = [{"url": f"https://example.com/{n}", "title": f"T{n}", "content": "x" * 600} for n in range(10)]
-        out = self._run(json.dumps({"results": results, "has_more": True}), tool="web_search")
+        multimodal = [{"type": "text", "text": "List the matching URLs and titles"}]
+        out = self._run(json.dumps({"results": results, "has_more": True}), message=multimodal, tool="web_search")
         data = json.loads(out)
         self.assertEqual(data[pp.ANNOTATION]["outcome"], "partial")
         self.assertTrue(data["has_more"])
         self.assertEqual([set(r) for r in data["results"]], [{"url", "title"}] * 10)
-        self.assertIsNone(self._run(json.dumps(results), tool="web_search", call_id="c2"))
-        self.client.omit = ("snippets_and_content",)
+        # Warning payloads always pass through unmodified.
+        self.assertIsNone(self._run(json.dumps({"results": results, "warnings": ["rate limited"]}),
+                                    tool="web_search", call_id="c_warn"))
         wrapped = json.loads(self._run(json.dumps(results), tool="web_search", call_id="c3"))
         self.assertEqual(len(wrapped["items"]), 10)
 
@@ -168,13 +174,18 @@ class ProjectorTests(unittest.TestCase):
             "restricted marking": dict(message="CONFIDENTIAL\nlist issues"),
             "ineligible tool": dict(tool="terminal"),
             "error status": dict(status="error"),
+            "failed status": dict(status="failed"),
+            "ok false": dict(ok=False),
             "error type": dict(error_type="tool_error"),
         }
         for index, (label, kwargs) in enumerate(cases.items()):
             with self.subTest(label):
                 self.assertIsNone(self._run(raw, call_id=f"x{index}", **kwargs))
+        self.assertIsNone(pp.PredictiveProjector._scope("   ", None))
         self.assertIsNone(self._run(json.dumps({"items": [{"number": 1, "title": "t"}]}), call_id="small"))
         self.assertIsNone(self._run(json.dumps({"error": "x" * 5000}), call_id="err"))
+        self.assertIsNone(self._run(json.dumps({"ok": False, "items": json.loads(raw)["items"]}), call_id="okf"))
+        self.assertIsNone(self._run(json.dumps({"isError": True, "items": json.loads(raw)["items"]}), call_id="ise"))
         self.assertIsNone(self._run("not json " * 1000, call_id="text"))
         self.assertIsNone(self._run(json.dumps({"items": [{"name": "no number"}] * 200}), call_id="shape"))
         self.client.probability = 0.7
@@ -190,7 +201,8 @@ class ProjectorTests(unittest.TestCase):
             tool_name="mcp_github_list_issues", result=_issues(), tool_call_id="slow", status="ok", **SCOPE))
         self.projector.capture_intent(user_message="Summarize issue 3", **SCOPE)
         self.projector.on_tool_start(tool_name="mcp_github_list_issues", tool_call_id="c9", **SCOPE)
-        self.service._entries[("s1", "t1", "c9")][0].result(timeout=5)
+        scope = self.projector._scope(SCOPE["session_id"], SCOPE["task_id"])
+        self.service._entries[(*scope, "c9")][0].result(timeout=5)
         self.projector.capture_intent(user_message="A different request now", **SCOPE)
         self.assertIsNone(self.projector.transform_tool_result(
             tool_name="mcp_github_list_issues", result=_issues(), tool_call_id="c9", status="ok", **SCOPE))
@@ -199,7 +211,7 @@ class ProjectorTests(unittest.TestCase):
         self.projector.enabled = lambda: False
         self.assertIsNone(self._run(_issues()))
         self.assertEqual(self.client.calls, [])
-        self.assertIsNone(self.service._executor)
+        self.assertEqual(self.service._workers, [])
 
     def test_artifact_directory_is_bounded(self):
         with mock.patch.object(pp, "MAX_ARTIFACTS", 3):
