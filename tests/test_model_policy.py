@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timezone
 
+from hermes_switchyard import tool_history
 from hermes_switchyard.model_policy import recommend_approved_model
 
 
@@ -209,6 +210,131 @@ class ApprovedModelPolicyTests(unittest.TestCase):
             now=datetime(2026, 9, 19, tzinfo=timezone.utc),
         )
         self.assertEqual(result_b["status"], "abstained")
+
+
+class BatchFailingClient(FakeClient):
+    """Answer the first ``succeed`` batches, then fail like a provider transport."""
+
+    def __init__(self, *, succeed, **kwargs):
+        super().__init__(**kwargs)
+        self.succeed = succeed
+
+    def decide(self, state, questions, *, public_or_sanitized_data_ack=False):
+        if len(self.calls) >= self.succeed:
+            self.calls.append((state, questions, public_or_sanitized_data_ack))
+            raise RuntimeError("synthetic provider failure detail")
+        return super().decide(state, questions, public_or_sanitized_data_ack=public_or_sanitized_data_ack)
+
+
+def _wide_registry(count=201):
+    """More approved entries than one Jev routing batch holds."""
+    return [{**REGISTRY[0], "id": f"routine-{index}", "cost": float(index)} for index in range(count)]
+
+
+class ApprovedModelAccountingTests(unittest.TestCase):
+    NOW = datetime(2026, 9, 19, tzinfo=timezone.utc)
+    REQUIREMENTS = {"data_classes": ["public"], "tool_capabilities": ["terminal"]}
+
+    def _recommend(self, client, **overrides):
+        kwargs = {
+            "task": "public terminal task",
+            "requirements": self.REQUIREMENTS,
+            "registry": REGISTRY,
+            "registry_version": "2026-09",
+            "valid_until": "2026-12-31T00:00:00+00:00",
+            "client": client,
+            "public_or_sanitized_data_ack": True,
+            "now": self.NOW,
+        }
+        kwargs.update(overrides)
+        return recommend_approved_model(**kwargs)
+
+    def test_fit_miss_abstention_keeps_billed_request_accounting(self):
+        client = FakeClient(score=0.05)
+        result = self._recommend(client)
+        self.assertEqual(result["status"], "abstained")
+        self.assertEqual(result["abstention_reason"], "no_candidate_met_capability_fit_threshold")
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(result["request_count"], 1)
+        self.assertEqual(result["latency_ms"], 1)
+        self.assertEqual(result["total_latency_ms"], 1.0)
+        self.assertEqual(result["usage"], {"cost": 0.001})
+        self.assertEqual(result["total_usage"], {"cost": 0.001})
+        self.assertEqual(tool_history.extract_usage_metrics(result), (1, 1.0, 0.001, None, False))
+
+    def test_multi_batch_selection_reports_totals_across_batches(self):
+        client = FakeClient()
+        result = self._recommend(client, registry=_wide_registry())
+        self.assertEqual(result["status"], "selected")
+        self.assertEqual(result["selected"], "routine-0")
+        batches = len(client.calls)
+        self.assertGreaterEqual(batches, 2)
+        self.assertEqual(result["request_count"], batches)
+        # usage/latency_ms describe the last batch; the totals cover every batch.
+        self.assertEqual(result["usage"], {"cost": 0.001})
+        self.assertAlmostEqual(result["total_usage"]["cost"], 0.001 * batches)
+        self.assertEqual(result["total_latency_ms"], float(batches))
+        request_count, latency_ms, cost, _tokens, incomplete = tool_history.extract_usage_metrics(result)
+        self.assertEqual((request_count, latency_ms, incomplete), (batches, float(batches), False))
+        self.assertAlmostEqual(cost, 0.001 * batches)
+
+    def test_later_batch_failure_keeps_redacted_partial_subtotal(self):
+        client = BatchFailingClient(succeed=1)
+        result = self._recommend(client, registry=_wide_registry())
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual(result["status"], "provider_unavailable")
+        self.assertEqual(result["abstention_reason"], "jev_provider_unavailable")
+        self.assertIsNone(result["selected"])
+        self.assertIs(result["total_usage_incomplete"], True)
+        self.assertEqual(
+            result["partial_accounting"],
+            {
+                "request_count": 1,
+                "total_latency_ms": 1.0,
+                "total_usage": {"cost": 0.001},
+                "cost_known": True,
+                "model": "typesafe/jev-1.13",
+            },
+        )
+        self.assertNotIn("synthetic provider failure detail", str(result))
+        self.assertEqual(tool_history.extract_usage_metrics(result), (1, 1.0, 0.001, None, True))
+
+    def test_first_request_failure_is_unknown_cost_not_free(self):
+        client = BatchFailingClient(succeed=0)
+        result = self._recommend(client)
+        self.assertEqual(result["status"], "provider_unavailable")
+        self.assertNotIn("partial_accounting", result)
+        self.assertEqual(
+            tool_history.extract_usage_metrics(result, fallback_latency_ms=7.0),
+            (0, 7.0, None, None, True),
+        )
+
+    def test_local_outcomes_record_no_request(self):
+        # Local policy excludes every entry: route_model runs but sends nothing.
+        client = FakeClient()
+        local = self._recommend(client, requirements={"data_classes": ["private"]})
+        self.assertEqual(local["status"], "abstained")
+        self.assertEqual(local["abstention_reason"], "no_eligible_candidates")
+        self.assertEqual(client.calls, [])
+        self.assertEqual(local["request_count"], 0)
+        self.assertEqual(local["usage"], {})
+        self.assertEqual(
+            tool_history.extract_usage_metrics(local, fallback_latency_ms=3.0),
+            (0, 3.0, 0.0, None, False),
+        )
+        # Registry checks fail before route_model, so no accounting keys appear.
+        for overrides, status in (
+            ({"valid_until": "2026-01-01T00:00:00+00:00"}, "stale_registry"),
+            ({"registry": []}, "invalid_registry"),
+        ):
+            with self.subTest(status):
+                result = self._recommend(FakeClient(), **overrides)
+                self.assertEqual(result["status"], status)
+                self.assertFalse({"request_count", "usage", "total_usage"} & set(result))
+                self.assertEqual(
+                    tool_history.extract_usage_metrics(result, fallback_latency_ms=3.0),
+                    (0, 3.0, 0.0, None, False),
+                )
 
 
 class ClosingClient(FakeClient):

@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from . import predictive_projection, receipt_history, receipt_state
+from . import predictive_projection, receipt_history, receipt_state, tool_history
 from .reasoning_effort_adapter import (
     EFFORT_MODES,
     HERMES_REASONING_EFFORTS,
@@ -41,7 +41,11 @@ def _source_state(path: Path | None, *, max_records: int, max_bytes: int,
         return "unavailable"
     try:
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or (getattr(info, "st_file_attributes", 0) & receipt_state._WINDOWS_REPARSE_POINT)
+        ):
             return "unavailable"
         with path.open("rb") as handle:
             handle.read(1)
@@ -146,8 +150,10 @@ def _build_recorded_cost(
     routing_n: int,
     effort_records: list[dict[str, Any]],
     effort_status: str,
+    tool_records: list[dict[str, Any]],
+    tool_status: str,
 ) -> dict[str, Any]:
-    """Summarize provider-reported cost from retained routing receipts without guessing zeros."""
+    """Summarize provider-reported cost from retained histories without guessing zeros."""
     if effort_status == "unavailable" or (effort_status == "partial" and not effort_records):
         uncosted_effort_jev_calls: int | None = None
         uncosted_effort_jev_calls_status = "unknown"
@@ -172,6 +178,45 @@ def _build_recorded_cost(
         "costed_effort_jev_calls": len(effort_costs) if uncosted_effort_jev_calls is not None else None,
     }
 
+    if tool_status == "unavailable" or (tool_status == "partial" and not tool_records):
+        uncosted_tool_calls: int | None = None
+        uncosted_tool_calls_status = "unknown"
+        tool_costs: list[float] = []
+        complete_costed_tools = 0
+        incomplete_cost_tools = 0
+    else:
+        hosted_tools = [
+            r
+            for r in tool_records
+            if int(r.get("request_count") or 0) > 0 or r.get("cost_incomplete") is True
+        ]
+        complete_costed_tools = sum(
+            1
+            for r in hosted_tools
+            if r.get("cost") is not None and not r.get("cost_incomplete")
+        )
+        # Every flagged call counts, with or without a known partial subtotal,
+        # so this matches tool_history.tool_stats()["incomplete_cost_calls"].
+        incomplete_cost_tools = sum(1 for r in hosted_tools if r.get("cost_incomplete") is True)
+        tool_costs = [float(r["cost"]) for r in hosted_tools if r.get("cost") is not None]
+        uncosted_tool_calls = len(hosted_tools) - complete_costed_tools
+        uncosted_tool_calls_status = (
+            "partial" if tool_status == "partial" or incomplete_cost_tools > 0 else "observed"
+        )
+    if tool_costs:
+        explicit_tool_jev_cost: float | None = _sum_finite_costs(tool_costs)
+    elif tool_status == "available" and uncosted_tool_calls == 0:
+        explicit_tool_jev_cost = 0.0
+    else:
+        explicit_tool_jev_cost = None
+    tool_fields = {
+        "explicit_tool_jev_cost": explicit_tool_jev_cost,
+        "costed_explicit_tool_calls": complete_costed_tools if uncosted_tool_calls is not None else None,
+        "incomplete_explicit_tool_calls": incomplete_cost_tools if uncosted_tool_calls is not None else None,
+        "uncosted_explicit_tool_calls": uncosted_tool_calls,
+        "uncosted_explicit_tool_calls_status": uncosted_tool_calls_status,
+    }
+
     if routing_status == "unavailable" or (routing_status == "partial" and routing_n == 0):
         return {
             "value": None,
@@ -183,6 +228,7 @@ def _build_recorded_cost(
             "uncosted_effort_jev_calls": uncosted_effort_jev_calls,
             "uncosted_effort_jev_calls_status": uncosted_effort_jev_calls_status,
             **effort_fields,
+            **tool_fields,
             "scope": "automatic_skill_routing_receipts",
             "unit": "provider_reported",
         }
@@ -222,6 +268,7 @@ def _build_recorded_cost(
         "uncosted_effort_jev_calls": uncosted_effort_jev_calls,
         "uncosted_effort_jev_calls_status": uncosted_effort_jev_calls_status,
         **effort_fields,
+        **tool_fields,
         "scope": "automatic_skill_routing_receipts",
         "unit": "provider_reported",
     }
@@ -245,11 +292,13 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
     routing = receipt_history.history_path(data_dir)
     effort = effort_history_path(data_dir)
     projection = predictive_projection.projection_history_path(data_dir)
+    tools = tool_history.tool_history_path(data_dir)
     window = timedelta(days=days)
     routing_retained = receipt_history.read_history(data_dir=data_dir)
     from .reasoning_effort_adapter import read_effort_history
     effort_retained = [r for r in read_effort_history(data_dir=data_dir) if _valid_effort_record(r)]
     projection_retained = predictive_projection.read_projection_history(data_dir=data_dir)
+    tool_retained = tool_history.read_tool_history(data_dir=data_dir)
     routing_status = _source_state(routing, max_records=receipt_history.DEFAULT_MAX_RECORDS,
                                    max_bytes=receipt_history.DEFAULT_MAX_BYTES, retained=routing_retained)
     from .reasoning_effort_adapter import EFFORT_HISTORY_MAX_BYTES, EFFORT_HISTORY_MAX_RECORDS
@@ -270,6 +319,16 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
             - predictive_projection.PROJECTION_HISTORY_MAX_BYTES // 8
         ),
     )
+    tool_status = _source_state(
+        tools,
+        max_records=tool_history.TOOL_HISTORY_MAX_RECORDS,
+        max_bytes=tool_history.TOOL_HISTORY_MAX_BYTES,
+        retained=tool_retained,
+        byte_watermark=(
+            tool_history.TOOL_HISTORY_MAX_BYTES
+            - tool_history.TOOL_HISTORY_MAX_BYTES // 8
+        ),
+    )
     effort_file_size = None
     if effort is not None and effort_status != "unavailable":
         try:
@@ -282,6 +341,8 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
         effort_retained = []
     if projection_status == "unavailable":
         projection_retained = []
+    if tool_status == "unavailable":
+        tool_retained = []
     cutoff = moment - window
     routing_records = [r for r in routing_retained
                        if (stamp := receipt_history.parse_timestamp(r["recorded_at"])) is not None and cutoff <= stamp <= moment]
@@ -289,6 +350,8 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
                       if (stamp := receipt_history.parse_timestamp(r["recorded_at"])) is not None and cutoff <= stamp <= moment]
     projection_records = [r for r in projection_retained
                           if (stamp := receipt_history.parse_timestamp(r["recorded_at"])) is not None and cutoff <= stamp <= moment]
+    tool_records = [r for r in tool_retained
+                    if (stamp := receipt_history.parse_timestamp(r["recorded_at"])) is not None and cutoff <= stamp <= moment]
     routing_n = len(routing_records)
     effort_n = len(effort_records)
     projection_n = len(projection_records)
@@ -340,6 +403,20 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
     median = receipt_history._percentile(latencies, 0.5) if routing_status != "unavailable" and effort_status != "unavailable" else None
     if median is None:
         latencies = []
+    tool_latencies = [
+        float(record["latency_ms"])
+        for record in tool_records
+        if record.get("request_count") == 1
+        and type(record.get("latency_ms")) in (int, float)
+        and record["latency_ms"] > 0
+    ]
+    tool_median = (
+        receipt_history._percentile(tool_latencies, 0.5)
+        if tool_status != "unavailable"
+        else None
+    )
+    if tool_median is None:
+        tool_latencies = []
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -351,6 +428,7 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
             "routing": {"state": routing_status},
             "effort": effort_source,
             "projection": {"state": projection_status},
+            "tools": {"state": tool_status},
         },
         "metrics": {
             "observed_turns": count(routing_n if routing_status != "unavailable" else None, routing_n, routing_status),
@@ -390,6 +468,12 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
             "median_latency_ms": {"value": median, "n": len(latencies),
                                   "status": "partial" if median is not None and "partial" in {routing_status, effort_status} else
                                   "observed" if median is not None else "unknown"},
+            "explicit_tool_median_latency_ms": {
+                "value": tool_median,
+                "n": len(tool_latencies),
+                "status": "partial" if tool_median is not None and tool_status == "partial" else
+                "observed" if tool_median is not None else "unknown",
+            },
         },
         "recorded_cost": _build_recorded_cost(
             receipts,
@@ -397,6 +481,8 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
             routing_n=routing_n,
             effort_records=effort_records,
             effort_status=effort_status,
+            tool_records=tool_records,
+            tool_status=tool_status,
         ),
     }
 
@@ -408,7 +494,7 @@ def format_text(report: dict[str, Any]) -> str:
     lines = [f"Switchyard wow: last {days}d of retained observations",
              f"Plugin: {report['plugin_state']} (not proof of other sessions)",
              (f"Sources: routing {sources['routing']['state']}; effort {sources['effort']['state']}; "
-              f"projection {sources['projection']['state']}")]
+              f"projection {sources['projection']['state']}; tools {sources['tools']['state']}")]
     labels = (
         ("observed_turns", "Turns observed"),
         ("skills_selected", "Skills selected"),
@@ -423,6 +509,7 @@ def format_text(report: dict[str, Any]) -> str:
         ("hosted_failures", "Hosted failures"),
         ("hosted_abstentions", "Hosted abstentions"),
         ("median_latency_ms", "Jev latency p50 (one-call samples, ms)"),
+        ("explicit_tool_median_latency_ms", "Explicit-tool Jev latency p50 (one-call samples, ms)"),
     )
     for name, label in labels:
         metric = report["metrics"][name]
@@ -456,26 +543,43 @@ def format_text(report: dict[str, Any]) -> str:
             "Recorded adaptive-effort Jev cost (provider-reported): "
             f"{_format_cost_value(rc['effort_jev_cost'])} ({rc['costed_effort_jev_calls']} calls costed)"
         )
+    costed_tool_calls = rc.get("costed_explicit_tool_calls") or 0
+    incomplete_tool_calls = rc.get("incomplete_explicit_tool_calls") or 0
+    if costed_tool_calls or (incomplete_tool_calls and rc.get("explicit_tool_jev_cost") is not None):
+        # An incomplete call adds only its known partial subtotal, if any, to
+        # the value, so the note says "incomplete" rather than claiming its spend.
+        incomplete_note = f" + {incomplete_tool_calls} incomplete" if incomplete_tool_calls else ""
+        lines.append(
+            "Recorded explicit-tool Jev cost (provider-reported): "
+            f"{_format_cost_value(rc['explicit_tool_jev_cost'])} "
+            f"({costed_tool_calls} calls costed{incomplete_note})"
+        )
+    if rc.get("uncosted_explicit_tool_calls") is None:
+        tool_uncosted_clause = "explicit Jev tools"
+    elif rc.get("uncosted_explicit_tool_calls_status") == "partial":
+        tool_uncosted_clause = f"{rc['uncosted_explicit_tool_calls']} uncosted explicit Jev tool calls (partial)"
+    else:
+        tool_uncosted_clause = f"{rc['uncosted_explicit_tool_calls']} uncosted explicit Jev tool calls"
     if rc["uncosted_effort_jev_calls"] is None:
         if sources["effort"]["state"] == "unavailable":
             lines.append(
-                "Not costed here: adaptive-effort Jev calls (effort history unavailable) "
-                "and explicit Jev tools. Recorded spend only."
+                f"Not costed here: adaptive-effort Jev calls (effort history unavailable) "
+                f"and {tool_uncosted_clause}. Recorded spend only."
             )
         else:
             lines.append(
-                "Not costed here: adaptive-effort Jev calls (effort history partial, unknown count) "
-                "and explicit Jev tools. Recorded spend only."
+                f"Not costed here: adaptive-effort Jev calls (effort history partial, unknown count) "
+                f"and {tool_uncosted_clause}. Recorded spend only."
             )
     elif rc.get("uncosted_effort_jev_calls_status") == "partial":
         lines.append(
             f"Not costed here: {rc['uncosted_effort_jev_calls']} adaptive-effort Jev calls (partial) "
-            "and explicit Jev tools. Recorded spend only."
+            f"and {tool_uncosted_clause}. Recorded spend only."
         )
     else:
         lines.append(
             f"Not costed here: {rc['uncosted_effort_jev_calls']} adaptive-effort Jev calls "
-            "and explicit Jev tools. Recorded spend only."
+            f"and {tool_uncosted_clause}. Recorded spend only."
         )
     lines.append(report["coverage"])
     return "\n".join(lines)

@@ -52,8 +52,7 @@ it needs no model calls, service credentials, or additional GitHub App.
 CodeRabbit's path instructions in `.coderabbit.yaml` focus reviews on native
 plugin compatibility, authorization and redaction boundaries, offline regression
 tests, CI coverage, and honest evaluation claims. Keep this guidance aligned with
-the contracts above and `SECURITY.md`. Sourcery's pull-request review controls
-remain in its dashboard; its legacy YAML does not configure those controls.
+the contracts above and `SECURITY.md`.
 
 ## Pull requests
 

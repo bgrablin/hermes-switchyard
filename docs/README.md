@@ -47,4 +47,5 @@ Find the right page for what you want to do. Pages near the top are for everyone
 | [Release process](RELEASE.md) | How a release candidate archive is built and verified |
 | [Changelog](../CHANGELOG.md) | What changed in each version |
 | [Security](../SECURITY.md) | How to report a vulnerability |
+| [Threat model](../THREAT-MODEL.md) | Trust boundaries, threat surfaces, mitigations, and residual risks |
 | [Third-party references](../THIRD_PARTY.md) | Upstream guidance this plugin follows |

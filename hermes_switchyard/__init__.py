@@ -9,12 +9,13 @@ import hashlib
 import os
 import re
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from . import receipt_history, receipt_state, schemas
+from . import receipt_history, receipt_state, schemas, tool_history
 from .automatic import _config_float, build_pre_llm_call_hook, discover_mandatory_skills
 from .client import (
     DEFAULT_AUTOMATIC_ROUTING_DEADLINE_SECONDS,
@@ -140,6 +141,27 @@ def _active_host_context_engine() -> str | None:
         if isinstance(engine, str) and engine.strip():
             return engine.strip()
     return "compressor"
+
+
+def _cwd_shadow_warning(*, cwd: Path | None = None, installed_root: Path | None = None) -> str | None:
+    """Warn when ``./hermes-switchyard`` in the current directory shadows a different plugin root."""
+    try:
+        base = (cwd if cwd is not None else Path.cwd()).resolve()
+        shadow = base / "hermes-switchyard"
+        if not (shadow / "plugin.yaml").is_file():
+            return None
+        active = (
+            installed_root if installed_root is not None else Path(__file__).resolve().parent.parent
+        ).resolve()
+        if shadow.resolve() == active:
+            return None
+    except OSError:
+        return None
+    return (
+        "Current directory contains a separate ./hermes-switchyard plugin folder; "
+        "commands like 'hermes plugins doctor hermes-switchyard' may inspect it "
+        "instead of the installed plugin."
+    )
 
 
 def _status_with_retained_history(
@@ -1154,6 +1176,8 @@ def _cli_handler(args):
         except Exception:  # noqa: BLE001 -- keep the rest of local status available
             legacy_warnings = ["Legacy artifact scan unavailable (local check failed)."]
         payload["legacy_warnings"] = legacy_warnings
+        cwd_shadow = _cwd_shadow_warning()
+        payload["cwd_shadow_warning"] = cwd_shadow
         browser_diagnostic = None
         if getattr(args, "browser", False) is True:
             # Opt-in: launches one headless browser on about:blank, checks its
@@ -1204,6 +1228,8 @@ def _cli_handler(args):
                 print(line)
         for line in legacy_warnings:
             print(line)
+        if cwd_shadow:
+            print(f"Warning: {cwd_shadow}")
         return exit_code
     if command == "cleanup":
         try:
@@ -1316,6 +1342,7 @@ def _cli_handler(args):
         stats = receipt_history.routing_stats(since=since)
         stats["reasoning_effort"] = effort_stats(since=since)
         stats["field_projection"] = projection_stats(since=since)
+        stats["explicit_tools"] = tool_history.tool_stats(since=since)
         indent = None if getattr(args, "json_output", False) else 2
         print(json.dumps(stats, ensure_ascii=False, sort_keys=True, indent=indent, allow_nan=False))
         return 0
@@ -2314,13 +2341,59 @@ def register(ctx):
 
 
 
+    def _recorded_provider(parsed: Any, *, allow_secret_lookup: bool) -> str:
+        if isinstance(parsed, dict) and parsed.get("provider") in PROVIDERS:
+            return str(parsed["provider"])
+        configured_provider = ctx_get_config(ctx, "jev_provider", default="auto")
+        configured_endpoint = ctx_get_config(ctx, "api_endpoint", default=DEFAULT_ENDPOINT)
+        if configured_endpoint == TYPESAFE_ENDPOINT:
+            return "typesafe"
+        if configured_provider in PROVIDERS:
+            return str(configured_provider)
+        if allow_secret_lookup:
+            return effective_provider() or "unknown"
+        return "unknown"
+
     def register_tool(name, schema, handler, check_fn):
-        _REGISTERED_HANDLERS[name] = handler
+        @functools.wraps(handler)
+        def recorded_handler(args, **kwargs):
+            started = time.monotonic()
+            raw_output = handler(args, **kwargs)
+            try:
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                parsed = json.loads(raw_output) if isinstance(raw_output, str) else None
+                ok = isinstance(parsed, dict) and "error" not in parsed
+                req_count, latency_ms, cost, total_tokens, cost_incomplete = (
+                    tool_history.extract_usage_metrics(
+                        parsed, fallback_latency_ms=elapsed_ms
+                    )
+                )
+                # A local denial never resolves the provider through a secret
+                # lookup; a call that may have reached a provider does.
+                record = tool_history.build_tool_record(
+                    tool_name=name,
+                    provider=_recorded_provider(
+                        parsed, allow_secret_lookup=bool(ok or req_count > 0 or cost_incomplete)
+                    ),
+                    status="ok" if ok else "error",
+                    request_count=req_count,
+                    latency_ms=latency_ms,
+                    cost=cost,
+                    cost_incomplete=cost_incomplete,
+                    total_tokens=total_tokens,
+                )
+                if record is not None:
+                    tool_history.append_tool_record(record)
+            except Exception:  # noqa: BLE001 -- local telemetry must never break a tool call
+                pass
+            return raw_output
+
+        _REGISTERED_HANDLERS[name] = recorded_handler
         ctx.register_tool(
             name=name,
             toolset=TOOL_TOOLSETS[name],
             schema=schema,
-            handler=handler,
+            handler=recorded_handler,
             check_fn=check_fn,
             emoji="⚡",
         )

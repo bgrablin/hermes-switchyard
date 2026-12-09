@@ -67,6 +67,7 @@ class WowCommandTests(unittest.TestCase):
             "below_cap_turns": (0, 0), "light_turn_bypasses": (0, 0),
             "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 0), "median_latency_ms": (None, 0),
+            "explicit_tool_median_latency_ms": (None, 0),
             "hosted_failures": (0, 0), "hosted_abstentions": (0, 0),
         })
         self.assertIn("retained", report["coverage"])
@@ -176,6 +177,7 @@ class WowCommandTests(unittest.TestCase):
             "below_cap_turns": (None, 0), "light_turn_bypasses": (0, 0),
             "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 0), "median_latency_ms": (None, 0),
+            "explicit_tool_median_latency_ms": (None, 0),
             "hosted_failures": (0, 0), "hosted_abstentions": (0, 0),
         })
 
@@ -206,7 +208,8 @@ class WowCommandTests(unittest.TestCase):
             "light_turn_bypasses": (0, 500),
             "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (None, 500),
-            "median_latency_ms": (None, 0), "hosted_failures": (0, 500),
+            "median_latency_ms": (None, 0), "explicit_tool_median_latency_ms": (None, 0),
+            "hosted_failures": (0, 500),
             "hosted_abstentions": (0, 500),
         })
         self.assertIn("retained", report["coverage"])
@@ -339,13 +342,15 @@ class WowCommandTests(unittest.TestCase):
                                                         "first_recorded_at": "2026-09-22T17:00:00Z",
                                                         "last_recorded_at": "2026-09-29T17:00:00Z",
                                                         "truncated": False},
-                                             "projection": {"state": "unavailable"}})
+                                             "projection": {"state": "unavailable"},
+                                             "tools": {"state": "unavailable"}})
         self.assert_metric_pairs(report, {
             "observed_turns": (2, 2), "skills_selected": (1, 2), "skills_loaded": (1, 2),
             "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (2, 2), "light_turn_bypasses": (1, 2),
             "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 4), "median_latency_ms": (None, 0),
+            "explicit_tool_median_latency_ms": (None, 0),
             "hosted_failures": (0, 2), "hosted_abstentions": (0, 2),
         })
 
@@ -369,6 +374,7 @@ class WowCommandTests(unittest.TestCase):
             "below_cap_turns": (0, 0), "light_turn_bypasses": (0, 1),
             "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 1), "median_latency_ms": (None, 0),
+            "explicit_tool_median_latency_ms": (None, 0),
             "hosted_failures": (0, 1), "hosted_abstentions": (0, 1),
         })
         self.assertIn("not all Hermes turns", report["coverage"])
@@ -453,6 +459,11 @@ class WowCommandTests(unittest.TestCase):
                 "uncosted_effort_jev_calls_status": "observed",
                 "effort_jev_cost": 0.0,
                 "costed_effort_jev_calls": 0,
+                "explicit_tool_jev_cost": None,
+                "costed_explicit_tool_calls": None,
+                "incomplete_explicit_tool_calls": None,
+                "uncosted_explicit_tool_calls": None,
+                "uncosted_explicit_tool_calls_status": "unknown",
                 "scope": "automatic_skill_routing_receipts",
                 "unit": "provider_reported",
             },
@@ -534,6 +545,11 @@ class WowCommandTests(unittest.TestCase):
                 "uncosted_effort_jev_calls_status": "observed",
                 "effort_jev_cost": None,
                 "costed_effort_jev_calls": 0,
+                "explicit_tool_jev_cost": None,
+                "costed_explicit_tool_calls": None,
+                "incomplete_explicit_tool_calls": None,
+                "uncosted_explicit_tool_calls": None,
+                "uncosted_explicit_tool_calls_status": "unknown",
                 "scope": "automatic_skill_routing_receipts",
                 "unit": "provider_reported",
             },
@@ -881,10 +897,146 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["projection_hits"], {"count": 1, "n": 2, "status": "observed"})
         self.assertEqual(report["metrics"]["projection_omitted_bytes"], {"count": 4200, "n": 2, "status": "observed"})
         text = wow.format_text(report)
-        self.assertIn("Sources: routing available; effort available; projection available", text)
+        self.assertIn("Sources: routing available; effort available; projection available; tools unavailable", text)
         self.assertIn("Staged skill hits: 2 (n=3, 7d, observed)", text)
         self.assertIn("Field projection hits: 1 (n=2, 7d, observed)", text)
         self.assertIn("Field projection bytes omitted: 4200 (n=2, 7d, observed)", text)
+        self.assert_cost_lines_have_no_unmeasured_claims(text)
+
+    def test_wow_reports_explicit_tool_jev_cost_and_uncosted_counts(self):
+        from hermes_switchyard import tool_history
+
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "receipt-history.jsonl").write_text("", encoding="utf-8")
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        for rec in (
+            tool_history.build_tool_record(
+                tool_name="jev_assess", provider="openrouter", status="ok",
+                request_count=1, latency_ms=198.0, cost=0.000017, total_tokens=112, now=clock,
+            ),
+            tool_history.build_tool_record(
+                tool_name="jev_skill_select", provider="openrouter", status="ok",
+                request_count=1, latency_ms=169.0, cost=0.000026, total_tokens=140, now=clock,
+            ),
+            tool_history.build_tool_record(
+                tool_name="jev_model_route", provider="typesafe", status="ok",
+                request_count=1, latency_ms=150.0, cost=None, total_tokens=90, now=clock,
+            ),
+        ):
+            self.assertTrue(tool_history.append_tool_record(rec, data_dir=self.data))
+
+        report = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(report["sources"]["tools"]["state"], "available")
+        self.assertEqual(
+            report["metrics"]["explicit_tool_median_latency_ms"],
+            {"value": 169.0, "n": 3, "status": "observed"},
+        )
+        rc = report["recorded_cost"]
+        self.assertAlmostEqual(rc["explicit_tool_jev_cost"], 0.000043, places=9)
+        self.assertEqual(rc["costed_explicit_tool_calls"], 2)
+        self.assertEqual(rc["incomplete_explicit_tool_calls"], 0)
+        self.assertEqual(rc["uncosted_explicit_tool_calls"], 1)
+        self.assertEqual(rc["uncosted_explicit_tool_calls_status"], "observed")
+        text = wow.format_text(report)
+        self.assertIn("Explicit-tool Jev latency p50 (one-call samples, ms): 169.0 (n=3, 7d, observed)", text)
+        self.assertIn("Recorded explicit-tool Jev cost (provider-reported): 0.000043 (2 calls costed)", text)
+        self.assertIn("1 uncosted explicit Jev tool calls", text)
+        self.assert_cost_lines_have_no_unmeasured_claims(text)
+
+        # Partial-accounting error records preserve known spend and flag incomplete calls separately.
+        self.assertTrue(
+            tool_history.append_tool_record(
+                tool_history.build_tool_record(
+                    tool_name="jev_skill_select_many",
+                    provider="openrouter",
+                    status="error",
+                    request_count=2,
+                    latency_ms=260.0,
+                    cost=0.00004,
+                    cost_incomplete=True,
+                    total_tokens=200,
+                    now=clock,
+                ),
+                data_dir=self.data,
+            )
+        )
+        report_partial = wow.build_report(days=7, data_dir=self.data, now=clock)
+        rc2 = report_partial["recorded_cost"]
+        self.assertAlmostEqual(rc2["explicit_tool_jev_cost"], 0.000083, places=9)
+        self.assertEqual(rc2["costed_explicit_tool_calls"], 2)
+        self.assertEqual(rc2["incomplete_explicit_tool_calls"], 1)
+        self.assertEqual(rc2["uncosted_explicit_tool_calls"], 2)
+        self.assertEqual(rc2["uncosted_explicit_tool_calls_status"], "partial")
+        text2 = wow.format_text(report_partial)
+        self.assertIn("(2 calls costed + 1 incomplete)", text2)
+        self.assert_cost_lines_have_no_unmeasured_claims(text2)
+
+        # A failed first request has no known subtotal; it is still an incomplete call.
+        self.assertTrue(
+            tool_history.append_tool_record(
+                tool_history.build_tool_record(
+                    tool_name="jev_assess",
+                    provider="openrouter",
+                    status="error",
+                    request_count=0,
+                    latency_ms=40.0,
+                    cost=None,
+                    cost_incomplete=True,
+                    now=clock,
+                ),
+                data_dir=self.data,
+            )
+        )
+        report_unknown = wow.build_report(days=7, data_dir=self.data, now=clock)
+        rc3 = report_unknown["recorded_cost"]
+        self.assertAlmostEqual(rc3["explicit_tool_jev_cost"], 0.000083, places=9)
+        self.assertEqual(rc3["costed_explicit_tool_calls"], 2)
+        self.assertEqual(rc3["incomplete_explicit_tool_calls"], 2)
+        self.assertEqual(rc3["uncosted_explicit_tool_calls"], 3)
+        self.assertEqual(rc3["uncosted_explicit_tool_calls_status"], "partial")
+        ledger = tool_history.tool_stats(data_dir=self.data, now=clock)
+        self.assertEqual(ledger["costed_calls"], rc3["costed_explicit_tool_calls"])
+        self.assertEqual(ledger["incomplete_cost_calls"], rc3["incomplete_explicit_tool_calls"])
+        self.assertEqual(ledger["uncosted_calls"], rc3["uncosted_explicit_tool_calls"])
+        self.assertAlmostEqual(ledger["total_cost"], rc3["explicit_tool_jev_cost"], places=9)
+        text3 = wow.format_text(report_unknown)
+        self.assertIn(
+            "Recorded explicit-tool Jev cost (provider-reported): 0.000083 (2 calls costed + 2 incomplete)",
+            text3,
+        )
+        self.assertIn("3 uncosted explicit Jev tool calls (partial)", text3)
+        self.assert_cost_lines_have_no_unmeasured_claims(text3)
+
+    def test_wow_unknown_cost_explicit_tool_calls_alone_show_no_recorded_tool_cost(self):
+        from hermes_switchyard import tool_history
+
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "receipt-history.jsonl").write_text("", encoding="utf-8")
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        self.assertTrue(
+            tool_history.append_tool_record(
+                tool_history.build_tool_record(
+                    tool_name="jev_model_route_approved",
+                    provider="typesafe",
+                    status="ok",
+                    request_count=0,
+                    latency_ms=25.0,
+                    cost=None,
+                    cost_incomplete=True,
+                    now=clock,
+                ),
+                data_dir=self.data,
+            )
+        )
+        rc = wow.build_report(days=7, data_dir=self.data, now=clock)["recorded_cost"]
+        self.assertIsNone(rc["explicit_tool_jev_cost"])
+        self.assertEqual(rc["costed_explicit_tool_calls"], 0)
+        self.assertEqual(rc["incomplete_explicit_tool_calls"], 1)
+        self.assertEqual(rc["uncosted_explicit_tool_calls"], 1)
+        self.assertEqual(rc["uncosted_explicit_tool_calls_status"], "partial")
+        text = wow.format_text(wow.build_report(days=7, data_dir=self.data, now=clock))
+        self.assertNotIn("Recorded explicit-tool Jev cost", text)
+        self.assertIn("1 uncosted explicit Jev tool calls (partial)", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)
 
 
