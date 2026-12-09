@@ -117,10 +117,9 @@ SCHEMAS: dict[str, tuple[tuple[str, ...], bool, dict[str, tuple[str, tuple[str, 
 TAIL_SNIPPET_KEEP_TOP = 4
 TAIL_SNIPPET_MAX_CHARS = 280
 _TAIL_DEDUP_MIN_LINE_CHARS = 40
-_UNTRUSTED_ENVELOPE_RE = re.compile(
-    r"\A(<untrusted_tool_result\b[^>]*>\r?\n(?:.*?\r?\n)?\r?\n?)([\{\[].*[\}\]])(\r?\n?</untrusted_tool_result>\s*)\Z",
-    re.DOTALL,
-)
+_UNTRUSTED_OPEN_PREFIX = "<untrusted_tool_result"
+_UNTRUSTED_CLOSE_TAG = "</untrusted_tool_result>"
+_UNTRUSTED_MAX_OPEN_TAG = 512
 _ALL_GROUP_IDS = frozenset(gid for _, _, groups in SCHEMAS.values() for gid in groups)
 
 _SEARCH_EXACT_TOOLS = frozenset({"web_search", "search_web", "web_extract"})
@@ -305,14 +304,50 @@ def _project(record: dict[str, Any], drop: frozenset[str]) -> dict[str, Any]:
 
 
 def _unwrap_tool_envelope(result: str) -> tuple[str, str, str]:
-    """Separate an optional Hermes ``<untrusted_tool_result>`` wrapper around JSON."""
+    """Separate an optional Hermes ``<untrusted_tool_result>`` wrapper around JSON in O(n) time."""
     stripped = result.lstrip()
     if stripped.startswith(("{", "[")):
         return "", result, ""
-    match = _UNTRUSTED_ENVELOPE_RE.match(result)
-    if match is not None:
-        return match.group(1), match.group(2), match.group(3)
-    return "", result, ""
+    if not result.startswith(_UNTRUSTED_OPEN_PREFIX):
+        return "", result, ""
+    after_name = result[len(_UNTRUSTED_OPEN_PREFIX) : len(_UNTRUSTED_OPEN_PREFIX) + 1]
+    if after_name not in (">", " ", "\t"):
+        return "", result, ""
+    tag_end = result.find(">", len(_UNTRUSTED_OPEN_PREFIX), _UNTRUSTED_MAX_OPEN_TAG)
+    if tag_end < 0:
+        return "", result, ""
+    stripped_right = result.rstrip()
+    if not stripped_right.endswith(_UNTRUSTED_CLOSE_TAG):
+        return "", result, ""
+    close_idx = len(stripped_right) - len(_UNTRUSTED_CLOSE_TAG)
+    if close_idx <= tag_end + 1:
+        return "", result, ""
+    pos = tag_end + 1
+    if result.startswith("\r\n", pos):
+        pos += 2
+    elif result.startswith("\n", pos):
+        pos += 1
+    else:
+        return "", result, ""
+    if pos < close_idx and result[pos] not in "{[":
+        nl = result.find("\n", pos, close_idx)
+        if nl < 0:
+            return "", result, ""
+        pos = nl + 1
+        if result.startswith("\r\n", pos):
+            pos += 2
+        elif result.startswith("\n", pos):
+            pos += 1
+    if pos >= close_idx or result[pos] not in "{[":
+        return "", result, ""
+    body_end = close_idx
+    if body_end >= pos + 2 and result[body_end - 2 : body_end] == "\r\n":
+        body_end -= 2
+    elif body_end >= pos + 1 and result[body_end - 1] == "\n":
+        body_end -= 1
+    if body_end <= pos or result[body_end - 1] not in "}]":
+        return "", result, ""
+    return result[:pos], result[pos:body_end], result[body_end:]
 
 
 def _trim_snippet_text(text: str, seen_lines: set[str], max_chars: int = TAIL_SNIPPET_MAX_CHARS) -> str:
@@ -586,18 +621,28 @@ class PredictiveProjector:
     def _seen(self, scope: tuple[str, ...], turn_key: str, call_hash: str, *, record: bool = False) -> bool:
         """Whether this exact call was projected this turn or the turn before; optionally record it."""
         with self._lock:
-            turn, current, previous = self._projected.get(scope, (turn_key, {}, {}))
-            if turn != turn_key:
-                turn, current, previous = turn_key, {}, current
+            existing = self._projected.get(scope)
+            if existing is None:
+                turn, current, previous = turn_key, {}, {}
+                aged = False
+            else:
+                turn, current, previous = existing
+                aged = turn != turn_key
+                if aged:
+                    turn, current, previous = turn_key, {}, current
             seen = call_hash in current or call_hash in previous
             if record:
                 current[call_hash] = None
                 while len(current) > MAX_REPEAT_KEYS:
                     del current[next(iter(current))]
-                self._projected[scope] = (turn, current, previous)
-                self._projected.move_to_end(scope)
-                while len(self._projected) > 128:
-                    self._projected.popitem(last=False)
+            if record or aged:
+                if current or previous:
+                    self._projected[scope] = (turn, current, previous)
+                    self._projected.move_to_end(scope)
+                    while len(self._projected) > 128:
+                        self._projected.popitem(last=False)
+                else:
+                    self._projected.pop(scope, None)
             return seen
 
     def transform_tool_result(self, tool_name: Any = "", args: Any = None, result: Any = None,
@@ -977,10 +1022,11 @@ def validate_projection_record(record: Any) -> bool:
     tool_value = record.get("tool_name")
     if type(tool_value) is not str or not _SAFE_TOOL_NAME_RE.fullmatch(tool_value):
         return False
-    if record.get("schema_version") not in SCHEMAS:
+    schema_version = record.get("schema_version")
+    if type(schema_version) is not str or schema_version not in SCHEMAS:
         return False
     outcome = record.get("outcome")
-    if outcome not in PROJECTION_OUTCOMES:
+    if type(outcome) is not str or outcome not in PROJECTION_OUTCOMES:
         return False
     raw_bytes = record.get("raw_bytes")
     saved_bytes = record.get("saved_bytes")

@@ -415,6 +415,30 @@ class ProjectorTests(unittest.TestCase):
         self.assertIsNotNone(out3)
         self.assertEqual(len(self.client.calls), 2)
 
+    def test_repeat_bypass_ages_out_after_bypassed_next_turn(self):
+        """A bypassed repeat on turn 2 advances turn aging so turn 3 projects again."""
+        raw, args = _issues(), {"repo": SECRET_ARG}
+        t1 = {"session_id": "s-age", "task_id": "uuid-1"}
+        t2 = {"session_id": "s-age", "task_id": "uuid-2"}
+        t3 = {"session_id": "s-age", "task_id": "uuid-3"}
+        for ctx, turn, call_id, expected_projected in (
+            (t1, "turn-1", "c1", True),
+            (t2, "turn-2", "c2", False),
+            (t3, "turn-3", "c3", True),
+        ):
+            self.projector.capture_intent(user_message="Which open issues mention login?", **ctx)
+            self.projector.on_tool_start(tool_name="mcp_github_list_issues", args=args, turn_id=turn,
+                                         tool_call_id=call_id, **ctx)
+            self._settle()
+            out = self.projector.transform_tool_result(
+                tool_name="mcp_github_list_issues", args=args, result=raw, turn_id=turn,
+                tool_call_id=call_id, status="ok", **ctx,
+            )
+            if expected_projected:
+                self.assertIsNotNone(out, turn)
+            else:
+                self.assertIsNone(out, turn)
+
     def test_max_intent_chars_4000_accepts_medium_long_prompt_and_tracks_over_limit(self):
         medium = "Which open issues mention login? " + ("details " * 320)  # ~2,593 chars (< 4,000)
         self.assertGreater(len(medium), 1600)
@@ -487,6 +511,14 @@ class ProjectorTests(unittest.TestCase):
         parsed = json.loads(body)
         self.assertEqual(parsed[pp.ANNOTATION]["omitted_groups"], ["snippets_and_content"])
         self.assertEqual(Path(parsed[pp.ANNOTATION]["archive_path"]).read_text(encoding="utf-8"), wrapped)
+
+        # Adversarial non-JSON lines starting with "[" inside an untrusted tag must fail fast in O(n).
+        import time
+
+        adversarial = '<untrusted_tool_result source="web_search">\n' + ("[non-json line\n" * 15_000) + "</untrusted_tool_result>"
+        start = time.perf_counter()
+        self.assertEqual(pp._unwrap_tool_envelope(adversarial), ("", adversarial, ""))
+        self.assertLess(time.perf_counter() - start, 0.5)
 
     def test_projection_history_stats_symlink_safety_and_cli_status(self):
         import argparse
@@ -593,6 +625,25 @@ class ProjectorTests(unittest.TestCase):
                 session_id="s1", turn_id="t9",
             )
             self.assertTrue(pp.append_projection_record(rec_next, data_dir=cap_dir, max_bytes=max_bytes))
+
+        # Unhashable schema_version / outcome in retained history must be skipped without crashing readers.
+        bad_dir = self.tmp / "unhashable"
+        bad_dir.mkdir()
+        valid_rec = pp.build_projection_record(
+            tool_name="web_search", schema_version="search_results_v1", outcome="projected",
+            raw_bytes=6000, saved_bytes=1200, omitted_groups=["tail_snippets"],
+        )
+        bad_schema = dict(valid_rec, schema_version=[])
+        bad_outcome = dict(valid_rec, outcome={})
+        self.assertFalse(pp.validate_projection_record(bad_schema))
+        self.assertFalse(pp.validate_projection_record(bad_outcome))
+        (bad_dir / pp.PROJECTION_HISTORY_FILENAME).write_text(
+            "\n".join(json.dumps(item) for item in (bad_schema, bad_outcome, valid_rec)) + "\n",
+            encoding="utf-8",
+        )
+        reloaded = pp.read_projection_history(data_dir=bad_dir)
+        self.assertEqual(len(reloaded), 1)
+        self.assertEqual(reloaded[0]["outcome"], "projected")
 
 
 if __name__ == "__main__":
