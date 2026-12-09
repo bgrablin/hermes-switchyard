@@ -205,3 +205,47 @@ class CohortRoutingTests(unittest.TestCase):
                 with patch.object(routing, "host_attr", return_value=base):
                     self.assertIs(routing.register_cohort_router(ctx, self.router), False)
                 self.assertEqual(ctx.mock_calls, [])
+
+    def test_default_route_filters_metadata_and_concurrent_batches_stay_isolated(self):
+        self.assertEqual(
+            routing._default_route({"backend": routing.NAME, "backends": {}, "model": "m", "service_tier": "fast"}),
+            {"model": "m"},
+        )
+        self.assertEqual(
+            routing._default_route({"profile": "p", "label": "P", "model": "ignored", "service_tier": "fast"}),
+            {"profile": "p", "label": "P"},
+        )
+        args = {"tasks": self.tasks}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            entered, release = __import__("threading").Event(), __import__("threading").Event()
+
+            def first(received):
+                entered.set()
+                self.assertTrue(release.wait(timeout=5))
+                return pool.submit(self.resolve, received).result(timeout=5)
+
+            f1 = pool.submit(self.router.tool_execution, "delegate_task", args, first)
+            self.assertTrue(entered.wait(timeout=5))
+            self.assertEqual(self.router.tool_execution("delegate_task", args, self.resolve),
+                             [FAST_ROUTE, FAST_ROUTE, DEEP_ROUTE])
+            release.set()
+            self.assertEqual(f1.result(timeout=5), [FAST_ROUTE, FAST_ROUTE, DEEP_ROUTE])
+
+        # Aborted spawn purges unconsumed pending attribution; TTL expires stale entries.
+        abort_args = {"tasks": [{"goal": "Aborted goal A"}, {"goal": "Aborted goal B"}]}
+        self.client.decide.return_value = answers(self.easy, self.hard)
+
+        def abort(received):
+            self.resolve(received)
+            raise RuntimeError("aborted")
+
+        with self.assertRaises(RuntimeError):
+            self.router.tool_execution("delegate_task", abort_args, abort)
+        self.router.on_subagent_start("stale", "Aborted goal A")
+        self.router.on_subagent_stop("stale", "failed", 9_000)
+        self.assertEqual(self.router.status()["observations"], 0)
+        self.router.tool_execution("delegate_task", abort_args, self.resolve)
+        self.clock.return_value = 50.0
+        self.router.on_subagent_start("expired", "Aborted goal A")
+        self.router.on_subagent_stop("expired", "failed", 9_000)
+        self.assertEqual(self.router.status()["observations"], 0)
