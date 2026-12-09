@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -307,6 +308,20 @@ def _clean_text(text: str) -> bool:
     return _effort_scan_reason(text) is None and redact_for_jev(text) == (text, None)
 
 
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate ``proc`` and (on POSIX) its isolated process group."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def _run_bounded(
     argv: tuple[str, ...],
     *,
@@ -320,6 +335,7 @@ def _run_bounded(
         cwd=cwd,
         env=env,
         shell=False,
+        start_new_session=(os.name == "posix"),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
@@ -337,10 +353,7 @@ def _run_bounded(
                 total += len(chunk)
                 if total > MAX_OUTPUT_BYTES:
                     overflow = True
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                    _kill_process_tree(proc)
                     return
                 chunks.append(chunk)
         finally:
@@ -354,12 +367,13 @@ def _run_bounded(
     try:
         returncode = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _kill_process_tree(proc)
         proc.wait()
         reader.join(timeout=1.0)
         return None
     reader.join(timeout=1.0)
     if overflow or reader.is_alive():
+        _kill_process_tree(proc)
         return None
     text = b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     return returncode, text[:MAX_OUTPUT_CHARS]
@@ -644,6 +658,19 @@ class SpeculativeVerifier:
             return None
         with self._lock:
             if session in self._shell_tainted:
+                return None
+            # Fast path: skip walking/hashing workspace files unless an unexpired matching entry exists.
+            now = time.monotonic()
+            has_fresh = any(
+                cmd == recipe.command and expires > now and gen == self._cmd_gen
+                for (cmd, _), (expires, gen, _, _) in self._cache.items()
+            )
+            if not has_fresh:
+                stale = any(
+                    cmd == recipe.command and expires > now
+                    for (cmd, _), (expires, _, _, _) in self._cache.items()
+                )
+                self._counts["stale_misses" if stale else "cache_misses"] += 1
                 return None
         identity = _workspace_digest(self._root, recipe, *_execution_env(recipe))
         if not self.enabled():

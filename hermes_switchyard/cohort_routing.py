@@ -391,6 +391,8 @@ class CohortRouter:
         client = None
         try:
             client = self.client_factory()
+            if not self.enabled():
+                return None
             with request_budget_scope(client, max_requests=1, deadline_seconds=self.deadline_seconds):
                 response = client.decide(state, questions, public_or_sanitized_data_ack=True)
             answers = response.get("answers")
@@ -451,7 +453,12 @@ class CohortRouter:
             key, task_difficulty = active
             # Store the route's base latency: the optimizer scales it by (0.5 + difficulty) per task.
             latency = seconds / 1000.0 / (0.5 + task_difficulty)
-            failed = float(child_status != "completed")
+            exit_reason = _kwargs.get("exit_reason")
+            failed = float(
+                child_status != "completed"
+                or exit_reason in {"max_iterations", "truncated", "invalid_output", "timeout"}
+                or _kwargs.get("truncated") is True
+            )
             seen = self._observed.get(key)
             if seen is None:
                 self._observed[key] = [latency, failed, 1]

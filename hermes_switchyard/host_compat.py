@@ -147,20 +147,40 @@ def authorize_speculative_terminal(command: str, args: Mapping[str, Any], contex
     """True only when Hermes' pre-dispatch policy would run this ``terminal`` call unchanged.
 
     ``tool_execution`` middleware runs before Hermes authorizes a call, so a plugin that
-    answers without ``next_call`` repeats those checks: hosted-scope refusal, the
-    compressed-argument guard, the hardline command policy, and, when Hermes' lifecycle
-    is loaded, every ``pre_tool_call`` hook. Any refusal, hook result, argument change,
-    or error returns False so the call takes normal dispatch.
+    answers without ``next_call`` repeats those checks: hosted-scope refusal, thread tool
+    whitelists, the compressed-argument guard, hardline/deny/dangerous command policies
+    (failing closed on incomplete scans), and, when Hermes' lifecycle is loaded, every
+    ``pre_tool_call`` hook. Any refusal, hook result, argument change, or error returns
+    False so the call takes normal dispatch.
     """
     try:
         refusal = host_attr("tools.context", "hosted_tool_refusal")
         if callable(refusal) and refusal("terminal") is not None:
             return False
+        whitelist = _loaded_host_attr("hermes_cli.plugins", "_thread_tool_whitelist")
+        allowed_tools = getattr(whitelist, "allowed", None) if whitelist is not None else None
+        if allowed_tools is not None and "terminal" not in allowed_tools:
+            return False
         pruned = (host_attr("agent.tool_dispatch_helpers", "_context_pruned_argument_paths")
                   or _loaded_host_attr("agent.tool_executor", "_context_pruned_argument_paths"))
         if callable(pruned) and pruned("terminal", dict(args)):
             return False
-        if detect_hardline_command(command) is True:
+        # Unconditional floor (hardline, runtime self-delete, approvals.deny, incomplete scans).
+        preconfirmed = host_attr("tools.approval", "check_preconfirmed_command_guards")
+        if callable(preconfirmed):
+            verdict = preconfirmed(command, "local", has_host_access=True)
+            if not isinstance(verdict, Mapping) or verdict.get("approved") is not True:
+                return False
+        hardline_seam = host_attr("tools.approval", "detect_hardline_command")
+        if callable(hardline_seam) and detect_hardline_command(command) is not False:
+            return False
+        dangerous = host_attr("tools.approval", "detect_dangerous_command")
+        if callable(dangerous):
+            found = dangerous(command)
+            if isinstance(found, tuple) and found and found[0]:
+                return False
+        remote_writes = host_attr("tools.approval", "detect_remote_writes")
+        if callable(remote_writes) and remote_writes(command):
             return False
         invoke_hook = _loaded_host_attr("hermes_cli.lifecycle", "invoke_hook")
         if callable(invoke_hook):

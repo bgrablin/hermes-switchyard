@@ -499,6 +499,23 @@ class VerificationTests(unittest.TestCase):
                 self.assertEqual(self.terminal(verifier), "native", value)
         with mock.patch.object(spec.host_compat, "detect_hardline_command", return_value=True):
             self.assertEqual(self.terminal(verifier), "native")
+        # Incomplete hardline scan (None), approvals.deny, dangerous commands, and thread tool whitelists fail closed.
+        real_attr = spec.host_compat.host_attr
+        with mock.patch.object(spec.host_compat, "host_attr",
+                               side_effect=lambda m, a: (lambda _cmd: (False, "")) if (m, a) == ("tools.approval", "detect_hardline_command") else real_attr(m, a)), \
+                mock.patch.object(spec.host_compat, "detect_hardline_command", return_value=None):
+            self.assertEqual(self.terminal(verifier), "native")
+        with mock.patch.object(spec.host_compat, "host_attr",
+                               side_effect=lambda m, a: (lambda _cmd, _env, **_kw: {"approved": False}) if (m, a) == ("tools.approval", "check_preconfirmed_command_guards") else real_attr(m, a)):
+            self.assertEqual(self.terminal(verifier), "native")
+        with mock.patch.object(spec.host_compat, "host_attr",
+                               side_effect=lambda m, a: (lambda _cmd: (True, "danger", "desc")) if (m, a) == ("tools.approval", "detect_dangerous_command") else real_attr(m, a)):
+            self.assertEqual(self.terminal(verifier), "native")
+        fake_plugins = type(
+            "FakePlugins", (), {"_thread_tool_whitelist": type("WL", (), {"allowed": {"read_file"}})()}
+        )()
+        with mock.patch.dict(sys.modules, {"hermes_cli.plugins": fake_plugins}):
+            self.assertEqual(self.terminal(verifier), "native")
 
     def test_spec_hit_redacts_secrets_via_finalizer(self):
         secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -516,8 +533,9 @@ class VerificationTests(unittest.TestCase):
         kwargs = finalizer.call_args.kwargs
         self.assertEqual((kwargs["command"], kwargs["env_type"], kwargs["command_cwd"], kwargs["session_id"]),
                          (COMMAND, "local", str(self.root), "s-fin"))
-        # The real Hermes finalizer (when installed) or the plugin fallback both redact the token.
-        self.assertNotIn(secret, self.terminal(verifier))
+        # When Hermes' real finalizer is installed, it redacts the token end-to-end.
+        if callable(spec.host_compat.host_attr("tools.terminal_tool_result", "finalize_foreground_result")):
+            self.assertNotIn(secret, self.terminal(verifier))
         with mock.patch.object(spec.host_compat, "host_attr", return_value=None), \
                 mock.patch.object(spec, "redact_for_jev", side_effect=lambda text: (text.replace(secret, "***"), None)):
             fallback = json.loads(self.terminal(verifier))

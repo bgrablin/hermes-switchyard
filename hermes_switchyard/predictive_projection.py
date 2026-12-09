@@ -35,7 +35,7 @@ from .egress_redaction import redact_for_jev
 from .output_pruning import OutputCompactionGuard, _preserve_request, _unique_object
 from .reasoning_effort_adapter import _clean_user_text, _effort_scan_reason
 
-MAX_INTENT_CHARS = 800
+MAX_INTENT_CHARS = 1_600
 MAX_SCANNED_CHARS = 16_000
 MAX_RESULT_BYTES = 4_000_000
 MIN_SAVED_BYTES = 512
@@ -313,8 +313,9 @@ class PredictiveProjector:
                     and not _preserve_request(user_message) and _effort_scan_reason(raw_text) is None):
                 redacted, reason = redact_for_jev(raw_text)
                 if redacted is not None and reason is None:
-                    text = " ".join(redacted.split())[:MAX_INTENT_CHARS]
-                    if text:
+                    text = " ".join(redacted.split())
+                    # Do not authorize omissions when a long prompt would lose trailing requirements.
+                    if text and len(text) <= MAX_INTENT_CHARS:
                         intent = (text, hashlib.sha256(text.encode("utf-8")).hexdigest()[:16])
         except Exception:  # noqa: BLE001 -- an unreadable turn is simply ineligible
             intent = None

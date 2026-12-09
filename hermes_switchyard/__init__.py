@@ -1728,6 +1728,12 @@ def register(ctx):
             projector = PredictiveProjector(client, enabled=lambda: setting_bool("predictive_field_projection", False) and setting_bool("public_or_sanitized_data_ack", True))
             ctx.register_hook("pre_llm_call", projector.capture_intent)
             ctx.register_hook("on_tool_start", projector.on_tool_start)
+            on_unload = getattr(ctx, "on_unload", None)
+            if callable(on_unload):
+                try:
+                    on_unload(projector.service.shutdown)
+                except Exception:  # noqa: BLE001 -- unload callback is optional
+                    pass
         _RUNTIME_STATUS["predictive_field_projection"] = projector.status() if projector else {"enabled": False}
         if pruning or stuck or projector:
             def transform_result(**kwargs):
