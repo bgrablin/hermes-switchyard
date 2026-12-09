@@ -59,6 +59,7 @@ class PluginManifestSchemaTests(unittest.TestCase):
                 "post_llm_call",
                 "post_tool_call",
                 "post_api_request",
+                "on_tool_start",
             ],
         )
         self.assertEqual(manifest["provides_middleware"], ["llm_request"])

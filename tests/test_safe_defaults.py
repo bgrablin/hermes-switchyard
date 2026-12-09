@@ -91,6 +91,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         self.assertNotIn(PRELOADED_SKILLS_SECTION, context.prompt_sections)
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["reasoning_effort_adapter"]["enabled"], False)
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["defer_tool_schemas"]["registered"], False)
+        self.assertEqual(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"], {"enabled": False})
         tool = context.tools["jev_computer_use"]
         self.assertEqual(tool["toolset"], PLUGIN_TOOLSET)
         self.assertEqual(TOOL_TOOLSETS["jev_computer_use"], PLUGIN_TOOLSET)
@@ -126,6 +127,14 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         context = _register({"defer_switchyard_tool_schemas": True})
         self.assertEqual(context.middleware, ["llm_request"])
 
+    def test_predictive_projection_opt_in_registers_its_hooks(self):
+        context = _register({"predictive_field_projection": True})
+        self.assertEqual(context.hooks, ["pre_llm_call", "on_tool_start", "transform_tool_result"])
+        self.assertEqual(context.middleware, [])
+        self.assertIs(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"]["enabled"], True)
+        refused = _register({"predictive_field_projection": True, "public_or_sanitized_data_ack": False})
+        self.assertEqual(refused.hooks, [])
+
     def test_skill_routing_opt_in_registers_its_hooks(self):
         context = _register({"automatic_skill_recommendation": True})
         self.assertIn("pre_llm_call", context.hooks)
@@ -152,6 +161,7 @@ class DefaultValueTests(unittest.TestCase):
             "automatic_skill_max_preloaded_skills": "1",
             "computer_use_enabled": "false",
             "defer_switchyard_tool_schemas": "false",
+            "predictive_field_projection": "false",
         }
         for key, value in expected.items():
             with self.subTest(setting=key):

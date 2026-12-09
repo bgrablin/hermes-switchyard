@@ -1,0 +1,352 @@
+"""Opt-in projection of bulky optional fields in structured read-only tool results.
+
+While an eligible read tool runs, one background Jev Choice batch decides which
+optional field groups the current request can do without under each result
+condition. Only the redacted request intent and the schema's group descriptions
+are sent; tool arguments and tool results never leave the host. When the result
+arrives, a decision that is already finished is applied locally. Every record is
+kept, identity and status keys are never removed, and the original result is
+archived in a private local file. Anything unusual returns the result unchanged.
+"""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import json
+import os
+import re
+import secrets
+import threading
+from collections import OrderedDict
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from . import receipt_state
+from .async_decisions import AsyncDecisionService
+from .client import request_budget_scope
+from .egress_redaction import redact_for_jev
+from .output_pruning import _preserve_request, _unique_object
+from .reasoning_effort_adapter import _effort_scan_reason
+
+MAX_INTENT_CHARS = 800
+MAX_SCANNED_CHARS = 16_000
+MAX_RESULT_BYTES = 4_000_000
+MIN_SAVED_BYTES = 512
+MAX_ARTIFACTS = 32
+ARTIFACT_DIR = "projected-artifacts"
+OUTCOMES = ("complete", "partial", "warning")
+ANNOTATION = "_switchyard_projection"
+
+MANDATORY_KEYS = frozenset({
+    "id", "number", "key", "url", "html_url", "path", "name", "title", "state", "status",
+    "error", "errors", "warning", "warnings", "total", "total_count", "count", "has_more",
+    "truncated", "next_cursor", "next_page", "page", "page_info",
+})
+
+# version -> (record containers, whether a top-level number+title dict is one record, groups)
+SCHEMAS: dict[str, tuple[tuple[str, ...], bool, dict[str, tuple[str, tuple[str, ...]]]]] = {
+    "github_items_v1": (("items", "issues", "pull_requests"), True, {
+        "body": ("Issue or pull request description text", ("body", "body_text", "body_html")),
+        "comments": ("Comment threads and timeline events", ("comments", "review_comments", "timeline")),
+        "diff": ("Patches, diff hunks, and changed-file lists", ("patch", "diff", "diff_hunk", "files")),
+        "reactions_and_meta": ("Reactions, node ids, and API link fields", (
+            "reactions", "performed_via_github_app", "node_id", "timeline_url", "events_url",
+            "comments_url", "repository_url")),
+        "labels_and_milestones": ("Labels and milestone objects", ("labels", "milestone")),
+        "people_details": ("Author, assignee, and reviewer objects", ("user", "assignees", "requested_reviewers")),
+    }),
+    "search_results_v1": (("results", "hits", "entries", "records"), False, {
+        "snippets_and_content": ("Page or document content and snippets", (
+            "content", "raw_content", "body", "text", "markdown", "html")),
+        "metadata": ("Raw metadata, headers, debug, and facet data", (
+            "metadata", "headers", "raw", "debug", "trace", "facets")),
+        "links_and_media": ("Images, thumbnails, favicons, links, and citations", (
+            "images", "thumbnails", "favicons", "links", "citations")),
+        "timestamps_and_scores": ("Timestamps, relevance scores, and highlights", (
+            "created_at", "updated_at", "published_at", "score", "highlights")),
+    }),
+}
+
+_DENIED_TOOLS = frozenset({
+    "terminal", "execute_code", "write_file", "patch", "read_file", "skill_view", "delegate_task",
+})
+_MUTATION_WORDS = frozenset({
+    "create", "update", "delete", "remove", "write", "edit", "patch", "merge", "push", "post", "send",
+    "comment", "close", "reopen", "add", "set", "run", "exec", "execute", "apply", "approve", "assign",
+    "lock", "unlock", "fork", "upload", "move", "rename", "dispatch", "cancel", "submit", "star", "react",
+})
+_READ_WORDS = frozenset({"list", "get", "search", "view", "read", "fetch", "query", "find", "lookup"})
+_SPLIT = re.compile(r"[^a-z0-9]+")
+
+
+def schema_for_tool(tool_name: Any) -> str | None:
+    """Pick a schema version from an explicit read-only tool name, or None."""
+    if not isinstance(tool_name, str) or not tool_name or len(tool_name) > 128:
+        return None
+    name = tool_name.lower()
+    words = set(_SPLIT.split(name)) - {""}
+    if name in _DENIED_TOOLS or words & _MUTATION_WORDS or not words & _READ_WORDS:
+        return None
+    if words & {"github", "gh"}:
+        return "github_items_v1"
+    if name.startswith("mcp") or words & {"web", "search"}:
+        return "search_results_v1"
+    return None
+
+
+def _questions(version: str) -> dict[str, dict[str, Any]]:
+    return {
+        f"{outcome}_{gid}": {
+            "type": "choice",
+            "instructions": (
+                "Given state.intent and state.field_groups, assume the tool result condition is "
+                f"{outcome}. Must field group {gid!r} be retained to answer the task accurately?"
+            ),
+            "criteria": {
+                "retain": "The task may need this field group",
+                "omit": "This group is immaterial under the stated condition",
+                "uncertain": "Available information does not justify omission",
+            },
+        }
+        for outcome in OUTCOMES
+        for gid in SCHEMAS[version][2]
+    }
+
+
+QUESTIONS = {version: _questions(version) for version in SCHEMAS}
+
+
+def parse_policy(answers: Any, version: str, threshold: float) -> dict[str, list[str]]:
+    """Omit a group only on an ``omit`` choice at or above ``threshold``."""
+    policy: dict[str, list[str]] = {outcome: [] for outcome in OUTCOMES}
+    if not isinstance(answers, dict):
+        return policy
+    for outcome in OUTCOMES:
+        for gid in SCHEMAS[version][2]:
+            answer = answers.get(f"{outcome}_{gid}")
+            if not isinstance(answer, dict) or answer.get("choice") != "omit":
+                continue
+            probabilities = answer.get("probabilities")
+            probability = probabilities.get("omit", 0.0) if isinstance(probabilities, dict) else 0.0
+            if type(probability) in (int, float) and probability >= threshold:
+                policy[outcome].append(gid)
+    return policy
+
+
+def _records(data: Any, version: str) -> tuple[str | None, list[dict[str, Any]]] | None:
+    """Return (container key or None, records) when ``data`` matches the schema."""
+    containers, single, _ = SCHEMAS[version]
+    if isinstance(data, list):
+        container, records = None, data
+    elif isinstance(data, dict):
+        found = [key for key in containers if isinstance(data.get(key), list)]
+        if len(found) == 1:
+            container, records = found[0], data[found[0]]
+        elif not found and single and "number" in data and "title" in data:
+            return "", [data]
+        else:
+            return None
+    else:
+        return None
+    if not records or not all(isinstance(record, dict) for record in records):
+        return None
+    if version == "github_items_v1" and not all("number" in r and "title" in r for r in records):
+        return None
+    return container, records
+
+
+def detect_outcome(data: Any) -> str:
+    if not isinstance(data, dict):
+        return "complete"
+    if data.get("warnings") or data.get("warning"):
+        return "warning"
+    if any(data.get(key) for key in ("truncated", "has_more", "next_cursor", "incomplete")):
+        return "partial"
+    return "complete"
+
+
+def _project(record: dict[str, Any], drop: frozenset[str]) -> dict[str, Any]:
+    return {key: value for key, value in record.items() if key in MANDATORY_KEYS or key not in drop}
+
+
+class PredictiveProjector:
+    """Hook handlers sharing bounded per-turn intent and the async decision pool."""
+
+    def __init__(
+        self,
+        client_factory: Callable[[], Any],
+        *,
+        enabled: Callable[[], bool] = lambda: True,
+        service: AsyncDecisionService | None = None,
+        omit_threshold: float = 0.85,
+        min_bytes: int = 4096,
+        deadline_seconds: float = 8.0,
+        data_dir: Callable[[], Any] | None = None,
+    ) -> None:
+        self.client_factory = client_factory
+        self.enabled = enabled
+        self.service = service or AsyncDecisionService()
+        self.omit_threshold = omit_threshold
+        self.min_bytes = min_bytes
+        self.deadline_seconds = deadline_seconds
+        self.data_dir = data_dir
+        self._lock = threading.Lock()
+        self._intents: OrderedDict[tuple[str, str], tuple[str, str] | None] = OrderedDict()
+
+    @staticmethod
+    def _scope(session_id: Any, task_id: Any) -> tuple[str, str] | None:
+        parts = (session_id or "", task_id or "")
+        if not all(isinstance(part, str) and len(part) <= 256 for part in parts) or not any(parts):
+            return None
+        return parts
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "hooks": ["pre_llm_call", "on_tool_start", "transform_tool_result"],
+            "schemas": sorted(SCHEMAS),
+            "omit_threshold": self.omit_threshold,
+            "min_bytes": self.min_bytes,
+        }
+
+    def capture_intent(self, session_id: Any = "", task_id: Any = None, user_message: Any = "", **_: Any) -> None:
+        scope = self._scope(session_id, task_id)
+        if scope is None:
+            return None
+        intent = None
+        try:
+            if (isinstance(user_message, str) and len(user_message) <= MAX_SCANNED_CHARS
+                    and not _preserve_request(user_message) and _effort_scan_reason(user_message) is None):
+                redacted, reason = redact_for_jev(user_message)
+                if redacted is not None and reason is None:
+                    text = " ".join(redacted.split())[:MAX_INTENT_CHARS]
+                    intent = (text, hashlib.sha256(text.encode("utf-8")).hexdigest()[:16])
+        except Exception:  # noqa: BLE001 -- an unreadable turn is simply ineligible
+            intent = None
+        with self._lock:
+            self._intents[scope] = intent
+            self._intents.move_to_end(scope)
+            while len(self._intents) > 128:
+                self._intents.popitem(last=False)
+        return None
+
+    def _intent(self, scope: tuple[str, str] | None) -> tuple[str, str] | None:
+        if scope is None:
+            return None
+        with self._lock:
+            return self._intents.get(scope)
+
+    def on_tool_start(self, tool_name: Any = "", args: Any = None, session_id: Any = "",
+                      task_id: Any = None, tool_call_id: Any = None, **_: Any) -> None:
+        try:
+            if not self.enabled() or not isinstance(tool_call_id, str) or not 0 < len(tool_call_id) <= 256:
+                return None
+            version = schema_for_tool(tool_name)
+            scope = self._scope(session_id, task_id)
+            intent = self._intent(scope)
+            if version is None or intent is None:
+                return None
+            state = {
+                "intent": intent[0],
+                "schema_version": version,
+                "field_groups": {gid: spec[0] for gid, spec in SCHEMAS[version][2].items()},
+            }
+            self.service.submit(
+                (*scope, tool_call_id),
+                functools.partial(self._decide, state, version),
+                metadata={"schema": version, "intent_hash": intent[1]},
+            )
+        except Exception:  # noqa: BLE001 -- an observer must never affect the tool
+            pass
+        return None
+
+    def _decide(self, state: dict[str, Any], version: str) -> dict[str, list[str]]:
+        client = self.client_factory()
+        try:
+            with request_budget_scope(client, max_requests=1, deadline_seconds=self.deadline_seconds):
+                response = client.decide(state, QUESTIONS[version], public_or_sanitized_data_ack=True)
+        finally:
+            client.close()
+        return parse_policy(response.get("answers"), version, self.omit_threshold)
+
+    def transform_tool_result(self, tool_name: Any = "", args: Any = None, result: Any = None,
+                              session_id: Any = "", task_id: Any = None, tool_call_id: Any = None,
+                              status: Any = None, error_type: Any = None, **_: Any) -> str | None:
+        try:
+            return self._transform(result, session_id, task_id, tool_call_id, status, error_type)
+        except Exception:  # noqa: BLE001 -- fail open to the stock result
+            return None
+
+    def _transform(self, result, session_id, task_id, tool_call_id, status, error_type) -> str | None:
+        if not self.enabled() or status == "error" or error_type or not isinstance(result, str):
+            return None
+        size = len(result.encode("utf-8"))
+        scope = self._scope(session_id, task_id)
+        if size < self.min_bytes or size > MAX_RESULT_BYTES or scope is None or not isinstance(tool_call_id, str):
+            return None
+        ready = self.service.pop_ready((*scope, tool_call_id))
+        intent = self._intent(scope)
+        if ready is None or intent is None:
+            return None
+        policy, metadata = ready
+        version = metadata.get("schema")
+        if metadata.get("intent_hash") != intent[1] or version not in SCHEMAS or not isinstance(policy, dict):
+            return None
+        data = json.loads(result, object_pairs_hook=_unique_object)
+        if isinstance(data, dict) and (data.get("error") or data.get("errors") or ANNOTATION in data):
+            return None
+        match = _records(data, version)
+        outcome = detect_outcome(data)
+        omitted = sorted(set(policy.get(outcome) or ()) & set(SCHEMAS[version][2]))
+        if match is None or not omitted:
+            return None
+        drop = frozenset(key for gid in omitted for key in SCHEMAS[version][2][gid][1])
+        container, records = match
+        projected_records = [_project(record, drop) for record in records]
+        if container is None:
+            projected: dict[str, Any] = {"items": projected_records}
+        elif container == "":
+            projected = dict(projected_records[0])
+        else:
+            projected = {**data, container: projected_records}
+        artifact_id = secrets.token_hex(12)
+        note = {"schema": version, "outcome": outcome, "omitted_groups": omitted,
+                "artifact_id": artifact_id, "saved_bytes": 0}
+        projected[ANNOTATION] = note
+        note["saved_bytes"] = size - len(json.dumps(projected, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
+        if note["saved_bytes"] < MIN_SAVED_BYTES or not self._archive(artifact_id, result):
+            return None
+        return text
+
+    def _archive(self, artifact_id: str, raw: str) -> bool:
+        """Write the original result to a private bounded directory; False on any failure."""
+        try:
+            base = (self.data_dir or receipt_state._plugin_data_dir)()
+            if base is None:
+                return False
+            directory = receipt_state._ensure_private_dir(Path(base) / ARTIFACT_DIR)
+            path = directory / f"{artifact_id}.json"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(path, flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                if os.name == "nt":
+                    receipt_state._apply_private_permissions(path)
+                else:
+                    os.fchmod(handle.fileno(), 0o600)
+                handle.write(raw)
+            entries = []
+            with os.scandir(directory) as scan:
+                for entry in scan:
+                    if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
+                        entries.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.path))
+            for _, stale in sorted(entries)[:-MAX_ARTIFACTS]:
+                try:
+                    os.unlink(stale)
+                except OSError:
+                    pass
+            return True
+        except Exception:  # noqa: BLE001 -- never project without an archived original
+            return False
