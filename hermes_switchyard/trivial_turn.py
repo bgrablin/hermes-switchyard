@@ -7,8 +7,8 @@ rule, so short task requests (``fix ci``) are not trivial.
 Light-turn predicates (greeting-class instructions and pure read-only cwd listings)
 skip hosted skill routing when a specialist skill cannot help. Open-ended explanations
 stay hosted — a fixed denylist cannot prove specialist irrelevance against a dynamic
-catalog. Adaptive effort still uses only ``is_trivial_turn`` / greeting-class for local
-bypass.
+catalog. Adaptive effort uses ``is_effort_trivial_turn`` for local bypass, which never
+treats a continuation or approval (``yes``, ``go ahead``) as trivial.
 """
 from __future__ import annotations
 
@@ -17,15 +17,24 @@ import re
 TRIVIAL_ACK_MAX_WORDS = 6
 TRIVIAL_SYMBOL_MAX_CHARS = 8
 TRIVIAL_WORD_RE = re.compile(r"[a-z0-9']+")
-TRIVIAL_ACK_WORDS = frozenset(
+# Greetings, thanks, and acknowledgements: skip skill routing and may lower effort.
+CONVERSATIONAL_TRIVIAL_WORDS = frozenset(
     """
     hi hello hey hiya yo morning afternoon evening night gm gn bye goodbye cheers
     thanks thank thx ty tysm you so very much appreciate appreciated
-    ok okay k kk yes yep yeah yup sure no nope nah fine right correct agreed
-    great cool nice perfect awesome good excellent lgtm got it sounds that's
-    go ahead continue proceed done again
+    ok okay k kk fine right correct
+    great cool nice perfect awesome good excellent got it that's
     """.split()
 )
+# Answers and approvals tied to the previous message: skip skill routing, but the
+# work they release depends on context Jev cannot see, so they never lower effort.
+CONTINUATION_WORDS = frozenset(
+    """
+    yes yep yeah yup sure no nope nah go ahead continue proceed done again
+    lgtm agreed sounds
+    """.split()
+)
+TRIVIAL_ACK_WORDS = CONVERSATIONAL_TRIVIAL_WORDS | CONTINUATION_WORDS
 
 # Receipt / hosted-skip reason for non-ack light turns that still need no skill routing.
 LIGHT_NO_SKILL_REASON = "light_no_skill"
@@ -132,18 +141,31 @@ _EXPLAIN_CONSEQUENTIAL_RE = re.compile(
 _LIGHT_TURN_MAX_CHARS = 700
 
 
-def is_trivial_turn(text: str) -> bool:
+def is_trivial_turn(text: str, *, allow_continuations: bool = True) -> bool:
     """True for a greeting, thanks, or acknowledgement with no task words.
 
     Only words from a closed acknowledgement list qualify, so a short request
     such as ``fix ci`` still goes to the hosted selector. Text with no word
-    characters (an emoji or ``?``) qualifies when it is very short.
+    characters (an emoji or ``?``) qualifies when it is very short. With
+    ``allow_continuations=False`` a continuation word (``yes``, ``go ahead``)
+    makes the text non-trivial.
     """
     stripped = text.strip()
     words = TRIVIAL_WORD_RE.findall(stripped.casefold())
     if not words:
         return 0 < len(stripped) <= TRIVIAL_SYMBOL_MAX_CHARS
-    return len(words) <= TRIVIAL_ACK_MAX_WORDS and all(word in TRIVIAL_ACK_WORDS for word in words)
+    allowed = TRIVIAL_ACK_WORDS if allow_continuations else CONVERSATIONAL_TRIVIAL_WORDS
+    return len(words) <= TRIVIAL_ACK_MAX_WORDS and all(word in allowed for word in words)
+
+
+def is_effort_trivial_turn(text: str) -> bool:
+    """True when adaptive effort may lower effort locally: never for a continuation."""
+    stripped = text.strip()
+    if not stripped or len(stripped) > _LIGHT_TURN_MAX_CHARS:
+        return False
+    if is_trivial_turn(stripped, allow_continuations=False):
+        return True
+    return _GREETING_ASK_RE.fullmatch(stripped) is not None
 
 
 def is_greeting_class_prompt(text: str) -> bool:

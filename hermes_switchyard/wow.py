@@ -9,8 +9,13 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from . import receipt_history
-from .reasoning_effort_adapter import EFFORT_MODES, HERMES_REASONING_EFFORTS, effort_history_path
+from . import receipt_history, receipt_state
+from .reasoning_effort_adapter import (
+    EFFORT_MODES,
+    HERMES_REASONING_EFFORTS,
+    effort_history_path,
+    is_effort_window_truncated,
+)
 
 SCHEMA_VERSION = 1
 COVERAGE = "Only retained plugin receipts; not all Hermes turns or Jev calls. No savings or outcomes measured."
@@ -19,10 +24,15 @@ _EFFORT_FIELDS = frozenset({
     "sent", "cap", "reason_code", "jev_called", "jev_latency_ms", "confidence",
     "stakes", "stuck",
 })
+# Accounting fields newer records may carry.
+_OPTIONAL_EFFORT_FIELDS = frozenset({
+    "jev_provider", "jev_usage", "jev_cost_usd", "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+})
 
 
 def _source_state(path: Path | None, *, max_records: int, max_bytes: int,
-                  retained: list[dict[str, Any]]) -> str:
+                  retained: list[dict[str, Any]], byte_watermark: int | None = None) -> str:
     """Classify a bounded history without treating skipped lines as an empty history."""
     if path is None:
         return "unavailable"
@@ -38,7 +48,8 @@ def _source_state(path: Path | None, *, max_records: int, max_bytes: int,
         return "unavailable"
     if (current.st_ino, current.st_size, current.st_mtime_ns) != (info.st_ino, info.st_size, info.st_mtime_ns):
         return "partial"
-    if (info.st_size >= max_bytes or len(retained) >= max_records
+    limit = max_bytes if byte_watermark is None else byte_watermark
+    if (info.st_size >= limit or len(retained) >= max_records
             or len(lines) != len(retained) or (info.st_size and not lines)):
         return "partial"
     return "available"
@@ -46,9 +57,16 @@ def _source_state(path: Path | None, *, max_records: int, max_bytes: int,
 
 def _valid_effort_record(record: dict[str, Any]) -> bool:
     """The existing reader checks timestamps; constrain fields used in aggregates."""
-    if (set(record) != _EFFORT_FIELDS or type(record.get("schema")) is not int
-            or record["schema"] != 1):
+    if (not _EFFORT_FIELDS <= set(record) <= _EFFORT_FIELDS | _OPTIONAL_EFFORT_FIELDS
+            or type(record.get("schema")) is not int or record["schema"] != 1):
         return False
+    if "jev_provider" in record and record["jev_provider"] not in {"openrouter", "typesafe"}:
+        return False
+    if "jev_usage" in record and not isinstance(record["jev_usage"], dict):
+        return False
+    for key in ("jev_cost_usd", "cache_read_input_tokens", "cache_creation_input_tokens"):
+        if key in record and receipt_state.finite_nonnegative(record[key], default=-1.0) < 0:
+            return False
     mode = record.get("mode")
     if mode is not None and (type(mode) is not str or mode not in EFFORT_MODES):
         return False
@@ -130,9 +148,26 @@ def _build_recorded_cost(
     if effort_status == "unavailable" or (effort_status == "partial" and not effort_records):
         uncosted_effort_jev_calls: int | None = None
         uncosted_effort_jev_calls_status = "unknown"
+        effort_costs: list[float] = []
     else:
-        uncosted_effort_jev_calls = sum(record.get("jev_called") is True for record in effort_records)
+        effort_costs = [
+            float(record["jev_cost_usd"]) for record in effort_records
+            if record.get("jev_called") is True and "jev_cost_usd" in record
+        ]
+        uncosted_effort_jev_calls = (
+            sum(record.get("jev_called") is True for record in effort_records) - len(effort_costs)
+        )
         uncosted_effort_jev_calls_status = "partial" if effort_status == "partial" else "observed"
+    if effort_costs:
+        effort_jev_cost: float | None = _sum_finite_costs(effort_costs)
+    elif effort_status == "available" and uncosted_effort_jev_calls == 0:
+        effort_jev_cost = 0.0
+    else:
+        effort_jev_cost = None
+    effort_fields = {
+        "effort_jev_cost": effort_jev_cost,
+        "costed_effort_jev_calls": len(effort_costs) if uncosted_effort_jev_calls is not None else None,
+    }
 
     if routing_status == "unavailable" or (routing_status == "partial" and routing_n == 0):
         return {
@@ -144,6 +179,7 @@ def _build_recorded_cost(
             "unknown_cost_turns": None,
             "uncosted_effort_jev_calls": uncosted_effort_jev_calls,
             "uncosted_effort_jev_calls_status": uncosted_effort_jev_calls_status,
+            **effort_fields,
             "scope": "automatic_skill_routing_receipts",
             "unit": "provider_reported",
         }
@@ -182,6 +218,7 @@ def _build_recorded_cost(
         "unknown_cost_turns": unknown_cost_turns,
         "uncosted_effort_jev_calls": uncosted_effort_jev_calls,
         "uncosted_effort_jev_calls_status": uncosted_effort_jev_calls_status,
+        **effort_fields,
         "scope": "automatic_skill_routing_receipts",
         "unit": "provider_reported",
     }
@@ -211,8 +248,19 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
     routing_status = _source_state(routing, max_records=receipt_history.DEFAULT_MAX_RECORDS,
                                    max_bytes=receipt_history.DEFAULT_MAX_BYTES, retained=routing_retained)
     from .reasoning_effort_adapter import EFFORT_HISTORY_MAX_BYTES, EFFORT_HISTORY_MAX_RECORDS
-    effort_status = _source_state(effort, max_records=EFFORT_HISTORY_MAX_RECORDS,
-                                  max_bytes=EFFORT_HISTORY_MAX_BYTES, retained=effort_retained)
+    effort_status = _source_state(
+        effort,
+        max_records=EFFORT_HISTORY_MAX_RECORDS,
+        max_bytes=EFFORT_HISTORY_MAX_BYTES,
+        retained=effort_retained,
+        byte_watermark=EFFORT_HISTORY_MAX_BYTES - EFFORT_HISTORY_MAX_BYTES // 8,
+    )
+    effort_file_size = None
+    if effort is not None and effort_status != "unavailable":
+        try:
+            effort_file_size = effort.lstat().st_size
+        except OSError:
+            effort_file_size = None
     if routing_status == "unavailable":
         routing_retained = []
     if effort_status == "unavailable":
@@ -246,6 +294,20 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
         for r in effort_records
     )
 
+    effort_stamps = sorted(r["recorded_at"] for r in effort_records)
+    effort_in_window_count = sum(
+        1 for r in effort_retained
+        if (stamp := receipt_history.parse_timestamp(r["recorded_at"])) is not None and stamp >= cutoff
+    )
+    effort_source = {
+        "state": effort_status,
+        "first_recorded_at": effort_stamps[0] if effort_stamps else None,
+        "last_recorded_at": effort_stamps[-1] if effort_stamps else None,
+        "truncated": is_effort_window_truncated(
+            len(effort_retained), effort_in_window_count, effort_file_size
+        ),
+    }
+
     latencies = [receipt["total_latency_ms"] for receipt in receipts
                  if receipt["hosted_attempted"] and receipt["request_count"] == 1
                  and receipt["total_latency_ms"] > 0]
@@ -263,7 +325,7 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
         "window": {"days": days, "from": receipt_history.format_timestamp(cutoff),
                    "to": receipt_history.format_timestamp(moment)},
         "coverage": COVERAGE,
-        "sources": {"routing": {"state": routing_status}, "effort": {"state": effort_status}},
+        "sources": {"routing": {"state": routing_status}, "effort": effort_source},
         "metrics": {
             "observed_turns": count(routing_n if routing_status != "unavailable" else None, routing_n, routing_status),
             "skills_selected": count(sum(bool(r["selected"]) for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
@@ -341,6 +403,11 @@ def format_text(report: dict[str, Any]) -> str:
             f"Recorded Jev cost (routing receipts only, provider-reported): {_format_cost_value(rc['value'])} "
             f"({rc['costed_hosted_turns']}/{rc['hosted_turns']} hosted turns costed; "
             f"n={rc['n']}, {days}d, {rc['status']})"
+        )
+    if rc.get("costed_effort_jev_calls"):
+        lines.append(
+            "Recorded adaptive-effort Jev cost (provider-reported): "
+            f"{_format_cost_value(rc['effort_jev_cost'])} ({rc['costed_effort_jev_calls']} calls costed)"
         )
     if rc["uncosted_effort_jev_calls"] is None:
         if sources["effort"]["state"] == "unavailable":

@@ -208,7 +208,7 @@ class OpenRouterModelAliasTests(unittest.TestCase):
                     self.assertIn(requested, valid)
                     self.assertTrue(valid.issubset(allowed))
 
-    def test_approval_client_admits_openrouter_jev_114_and_rejects_typesafe_slug(self):
+    def test_approval_client_routes_each_slug_to_its_provider_and_keeps_keys_apart(self):
         messages = [
             {
                 "role": "system",
@@ -216,10 +216,12 @@ class OpenRouterModelAliasTests(unittest.TestCase):
             },
             {"role": "user", "content": "<command>\npwd\n</command>"},
         ]
+        secrets = {"TYPESAFE_API_KEY": "ts-key", "OPENROUTER_API_KEY": "or-key"}
         approver = approval_review.ApprovalClient(
-            api_key="fixture-key", enabled=lambda: True
+            api_key="ts-key", enabled=lambda: True
         )
         with (
+            patch("agent.secret_scope.get_secret", side_effect=lambda name: secrets.get(name, "")),
             patch(
                 "hermes_switchyard.approval_review.DecisionClient",
                 wraps=client.DecisionClient,
@@ -234,15 +236,38 @@ class OpenRouterModelAliasTests(unittest.TestCase):
                 },
             ),
         ):
-            result = approver.create(messages=messages, model="typesafe/jev-1.14")
-        self.assertEqual(result.model, "typesafe/jev-1.14")
-        self.assertEqual(mock_client.call_args.kwargs["model"], "typesafe/jev-1.14")
-        self.assertEqual(
-            mock_client.call_args.kwargs["endpoint"], client.DEFAULT_ENDPOINT
-        )
-
-        with self.assertRaisesRegex(ValueError, "unsupported approval model"):
-            approver.create(messages=messages, model="jev-1.14")
+            for model, endpoint, key in (
+                ("typesafe/jev-1.14", client.DEFAULT_ENDPOINT, "or-key"),
+                ("jev-1.14", client.TYPESAFE_ENDPOINT, "ts-key"),
+                (None, client.TYPESAFE_ENDPOINT, "ts-key"),
+            ):
+                with self.subTest(model=model):
+                    result = approver.create(messages=messages, model=model)
+                    kwargs = mock_client.call_args.kwargs
+                    self.assertEqual((kwargs["endpoint"], kwargs["api_key"]), (endpoint, key))
+                    self.assertEqual(result.model, kwargs["model"])
+            del secrets["OPENROUTER_API_KEY"]
+            with self.assertRaisesRegex(ValueError, "no approval credential"):
+                approver.create(messages=messages, model="typesafe/jev-1.14")
+            with self.assertRaisesRegex(ValueError, "unsupported approval model"):
+                approver.create(messages=messages, model="other")
+            # Explicit base_url binds its api_key to that endpoint even when secret_scope is empty.
+            secrets.clear()
+            bound = approval_review.ApprovalClient(
+                api_key="ts-only", base_url=client.TYPESAFE_ENDPOINT, enabled=lambda: True
+            )
+            bound.create(messages=messages, model=None)
+            self.assertEqual(
+                (mock_client.call_args.kwargs["endpoint"], mock_client.call_args.kwargs["api_key"]),
+                (client.TYPESAFE_ENDPOINT, "ts-only"),
+            )
+            with self.assertRaisesRegex(ValueError, "no approval credential"):
+                bound.create(messages=messages, model="typesafe/jev-1.14")
+            unbound = approval_review.ApprovalClient(api_key="fixture-key", enabled=lambda: True)
+            with self.assertRaisesRegex(ValueError, "no approval credential"):
+                unbound.create(messages=messages, model="jev-1.14")
+        with self.assertRaisesRegex(ValueError, "unsupported approval endpoint"):
+            approval_review.ApprovalClient(base_url="https://example.invalid/v1")
 
     def test_constructor_error_lists_endpoint_and_allowed_without_echoing_input(self):
         secret_like = "sk-or-secret-value"

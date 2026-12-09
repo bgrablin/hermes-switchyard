@@ -185,11 +185,12 @@ The captured text lives only in memory for the current turn and is cleared when 
 - In `auto` mode, it asks Jev to choose among the levels at or below that cap for the provider.
 - With `adaptive_reasoning_effort_allow_raise` on and the latest tool call failed, it may offer one level higher.
 
-**Trivial turns stay local.** When your current message is a closed-list greeting, thanks, or acknowledgement, Switchyard sends the lowest allowed level with no Jev call and no network (`local_trivial`).
+**Trivial turns stay local.** When your current message is a closed-list greeting, thanks, or pure conversational acknowledgement, Switchyard sends the lowest allowed level with no Jev call and no network (`local_trivial`).
 
 - Examples: `hi`, `thanks`, `ok thanks!`, `👍`.
+- **Short continuations and approvals stay non-trivial for effort:** replies such as `yes`, `no`, `sure`, `go ahead`, `continue`, `proceed`, `done`, `again`, `lgtm`, `agreed`, and `sounds good` still skip hosted skill routing (`trivial_turn`), but never lower reasoning effort locally because the work they authorize lives in prior turn context.
 - A greeting-only instruction also counts, such as `Reply with exactly one short greeting sentence. Do not use tools.`
-- Detection lives in `hermes_switchyard/trivial_turn.py`. Acknowledgements are at most 6 words from the list, or up to 8 characters with no letters or digits. Greeting prompts must ask for a greeting *as the reply* and name no second deliverable, so `Write a hello world program in Python.` is not trivial.
+- Detection lives in `hermes_switchyard/trivial_turn.py` (`is_effort_trivial_turn` uses `CONVERSATIONAL_TRIVIAL_WORDS` only). Acknowledgements are at most 6 words from the list, or up to 8 characters with no letters or digits. Greeting prompts must ask for a greeting *as the reply* and name no second deliverable, so `Write a hello world program in Python.` is not trivial.
 - A task word (`hi, delete the prod backups`, `thanks, now deploy`), a code block, a URL, or a file path makes the message non-trivial, and Jev decides.
 - The cap and pin rules still apply. After a tool call in the same turn, Switchyard asks Jev again.
 - Delegated tasks never use this shortcut, because they have no user message of their own.
@@ -267,13 +268,14 @@ Settings are read when the plugin loads. Start a new session, and restart the ga
 
 ## Records and statistics
 
-Every decision appends one record to `effort-history.jsonl` in the plugin data folder. The file keeps the last 2,000 records, up to 1 MiB. Each record holds:
+Every decision appends one record to `effort-history.jsonl` in the plugin data folder (O(1) append with periodic compaction after 250 slack records or approaching the 2 MiB byte cap, trimming back to the last 2,000 records). Each record holds:
 
 - session and turn ID, model, and mode
 - requested level, sent level, and cap
 - reason code
 - whether Jev was called, plus its latency, confidence, and stakes score
 - the stuck flag
+- optional accounting fields when available: `jev_provider` (`openrouter` or `typesafe`), `jev_usage`, `jev_cost_usd`, and main-model `cache_read_input_tokens` / `cache_creation_input_tokens`
 
 No message text is stored.
 
@@ -282,8 +284,8 @@ No message text is stored.
 - levels requested and sent
 - how often effort was lowered, unchanged, or raised
 - reasons
-- Jev calls per request
-- Jev latency p50/p95
+- Jev calls per request, latency p50/p95, and recorded Jev cost (`jev_calls_costed`, `jev_cost_usd_total`, `cost_total_known`)
+- retained window coverage (`first_recorded_at`, `last_recorded_at`, `truncated`)
 
 To find the level actually sent, use `/switchyard effort status`, `/switchyard effort summary`, these records, or a request dump. The status bar shows your cap, not the per-turn level.
 

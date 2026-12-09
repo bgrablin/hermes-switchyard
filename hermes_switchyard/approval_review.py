@@ -32,10 +32,13 @@ from types import SimpleNamespace
 from typing import Any
 
 from .client import (
+    ALLOWED_ENDPOINTS,
+    CREDENTIAL_ENV_VARS,
     DEFAULT_ENDPOINT,
-    EXPECTED_MODEL,
-    OPENROUTER_MODELS,
+    DEFAULT_MODELS,
+    TYPESAFE_ENDPOINT,
     DecisionClient,
+    endpoint_for_model,
     request_budget_scope,
 )
 from .egress_redaction import redact_for_jev
@@ -1763,6 +1766,20 @@ def pre_tool_gate(*, tool_name="", args=None, **_):
     return None
 
 
+def _secret(endpoint):
+    from agent.secret_scope import get_secret
+
+    return str(get_secret(CREDENTIAL_ENV_VARS[endpoint]) or "").strip()
+
+
+def _auto_endpoint():
+    """TypeSafe when its key exists, else OpenRouter, as the main Jev route resolves."""
+    try:
+        return TYPESAFE_ENDPOINT if _secret(TYPESAFE_ENDPOINT) else DEFAULT_ENDPOINT
+    except Exception:  # noqa: BLE001 -- no secret store keeps the OpenRouter default
+        return DEFAULT_ENDPOINT
+
+
 def _approval_timeout(value):
     if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
         raise ValueError("invalid approval timeout")
@@ -1776,9 +1793,9 @@ class ApprovalClient:
     def __init__(
         self, *, api_key="", base_url="", timeout=0.8, enabled=lambda: False, **_
     ):
-        if base_url and base_url.rstrip("/") != DEFAULT_ENDPOINT:
+        if base_url and base_url.rstrip("/") not in ALLOWED_ENDPOINTS:
             raise ValueError("unsupported approval endpoint")
-        self.api_key, self.base_url = api_key, DEFAULT_ENDPOINT
+        self.api_key, self.base_url = api_key, base_url.rstrip("/") if base_url else ""
         self.enabled = enabled
         self.timeout = _approval_timeout(0.8 if timeout is None else timeout)
         self.is_closed = False
@@ -1787,19 +1804,37 @@ class ApprovalClient:
     def close(self):
         self.is_closed = True
 
+    def _route(self, model):
+        """Return ``(endpoint, model, credential)``; the Jev model slug names the provider.
+
+        A key never goes to the other provider's endpoint.
+        """
+        model = model or DEFAULT_MODELS[self.base_url or _auto_endpoint()]
+        endpoint = endpoint_for_model(model)
+        if endpoint is None:
+            raise ValueError("unsupported approval model")
+        try:
+            own = _secret(endpoint)
+            other = _secret(TYPESAFE_ENDPOINT if endpoint == DEFAULT_ENDPOINT else DEFAULT_ENDPOINT)
+        except Exception:  # noqa: BLE001 -- secret store unavailable
+            own = other = ""
+        if not own and self.api_key and (
+            self.api_key == other or self.base_url != endpoint
+        ):
+            raise ValueError("no approval credential for this Jev provider")
+        return endpoint, model, own or self.api_key
+
     def create(
         self,
         *,
         messages=None,
-        model=EXPECTED_MODEL,
+        model=None,
         stream=False,
         timeout=None,
         **_,
     ):
         if self.enabled() is not True:
             raise ValueError("smart approval provider disabled")
-        if model not in OPENROUTER_MODELS:
-            raise ValueError("unsupported approval model")
         if (
             stream
             or self.is_closed
@@ -1826,10 +1861,8 @@ class ApprovalClient:
         command = untrusted.split("<command>\n", 1)[1].split("\n</command>", 1)[0]
         policy = trusted.split(POLICY_MARKER, 1)[1] if POLICY_MARKER in trusted else ""
         deadline = self.timeout if timeout is None else _approval_timeout(timeout)
-        credential = self.api_key
-        client = DecisionClient(
-            api_key=credential, endpoint=DEFAULT_ENDPOINT, model=model
-        )
+        endpoint, model, credential = self._route(model)
+        client = DecisionClient(api_key=credential, endpoint=endpoint, model=model)
         try:
             row = review_command(
                 command,
@@ -1885,16 +1918,20 @@ def register_approval_provider(enabled):
 
     class Profile(ProviderProfile):
         def create_client(self, **kwargs):
+            # Hermes passes the first populated env_var; _route() resolves the exact
+            # per-endpoint secret from agent.secret_scope so keys never cross endpoints.
+            kwargs.pop("api_key", None)
             return ApprovalClient(enabled=enabled, **kwargs)
 
+    endpoint = _auto_endpoint()
     register_provider(
         Profile(
             name=PROVIDER,
             display_name="Switchyard smart approvals",
             description="Typed Jev command review only",
-            env_vars=("OPENROUTER_API_KEY",),
-            base_url=DEFAULT_ENDPOINT,
-            fallback_models=(EXPECTED_MODEL,),
+            env_vars=(CREDENTIAL_ENV_VARS[TYPESAFE_ENDPOINT], CREDENTIAL_ENV_VARS[DEFAULT_ENDPOINT]),
+            base_url=endpoint,
+            fallback_models=(DEFAULT_MODELS[endpoint],),
             supports_health_check=False,
             supports_model_listing=False,
             supports_vision=False,

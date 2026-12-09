@@ -65,6 +65,40 @@ def usage(controller, request_id, *, reasoning=0, output=0, turn="t1", session=S
     )
 
 
+class DeferredRecordTests(unittest.TestCase):
+    def test_record_waits_for_request_usage_and_carries_jev_accounting(self):
+        from hermes_switchyard.client import TYPESAFE_ENDPOINT
+        from hermes_switchyard.reasoning_effort_adapter import build_effort_record
+
+        records = []
+        controller, jev, _ = make(record_decision=records.append)
+        controller.defer_records_for_usage = True
+        decide = jev.decide
+        jev.endpoint = TYPESAFE_ENDPOINT
+        jev.decide = lambda *args, **kwargs: {**decide(*args, **kwargs), "usage": {"cost": 0.00003, "total_tokens": 50}}
+        begin(controller, "refactor the parser module")
+        send_with_id(controller, "high", turn="t1", request_id="r1")
+        self.assertEqual(records, [])
+        controller.build_post_api_request_hook()(
+            api_request_id="r1", usage={"output_tokens": 5, "cache_read_tokens": 900, "cache_write_tokens": 40},
+        )
+        record = build_effort_record(records[0])
+        self.assertEqual((record["cache_read_input_tokens"], record["cache_creation_input_tokens"]), (900, 40))
+        self.assertEqual((record["jev_provider"], record["jev_cost_usd"]), ("typesafe", 0.00003))
+        self.assertEqual(record["jev_usage"], {"cost": 0.00003, "total_tokens": 50})
+        send_with_id(controller, "high", turn="t1", request_id="r2")
+        # A retry inside the same turn flushes the prior attempt immediately; post_llm_call flushes the turn.
+        send_with_id(controller, "high", turn="t1", request_id="r3")
+        self.assertEqual(len(records), 2)
+        self.assertIsNotNone(records[1].get("_recorded_at"))
+        controller.build_post_llm_call_hook()(session_id=SESSION, task_id=SESSION, turn_id="t1")
+        self.assertEqual(len(records), 3)
+        self.assertNotIn("cache_read_input_tokens", build_effort_record(records[1]))
+        # Off-turn requests (turn_id=None) write immediately instead of waiting for post_api_request.
+        send_with_id(controller, "high", turn=None, request_id="r4")
+        self.assertEqual(len(records), 4)
+
+
 class ShapeJev:
     """Fake Jev for metadata-only asks: decides from the closed-set request shape alone.
 

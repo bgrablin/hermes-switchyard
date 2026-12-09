@@ -85,13 +85,18 @@ approvals:
   mode: smart
 ```
 
-This route uses the existing `OPENROUTER_API_KEY` secret and fixed Decisions
-endpoint, and accepts any allowlisted OpenRouter Jev model (including
-`typesafe/jev-1.14` and `typesafe/jev-1.14-20261014` when configured in
-`auxiliary.approval.model`); checked-in approval measurements were collected
-only on `typesafe/jev-1.13-20260917`. The native per-request timeout is honored
-with a two-second cap; when omitted, the adapter uses its 0.8-second default. It
-accepts native smart-review envelopes only. It does not select the main
+This route supports both fixed Jev endpoints and accepts any allowlisted model
+for the matching provider: direct TypeSafe (`TYPESAFE_API_KEY`, `jev-latest`,
+`jev-1.13`, `jev-1.13.0`, `jev-1.14`, `jev-1.14.0`) and OpenRouter
+(`OPENROUTER_API_KEY`, `typesafe/jev-1.13`, `typesafe/jev-1.13-20260917`,
+`typesafe/jev-1.14`, `typesafe/jev-1.14-20261014`). The model slug in
+`auxiliary.approval.model` determines the provider (defaulting to TypeSafe
+`jev-latest` when `TYPESAFE_API_KEY` is present, else OpenRouter
+`typesafe/jev-1.13`), and credentials stay strictly isolated per provider (one
+provider's key is never sent to the other). Checked-in approval measurements
+were collected only on `typesafe/jev-1.13-20260917`. The native per-request
+timeout is honored with a two-second cap; when omitted, the adapter uses its
+0.8-second default. It accepts native smart-review envelopes only. It does not select the main
 conversation model, rewrite another provider, or execute the reviewed text.
 Known credential and irreversible-operation patterns escalate before any hosted
 request. Commands or operator policies that change under redaction, oversized

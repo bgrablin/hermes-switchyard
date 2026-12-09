@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import email.utils
+import hmac
 import http.client
 import inspect
 import json
 import logging
 import math
+import os
+import re
 import ssl
 import threading
 import time
@@ -65,11 +68,18 @@ OPENROUTER_MODELS = frozenset(_OPENROUTER_RESOLUTIONS)
 TYPESAFE_MODELS = frozenset(_TYPESAFE_RESOLUTIONS)
 ALLOWED_ENDPOINTS = frozenset({DEFAULT_ENDPOINT, TYPESAFE_ENDPOINT})
 ALLOWED_MODELS = OPENROUTER_MODELS | TYPESAFE_MODELS
+# Credential and default model for each fixed endpoint, shared by every Jev route.
+CREDENTIAL_ENV_VARS = MappingProxyType(
+    {TYPESAFE_ENDPOINT: "TYPESAFE_API_KEY", DEFAULT_ENDPOINT: "OPENROUTER_API_KEY"}
+)
 # Default OpenRouter alias, held at the frozen baseline measured by
 # evaluation/evaluate.py and docs/BENCHMARKS.md (not necessarily the newest
 # admitted model). Newer OpenRouter aliases such as typesafe/jev-1.14 are
 # opt-in through jev_model until a frozen comparison justifies moving it.
 EXPECTED_MODEL = "typesafe/jev-1.13"
+DEFAULT_MODELS = MappingProxyType(
+    {DEFAULT_ENDPOINT: EXPECTED_MODEL, TYPESAFE_ENDPOINT: "jev-latest"}
+)
 MAX_QUESTIONS_PER_REQUEST = 255
 MAX_REQUEST_BYTES = 96_000
 MAX_RESPONSE_BYTES = 1_048_576
@@ -82,10 +92,12 @@ DEFAULT_OPERATION_DEADLINE_SECONDS = 60.0
 # callback budget (~30s). Keep this comfortably below that host timeout and
 # separate from explicit decision / computer-use deadlines (60s).
 DEFAULT_AUTOMATIC_ROUTING_DEADLINE_SECONDS = 20.0
-# Conservatively replace a pooled connection after 60 s idle to avoid reusing
-# a socket that may have closed server-side. No live idle-close threshold has
-# been measured for this route (issue #92).
-MAX_CONNECTION_IDLE_SECONDS = 60.0
+# Replace a pooled connection after 300 s idle. A socket the server closed
+# sooner fails before any response byte and is replayed once on a new
+# connection (issue #92).
+MAX_CONNECTION_IDLE_SECONDS = 300.0
+# Idle keep-alive connections kept per route in the process-wide pool.
+MAX_IDLE_CONNECTIONS_PER_ROUTE = 4
 # Errors that mean the server closed a reused keep-alive connection before it
 # sent any response. RemoteDisconnected is a ConnectionResetError; it is listed
 # for clarity. Timeouts are not in this set and are never replayed.
@@ -156,6 +168,49 @@ class JevRequestError(RuntimeError):
     def __init__(self, message: str, *, detail: str) -> None:
         super().__init__(message)
         self.detail = detail if detail in HOSTED_ERROR_DETAILS else "unknown"
+
+
+def endpoint_for_model(model: Any) -> str | None:
+    """Return the fixed endpoint that admits ``model``; the alias sets are disjoint."""
+    for endpoint, resolutions in _RESOLUTIONS.items():
+        if type(model) is str and model in resolutions:
+            return endpoint
+    return None
+
+
+# HTTP 403 sub-codes, in match order. Provider error text is tokenized and matched
+# only against these closed words; it is never kept, logged, or written to a receipt.
+_HTTP_403_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_HTTP_403_RULES = (
+    ("http_403_moderation", frozenset({"moderation", "flagged"})),
+    (
+        "http_403_spend_limit",
+        frozenset({"limit", "credit", "credits", "spend", "budget", "quota", "funds", "balance"}),
+    ),
+    ("http_403_policy", frozenset({"policy", "terms", "region", "country", "blocked"})),
+    ("http_403_auth", frozenset({"auth", "authentication", "unauthorized", "key", "token", "account"})),
+    ("http_403_model_permission", frozenset({"model"})),
+)
+
+
+def _http_403_detail(envelope: Any) -> str:
+    """Classify a structured 403 error envelope into a closed-set sub-code."""
+    words: list[str] = []
+    for part in (envelope, envelope.get("error") if isinstance(envelope, dict) else None):
+        if not isinstance(part, dict):
+            continue
+        for key in ("code", "type", "message", "detail", "reason", "error"):
+            value = part.get(key)
+            if type(value) is str:
+                words.append(value[:256].casefold())
+        metadata = part.get("metadata")
+        if isinstance(metadata, dict):
+            words.extend(str(key)[:64].casefold() for key in metadata)
+    tokens = frozenset(_HTTP_403_TOKEN_RE.findall(" ".join(words)))
+    for code, needles in _HTTP_403_RULES:
+        if tokens & needles:
+            return code
+    return "http_403"
 
 
 def _http_status_detail(status: int) -> str:
@@ -371,6 +426,145 @@ def request_budget_scope(
     return scoped_operation()
 
 
+_SSL_LOCK = threading.Lock()
+_SSL_CONTEXT: tuple[tuple[Any, ...], ssl.SSLContext] | None = None
+_SSL_CONTEXT_TYPES = (
+    (ssl.SSLContext, ssl._SSLContext) if hasattr(ssl, "_SSLContext") else (ssl.SSLContext,)
+)
+_POOL_LOCK = threading.Lock()
+_POOL_CONNECTION_CLASS: Any = None
+_IDLE_CONNECTIONS: dict[tuple[Any, ...], list[tuple[Any, float]]] = {}
+_POOL_CREDENTIAL_SLOTS: list[str] = []
+_MAX_POOL_CREDENTIAL_SLOTS = 64
+
+
+def _credential_slot(api_key: str) -> int | None:
+    """Map an API key to a bounded process-local slot index without hashing or exposing it."""
+    with _POOL_LOCK:
+        for index, existing in enumerate(_POOL_CREDENTIAL_SLOTS):
+            if hmac.compare_digest(existing, api_key):
+                return index
+        if len(_POOL_CREDENTIAL_SLOTS) >= _MAX_POOL_CREDENTIAL_SLOTS:
+            return None
+        _POOL_CREDENTIAL_SLOTS.append(api_key)
+        return len(_POOL_CREDENTIAL_SLOTS) - 1
+
+
+def _is_verifying_ssl_context(value: Any) -> bool:
+    return (
+        isinstance(value, _SSL_CONTEXT_TYPES)
+        and getattr(value, "verify_mode", None) == ssl.CERT_REQUIRED
+        and getattr(value, "check_hostname", False) is True
+    )
+
+
+def _ssl_env_key() -> tuple[Any, ...]:
+    cert_file = os.environ.get("SSL_CERT_FILE", "")
+    cert_dir = os.environ.get("SSL_CERT_DIR", "")
+    cert_stat: tuple[int, int] | None = None
+    if cert_file:
+        try:
+            info = os.stat(cert_file)
+            cert_stat = (info.st_mtime_ns, info.st_size)
+        except OSError:
+            cert_stat = None
+    return (cert_file, cert_dir, cert_stat)
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """Build one verifying TLS context per CA-env key so new sockets do not reload CA stores.
+
+    Hermes' resolver keeps custom CA bundles and the OS trust store (truststore); without
+    it, or when it returns a non-verifying value, the platform default is used.
+    """
+    global _SSL_CONTEXT
+    env_key = _ssl_env_key()
+    with _SSL_LOCK:
+        if _SSL_CONTEXT is not None and _SSL_CONTEXT[0] == env_key:
+            return _SSL_CONTEXT[1]
+        context = None
+        try:
+            from agent.ssl_verify import resolve_httpx_verify
+
+            resolved = resolve_httpx_verify()
+            if _is_verifying_ssl_context(resolved):
+                context = resolved
+            elif isinstance(resolved, (str, os.PathLike)):
+                context = ssl.create_default_context(cafile=os.fspath(resolved))
+        except Exception:  # noqa: BLE001 -- fall back to the platform default
+            context = None
+        built = context or ssl.create_default_context()
+        _SSL_CONTEXT = (env_key, built)
+        return built
+
+
+def _close_quietly(connections: list[Any]) -> None:
+    for connection in connections:
+        try:
+            connection.close()
+        except Exception:  # noqa: BLE001 -- closing an idle socket never breaks a request
+            pass
+
+
+def _pool_checkout(key: tuple[Any, ...], max_idle_seconds: float) -> Any | None:
+    """Take a warm keep-alive connection for ``key``, reaping expired sockets across routes."""
+    global _POOL_CONNECTION_CLASS
+    stale: list[Any] = []
+    found = None
+    with _POOL_LOCK:
+        # A replaced connection class (a test double) never reuses older sockets.
+        if _POOL_CONNECTION_CLASS is not http.client.HTTPSConnection:
+            stale = [item for idle in _IDLE_CONNECTIONS.values() for item, _ in idle]
+            _IDLE_CONNECTIONS.clear()
+            _POOL_CONNECTION_CLASS = http.client.HTTPSConnection
+        now = time.monotonic()
+        # Reap expired idle sockets across all routes so inactive routes do not hold FDs.
+        empty_keys: list[tuple[Any, ...]] = []
+        for route_key, route_idle in _IDLE_CONNECTIONS.items():
+            limit = max_idle_seconds if route_key == key else MAX_CONNECTION_IDLE_SECONDS
+            fresh: list[tuple[Any, float]] = []
+            for conn, last_used in route_idle:
+                if now - last_used > limit:
+                    stale.append(conn)
+                else:
+                    fresh.append((conn, last_used))
+            if fresh:
+                _IDLE_CONNECTIONS[route_key] = fresh
+            else:
+                empty_keys.append(route_key)
+        for route_key in empty_keys:
+            _IDLE_CONNECTIONS.pop(route_key, None)
+        idle = _IDLE_CONNECTIONS.get(key)
+        if idle:
+            found = idle.pop()[0]
+            if not idle:
+                _IDLE_CONNECTIONS.pop(key, None)
+    _close_quietly(stale)
+    return found
+
+
+def _pool_checkin(key: tuple[Any, ...], connection: Any) -> None:
+    with _POOL_LOCK:
+        idle = _IDLE_CONNECTIONS.get(key, [])
+        if _POOL_CONNECTION_CLASS is http.client.HTTPSConnection and len(idle) < MAX_IDLE_CONNECTIONS_PER_ROUTE:
+            idle.append((connection, time.monotonic()))
+            _IDLE_CONNECTIONS[key] = idle
+            return
+    _close_quietly([connection])
+
+
+def close_idle_connections() -> None:
+    """Close every idle pooled Jev connection and clear the memoized TLS context."""
+    global _SSL_CONTEXT
+    with _POOL_LOCK:
+        stale = [item for idle in _IDLE_CONNECTIONS.values() for item, _ in idle]
+        _IDLE_CONNECTIONS.clear()
+        _POOL_CREDENTIAL_SLOTS.clear()
+    with _SSL_LOCK:
+        _SSL_CONTEXT = None
+    _close_quietly(stale)
+
+
 def _reject_json_constant(value: str) -> None:
     raise ValueError(f"non-finite JSON constant {value!r} is not allowed")
 
@@ -392,10 +586,10 @@ def _strict_json_loads(raw: bytes) -> Any:
     )
 
 
-def _parse_error_body(raw: bytes) -> None:
-    """Validate JSON error envelopes without retaining provider-controlled text."""
+def _parse_error_body(raw: bytes) -> dict[str, Any] | None:
+    """Validate a JSON error envelope; the caller only classifies it, never keeps text."""
     if not raw or not raw.strip():
-        return
+        return None
     try:
         parsed = _strict_json_loads(raw)
     except (TypeError, ValueError, json.JSONDecodeError):
@@ -403,10 +597,11 @@ def _parse_error_body(raw: bytes) -> None:
         # must satisfy the same duplicate/non-finite boundary as success data.
         if raw.lstrip().startswith((b"{", b"[")):
             raise RuntimeError("Jev provider returned invalid error JSON") from None
-        return
+        return None
     if not isinstance(parsed, dict):
         raise RuntimeError("Jev provider returned an invalid error envelope")
     _reject_nonfinite_values(parsed)
+    return parsed
 
 
 def _reject_nonfinite_values(value: Any) -> None:
@@ -527,8 +722,17 @@ class DecisionClient:
         self.max_connection_idle_seconds = float(max_connection_idle_seconds)
         self.transport = transport
         self._url = urllib.parse.urlsplit(endpoint)
+        # Instances of one route share idle keep-alive sockets via a bounded process-local
+        # slot index so raw credentials are never stored in the shared pool dict.
+        credential_slot = _credential_slot(api_key)
+        self._pool_key = (
+            self._url.hostname,
+            self._url.port,
+            credential_slot if credential_slot is not None else id(self),
+        )
+        # The connection in use by the current request; idle ones live in the pool.
         self._connection: http.client.HTTPSConnection | None = None
-        self._connection_last_used: float | None = None
+        self._active_pool_key: tuple[Any, ...] | None = None
         # Count of requests replayed after a pooled connection was found closed.
         self.stale_connection_retries = 0
         # Count of requests replayed after HTTP 429 or 529.
@@ -593,16 +797,12 @@ class DecisionClient:
         return remaining
 
     def _close_connection(self) -> None:
-        self._connection_last_used = None
         if self._connection is not None:
             try:
                 self._connection.close()
             finally:
                 self._connection = None
-
-    def _connection_idle_too_long(self) -> bool:
-        last_used = self._connection_last_used
-        return last_used is not None and time.monotonic() - last_used > self.max_connection_idle_seconds
+                self._active_pool_key = None
 
     def _take_retry(self, reason: str) -> bool:
         """Reserve one transport retry from the operation budget and record it."""
@@ -637,8 +837,11 @@ class DecisionClient:
         for attempt in range(2):
             remaining = self._remaining_deadline()
             timeout = self.timeout if remaining is None else min(self.timeout, remaining)
-            if self._connection is not None and self._connection_idle_too_long():
-                self._close_connection()
+            ssl_ctx = _ssl_context()
+            pool_key = (*self._pool_key, id(ssl_ctx))
+            self._active_pool_key = pool_key
+            if self._connection is None and not attempt:
+                self._connection = _pool_checkout(pool_key, self.max_connection_idle_seconds)
             reused = self._connection is not None
             if self._connection is None:
                 host = self._url.hostname
@@ -648,6 +851,7 @@ class DecisionClient:
                     host,
                     self._url.port,
                     timeout=timeout,
+                    context=ssl_ctx,
                 )
             elif getattr(self._connection, "sock", None) is not None:
                 self._connection.sock.settimeout(timeout)
@@ -756,41 +960,40 @@ class DecisionClient:
                                 retry_after = None
                         # Status and headers suffice. Do not parse an untrusted
                         # error body before a bounded 429/529 retry.
-                        try:
-                            close_response = getattr(response, "close", None)
-                            if callable(close_response):
-                                close_response()
-                        finally:
-                            self._close_connection()
+                        close_response = getattr(response, "close", None)
+                        if callable(close_response):
+                            close_response()
                         return None, status, retry_after, stale_retried
-                    _parse_error_body(self._read_bounded(response, MAX_ERROR_BYTES))
+                    envelope = _parse_error_body(self._read_bounded(response, MAX_ERROR_BYTES))
                     raise JevRequestError(
                         f"Jev provider returned HTTP {status}",
-                        detail=_http_status_detail(status),
+                        detail=_http_403_detail(envelope) if status == 403 else _http_status_detail(status),
                     )
                 raw = self._read_bounded(response, MAX_RESPONSE_BYTES)
-                self._connection_last_used = time.monotonic()
                 if getattr(response, "will_close", False):
                     self._close_connection()
                 close_response = getattr(response, "close", None)
                 if callable(close_response):
                     close_response()
+                if self._connection is not None:
+                    pool_key = self._active_pool_key or self._pool_key
+                    _pool_checkin(pool_key, self._connection)
+                    self._connection = None
+                    self._active_pool_key = None
                 return raw, None, None, stale_retried
             except JevRequestError:
-                self._close_connection()
                 raise
             except RuntimeError as exc:
-                self._close_connection()
                 raise JevRequestError(str(exc), detail="invalid_response") from None
             except TimeoutError:
-                self._close_connection()
                 raise
             except (OSError, http.client.HTTPException) as exc:
-                self._close_connection()
                 detail = "invalid_response" if isinstance(exc, http.client.HTTPException) else "connect_failed"
                 raise JevRequestError(
                     f"Jev connection failed: {type(exc).__name__}", detail=detail
                 ) from None
+            finally:
+                self._close_connection()
 
     def _post(self, payload: dict) -> dict:
         self._remaining_deadline()
@@ -1166,7 +1369,7 @@ class DecisionClient:
             raise ValueError(f"Jev score {name} is inconsistent with its probability distribution")
 
     def close(self) -> None:
-        """Close the pooled HTTP connection without affecting synthetic transports."""
+        """Close a connection this client holds; shared idle connections stay pooled."""
         with self._connection_lock:
             self._close_connection()
 

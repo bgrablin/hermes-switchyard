@@ -106,7 +106,7 @@ Switchyard checks the remaining budget before every request. If Hermes can't can
 ### When Jev fails or abstains
 
 - **Jev validly answers "no skill":** that's final for the turn. There's no local fallback.
-- **Any other hosted failure** (transport or client error, invalid or malformed answer, deadline, cancellation, or partial-accounting failure): recorded as `hosted_failure` if there's no local winner, or `hosted_failure_local_fallback` if a local pick is kept.
+- **Any other hosted failure** (transport or client error, invalid or malformed answer, deadline, cancellation, or partial-accounting failure): recorded as `hosted_failure` if there's no local winner, or `hosted_failure_local_fallback` if a local pick is kept. Structured HTTP 403 responses are classified locally into closed-set `hosted_error_detail` subcodes (`http_403_spend_limit`, `http_403_moderation`, `http_403_model_permission`, `http_403_auth`, `http_403_policy`, fallback `http_403`); upstream error prose is never stored in receipts or logs. Pooled Jev keep-alive sockets expire after 300 s idle.
 
 Hosted details live only in the typed routing receipt and callback state. They are not a claim that the task succeeded.
 
