@@ -60,6 +60,7 @@ class PluginManifestSchemaTests(unittest.TestCase):
                 "post_tool_call",
                 "post_api_request",
                 "on_tool_start",
+                "on_skill_lifecycle",
                 "subagent_start",
                 "subagent_stop",
             ],

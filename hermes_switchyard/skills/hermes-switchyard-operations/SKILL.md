@@ -1,6 +1,6 @@
 ---
 name: hermes-switchyard-operations
-description: Use when operating or diagnosing Switchyard.
+description: Use when explicitly operating Switchyard or Jev tools.
 version: 0.6.2
 author: bgrablin
 license: MIT

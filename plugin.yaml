@@ -33,6 +33,7 @@ provides_hooks:
   - post_tool_call
   - post_api_request
   - on_tool_start
+  - on_skill_lifecycle
   - subagent_start
   - subagent_stop
 provides_middleware:
@@ -84,6 +85,7 @@ config_schema:
   automatic_skill_public_or_sanitized_data_ack: {type: bool, default: true, description: "Standing operator attestation that automatic hosted turns are public or sanitized. On after install. With hosted_sanitized + load, a clean local scan authorizes hosting when no host envelope is present (egress_authority: standing_ack). Explicit deny/unknown/malformed/restricted envelopes and restricted local scans still fail closed. Set false to refuse hosted automatic routing.", label: "Skill routing public/sanitized data ack"}
   automatic_skill_record_skill_view: {type: bool, default: false, description: "Opt-in experiment (default off). When true, load mode also records its skill_view in Hermes' repeat-view dedup for the turn's task, so a repeat skill_view by the model returns Hermes' unchanged stub and a later turn that selects the same unchanged skill gets a short already-loaded note instead of the body. Hermes keeps that record across retried or undone turns, so the model can get the stub without the body in context. Do not enable by default until prove-value.", label: "Record pre-loaded skill view (experimental)"}
   automatic_skill_mandatory_skills: {type: list, default: [], description: "Exact skill identifiers treated as mandatory; load mode does not auto-load a different recommendation", label: "Mandatory skills"}
+  predictive_skill_staging: {type: bool, default: false, description: "Opt-in: off-path skill facet fingerprinting and post-turn predictive skill shortlist staging for automatic skill routing (requires public_or_sanitized_data_ack: true and automatic_skill_recommendation: true).", label: "Predictive skill staging (opt-in)"}
   automatic_skill_two_stage: {type: bool, default: true, description: "Use the bounded two-stage hosted skill selector on allowed turns; false retains the legacy full-catalog selector", label: "Two-stage hosted skill selector"}
   automatic_skill_platforms: {type: list, default: [], description: "Hosted automatic routing platforms; empty uses the interactive default and skips machine-generated turns, [all] opts in every platform, or list exact platform names (include kanban to allow Kanban workers)", label: "Hosted skill routing platforms"}
   automatic_skill_hosted_detail: {type: str, default: "names", description: "Hosted skill detail; names keeps skill descriptions local, descriptions sends bounded stage-2 descriptions, excerpt additionally sends bounded SKILL.md excerpts, compact_descriptions sends one redacted, scanned snippet of up to 120 characters per skill in stage 1 (one request for up to 254 skills; a snippet that fails the scan sends only its name). More detail requires deliberate opt-in and the existing egress gate", label: "Hosted skill detail", choices: ["names", "descriptions", "excerpt", "compact_descriptions"]}
