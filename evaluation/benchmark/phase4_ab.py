@@ -452,10 +452,16 @@ def _state_asserted(clause: str, state: str) -> bool:
 
 def _state_recalled(text: str, subject: str, expected_state: str) -> bool:
     opposite = "open" if expected_state == "closed" else "closed"
-    clauses = [c.strip() for c in re.split(r"[.;\n]+", text.lower()) if c.strip()]
+    lowered = text.lower()
+    clauses = [c.strip() for c in re.split(r"[.;\n]+", lowered) if c.strip()]
     subject_re = rf"(?<!\d)#?{re.escape(subject.lower())}(?!\d)"
     matched = [c for c in clauses if re.search(subject_re, c)]
-    scope = matched if matched else [text.lower()]
+    if not matched:
+        if re.search(r"#\d+|\bissue\s+#?\d+\b", lowered):
+            return False
+        scope = [lowered]
+    else:
+        scope = matched
     return any(_state_asserted(c, expected_state) and not _state_asserted(c, opposite) for c in scope)
 
 

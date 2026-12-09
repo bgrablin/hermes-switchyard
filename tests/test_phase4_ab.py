@@ -201,6 +201,7 @@ class CliAndValidityTests(unittest.TestCase):
         state_110 = ("state", "110", "closed")
         self.assertFalse(p4.fact_recalled("Issue #110 is not closed; it is open.", state_110))
         self.assertFalse(p4.fact_recalled("Issue #110 is open; issue #111 is closed.", state_110))
+        self.assertFalse(p4.fact_recalled("Issue #111 is closed.", state_110))
         self.assertTrue(p4.fact_recalled("Issue #110 is closed, not open.", state_110))
         self.assertTrue(p4.fact_recalled("Closed.", state_110))
         self.assertFalse(p4.fact_recalled("The quantity is 169.", "69"))
