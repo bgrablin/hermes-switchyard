@@ -5,12 +5,16 @@ import math
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from .client import PartialAccountingError
 from .routing import DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD, route_model
 
 _ALLOWED_KEYS = frozenset({
     "id", "provider", "model", "account", "approved", "data_classes_allowed",
     "tool_capabilities", "context_limit", "cost", "description",
 })
+# Request, latency, and usage totals route_model reports. Every result built
+# from a routed answer carries them so explicit-tool history keeps the spend.
+_ACCOUNTING_FIELDS = ("request_count", "latency_ms", "total_latency_ms", "usage", "total_usage")
 
 
 def _base(status: str, registry_version: str, reason: str | None = None) -> dict[str, Any]:
@@ -24,6 +28,11 @@ def _base(status: str, registry_version: str, reason: str | None = None) -> dict
         "abstention_reason": reason,
         "selection_policy": "advisory recommendation only; active Hermes route is unchanged",
     }
+
+
+def _routed_accounting(routed: dict[str, Any]) -> dict[str, Any]:
+    """Copy the request count, latency, and usage that route_model reported."""
+    return {field: routed[field] for field in _ACCOUNTING_FIELDS if field in routed}
 
 
 def _parse_deadline(value: Any) -> datetime | None:
@@ -143,6 +152,17 @@ def recommend_approved_model(
             capability_fit_threshold=capability_fit_threshold,
             public_or_sanitized_data_ack=public_or_sanitized_data_ack,
         )
+    except PartialAccountingError as exc:
+        # A later Jev batch failed after earlier batches were billed. Keep that
+        # known subtotal, redacted exactly like the explicit-tool error envelope.
+        from . import _copy_redacted_jev_metadata_from_partial
+
+        result = _base("provider_unavailable", version, "jev_provider_unavailable")
+        partial = _copy_redacted_jev_metadata_from_partial(exc.partial)
+        if partial:
+            result["partial_accounting"] = partial
+            result["total_usage_incomplete"] = True
+        return result
     except RuntimeError:
         return _base("provider_unavailable", version, "jev_provider_unavailable")
     except (TypeError, ValueError):
@@ -166,10 +186,15 @@ def recommend_approved_model(
         result = _base(status, version, routed.get("abstention_reason") or "no_approved_route")
         result["candidate_count"] = len(candidates)
         result["eligible_count"] = len(eligible)
+        # Jev may have scored every eligible model before none met the fit
+        # threshold; those requests were billed even though nothing was selected.
+        result.update(_routed_accounting(routed))
         return result
     selected = routed.get("selected")
     if selected not in metadata:
-        return _base("invalid_response", version, "selected_identifier_not_in_registry")
+        result = _base("invalid_response", version, "selected_identifier_not_in_registry")
+        result.update(_routed_accounting(routed))
+        return result
     result = _base("selected", version)
     result.update({
         "selected": selected,
@@ -178,8 +203,11 @@ def recommend_approved_model(
         "eligible_count": len(routed.get("eligible_candidates") or []),
         "capability_fit_scores": routed.get("capability_fit_scores") or {},
         "model": routed.get("model"),
+        # usage/latency_ms describe the last batch; the totals cover every batch.
         "latency_ms": routed.get("latency_ms"),
+        "total_latency_ms": routed.get("total_latency_ms"),
         "usage": routed.get("usage") or {},
+        "total_usage": routed.get("total_usage") or {},
         "request_count": routed.get("request_count"),
         "abstention_reason": None,
     })

@@ -54,6 +54,14 @@ _TOOL_RECORD_FIELDS = frozenset(
     }
 )
 
+# Explicit-tool error codes for failures that can follow a sent provider
+# request. Local refusals (ack_required, invalid_request, stale_target, ...)
+# use other codes and stay a known zero.
+_PROVIDER_FAILURE_ERROR_CODES = frozenset({"execution_failed", "invalid_response", "plugin_error"})
+# Session-search re-rank fails open to FTS with these reasons when its
+# provider request failed.
+_PROVIDER_FAILURE_FAIL_OPEN_REASONS = frozenset({"provider_failed", "partial_accounting_failed"})
+
 _LAST_TOOL_LINE_COUNT: tuple[str, int, int, int, int] | None = None
 
 
@@ -98,23 +106,51 @@ def tool_history_path(data_dir: Path | str | None = None) -> Path | None:
         return None
 
 
+def _provider_request_failed(result: Mapping[str, Any], err_obj: Mapping[str, Any] | None) -> bool:
+    """Return whether ``result`` reports a provider request that failed before full accounting."""
+    code = err_obj.get("code") if err_obj is not None else None
+    if type(code) is str and code in _PROVIDER_FAILURE_ERROR_CODES:
+        return True
+    status = result.get("status")
+    if status == "provider_unavailable":
+        return True
+    reason = result.get("fail_open_reason")
+    return (
+        status == "fail_open"
+        and type(reason) is str
+        and reason in _PROVIDER_FAILURE_FAIL_OPEN_REASONS
+    )
+
+
 def extract_usage_metrics(
     result: Any,
     *,
     fallback_latency_ms: float = 0.0,
 ) -> tuple[int, float, float | None, float | None, bool]:
-    """Return ``(request_count, latency_ms, cost, total_tokens, cost_incomplete)``."""
+    """Return ``(request_count, latency_ms, cost, total_tokens, cost_incomplete)``.
+
+    A provider request that failed without full accounting leaves the cost
+    unknown and incomplete, never a known zero; any partial subtotal recorded
+    before the failure is kept.
+    """
     latency_fallback = _finite_nonneg(fallback_latency_ms) or 0.0
     if not isinstance(result, Mapping):
         return 0, round(latency_fallback, 3), None, None, False
 
     err_obj = result.get("error") if isinstance(result.get("error"), Mapping) else None
-    partial = (
-        err_obj.get("partial_accounting")
-        if err_obj is not None and isinstance(err_obj.get("partial_accounting"), Mapping)
-        else None
+    # Partial accounting rides on a tool error envelope, or at the top level of
+    # a typed result such as the approved-model ``provider_unavailable``.
+    carriers = (err_obj, result) if err_obj is not None else (result,)
+    partial = next(
+        (
+            carrier["partial_accounting"]
+            for carrier in carriers
+            if isinstance(carrier.get("partial_accounting"), Mapping)
+        ),
+        None,
     )
-    incomplete_flag = bool(err_obj is not None and err_obj.get("total_usage_incomplete") is True)
+    incomplete_flag = any(carrier.get("total_usage_incomplete") is True for carrier in carriers)
+    provider_failed = _provider_request_failed(result, err_obj)
     source = partial if partial is not None else result
 
     usage = source.get("total_usage") if isinstance(source.get("total_usage"), Mapping) else None
@@ -138,7 +174,9 @@ def extract_usage_metrics(
         request_count = req_raw
     elif provider_decisions is not None:
         request_count = len(provider_decisions)
-    elif usage is not None or isinstance(source.get("answers"), Mapping):
+    elif usage or isinstance(source.get("answers"), Mapping):
+        # Only reported usage or answers prove a request; a local exit such as
+        # jev_model_route excluding every candidate returns ``usage: {}``.
         request_count = 1
     else:
         request_count = 0
@@ -184,8 +222,11 @@ def extract_usage_metrics(
             total_tokens = total_t if math.isfinite(total_t) else None
 
     cost_incomplete = bool(
-        incomplete_flag or (partial is not None and partial.get("cost_known") is False)
+        incomplete_flag
+        or provider_failed
+        or (partial is not None and partial.get("cost_known") is False)
     )
+    # Only a call that never reached a provider is a known zero.
     if request_count == 0 and not cost_incomplete and cost is None:
         cost = 0.0
     return request_count, round(latency, 3), cost, total_tokens, cost_incomplete

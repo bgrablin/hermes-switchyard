@@ -987,6 +987,8 @@ def _route_model_impl(
         "usage": {},
     }
     if not eligible:
+        # Local policy excluded every candidate before any Jev request.
+        base["request_count"] = 0
         if excluded and all("stale_registry" in item["reasons"] for item in excluded):
             base["abstention_reason"] = "stale_registry"
         else:

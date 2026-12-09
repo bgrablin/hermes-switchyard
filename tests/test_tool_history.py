@@ -135,6 +135,134 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
             tool_history.extract_usage_metrics({"error": "ack required"}, fallback_latency_ms=4.2),
             (0, 4.2, 0.0, None, False),
         )
+        # An empty usage object is no evidence of a request: a local exit is a known zero.
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {"status": "abstained", "selected": None, "latency_ms": None, "usage": {}},
+                fallback_latency_ms=1.5,
+            ),
+            (0, 1.5, 0.0, None, False),
+        )
+
+    def test_extract_usage_metrics_keeps_failed_provider_requests_unknown(self):
+        # A failed first provider request has unknown cost, never a known zero.
+        for code in ("execution_failed", "invalid_response", "plugin_error"):
+            with self.subTest(code=code):
+                self.assertEqual(
+                    tool_history.extract_usage_metrics(
+                        {"status": "error", "error": {"code": code, "reason": "synthetic"}},
+                        fallback_latency_ms=12.0,
+                    ),
+                    (0, 12.0, None, None, True),
+                )
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {"status": "provider_unavailable", "abstention_reason": "jev_provider_unavailable"},
+                fallback_latency_ms=12.0,
+            ),
+            (0, 12.0, None, None, True),
+        )
+        # Session-search re-rank fails open to FTS with request_count 0 when Jev fails.
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {
+                    "status": "fail_open",
+                    "fail_open_reason": "provider_failed",
+                    "request_count": 0,
+                    "latency_ms": 0.0,
+                    "total_latency_ms": 0.0,
+                    "usage": {},
+                }
+            ),
+            (0, 0.0, None, None, True),
+        )
+        # A top-level partial subtotal (approved-model provider_unavailable) is kept.
+        partial = {
+            "request_count": 2,
+            "total_latency_ms": 145.0,
+            "total_usage": {"cost": 0.0004, "total_tokens": 210},
+            "cost_known": True,
+        }
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {
+                    "status": "provider_unavailable",
+                    "partial_accounting": partial,
+                    "total_usage_incomplete": True,
+                }
+            ),
+            (2, 145.0, 0.0004, 210.0, True),
+        )
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {
+                    "status": "provider_unavailable",
+                    "partial_accounting": dict(partial, cost_known=False),
+                    "total_usage_incomplete": True,
+                }
+            ),
+            (2, 145.0, None, 210.0, True),
+        )
+
+    def test_extract_usage_metrics_keeps_local_outcomes_a_known_zero(self):
+        for code in ("ack_required", "invalid_request", "stale_target", "snap_profile_unavailable"):
+            with self.subTest(code=code):
+                self.assertEqual(
+                    tool_history.extract_usage_metrics(
+                        {"status": "error", "error": {"code": code, "reason": "synthetic"}},
+                        fallback_latency_ms=12.0,
+                    ),
+                    (0, 12.0, 0.0, None, False),
+                )
+        for status in ("invalid_registry", "stale_registry"):
+            with self.subTest(status=status):
+                self.assertEqual(
+                    tool_history.extract_usage_metrics(
+                        {"status": status, "selected": None, "applied": False}, fallback_latency_ms=12.0
+                    ),
+                    (0, 12.0, 0.0, None, False),
+                )
+        for reason in ("jev_unavailable", "request_too_large"):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    tool_history.extract_usage_metrics(
+                        {
+                            "status": "fail_open",
+                            "fail_open_reason": reason,
+                            "request_count": 0,
+                            "total_latency_ms": 0.0,
+                            "usage": {},
+                        }
+                    ),
+                    (0, 0.0, 0.0, None, False),
+                )
+        # A fail-open after a completed request keeps its reported spend.
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {
+                    "status": "fail_open",
+                    "fail_open_reason": "choice_confidence_below_threshold",
+                    "request_count": 1,
+                    "total_latency_ms": 90.0,
+                    "usage": {"cost": 0.00001, "total_tokens": 50},
+                }
+            ),
+            (1, 90.0, 0.00001, 50.0, False),
+        )
+        # Unhashable codes or reasons never raise.
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {"status": "error", "error": {"code": ["execution_failed"]}}, fallback_latency_ms=2.0
+            ),
+            (0, 2.0, 0.0, None, False),
+        )
+        self.assertEqual(
+            tool_history.extract_usage_metrics(
+                {"status": "fail_open", "fail_open_reason": {"provider_failed": True}, "request_count": 0},
+                fallback_latency_ms=2.0,
+            ),
+            (0, 2.0, 0.0, None, False),
+        )
 
     def test_append_validate_permissions_compaction_and_corrupt_records(self):
         clock = datetime(2026, 12, 9, 21, 0, tzinfo=timezone.utc)
@@ -318,6 +446,119 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
                 },
             )
             self.assertAlmostEqual(payload["explicit_tools"]["total_cost"], 0.000073, places=9)
+
+    def test_registered_tools_record_billed_abstention_and_unknown_failure_cost(self):
+        settings = {
+            "approved_model_registry": [
+                {
+                    "id": "routine",
+                    "provider": "synthetic-provider",
+                    "model": "synthetic-model",
+                    "account": "included",
+                    "approved": True,
+                    "cost": 0.0,
+                    "description": "Approved routine worker",
+                }
+            ],
+            "approved_model_registry_version": "2026-12",
+            "approved_model_registry_valid_until": "2099-01-01T00:00:00+00:00",
+        }
+
+        class _Ctx:
+            def __init__(self):
+                self.tools = {}
+
+            def get_config(self, key, default=None):
+                return settings.get(key, default)
+
+            def register_tool(self, *, name, handler, **_kw):
+                self.tools[name] = handler
+
+            def register_hook(self, *_a, **_kw):
+                pass
+
+            def register_skill(self, *_a, **_kw):
+                pass
+
+            def register_auxiliary_task(self, *_a, **_kw):
+                pass
+
+            def on_unload(self, *_a, **_kw):
+                pass
+
+        def low_fit(_state, questions, **_kw):
+            return {
+                "model": "typesafe/jev-1.13",
+                "answers": {name: {"noul": 0.05} for name in questions},
+                "latency_ms": 120.0,
+                "usage": {"cost": 0.00002, "total_tokens": 60},
+            }
+
+        self.addCleanup(hermes_switchyard.reset_runtime_status)
+        ctx = _Ctx()
+        decide = mock.Mock(side_effect=low_fit)
+        approved_args = {"task": "Summarize a public changelog", "public_or_sanitized_data_ack": True}
+        with (
+            mock.patch.object(receipt_state, "_plugin_data_dir", return_value=self.data),
+            mock.patch.object(hermes_switchyard, "_secret", side_effect=lambda p: "test-key" if p == "openrouter" else ""),
+            mock.patch.object(hermes_switchyard.DecisionClient, "decide", decide),
+        ):
+            hermes_switchyard.register(ctx)
+            # Jev scored the only eligible model and it missed the fit threshold.
+            abstained = json.loads(ctx.tools["jev_model_route_approved"](approved_args))
+            self.assertEqual(abstained["status"], "abstained")
+            self.assertEqual(abstained["request_count"], 1)
+
+            decide.side_effect = RuntimeError("synthetic transport failure")
+            unavailable = json.loads(ctx.tools["jev_model_route_approved"](approved_args))
+            self.assertEqual(unavailable["status"], "provider_unavailable")
+            failed = json.loads(
+                ctx.tools["jev_assess"](
+                    {
+                        "state": {"public": True},
+                        "questions": {"ok": {"type": "noul", "instructions": "Synthetic question"}},
+                        "public_or_sanitized_data_ack": True,
+                    }
+                )
+            )
+            self.assertEqual(failed["error"]["code"], "execution_failed")
+            local = json.loads(
+                ctx.tools["jev_model_route"](
+                    {
+                        "task": "Summarize a public changelog",
+                        "candidates": [
+                            {"id": "prose-only", "description": "approved in prose only", "approved": False, "cost": 0.01}
+                        ],
+                        "public_or_sanitized_data_ack": True,
+                    }
+                )
+            )
+            self.assertEqual(local["abstention_reason"], "no_eligible_candidates")
+            self.assertEqual(local["request_count"], 0)
+            denied = json.loads(ctx.tools["jev_assess"]({"public_or_sanitized_data_ack": False}))
+            self.assertEqual(denied["error"]["code"], "ack_required")
+        self.assertEqual(decide.call_count, 3)
+
+        self.assertEqual(
+            [
+                (r["tool_name"], r["provider"], r["status"], r["request_count"], r["cost"], r["cost_incomplete"])
+                for r in tool_history.read_tool_history(data_dir=self.data)
+            ],
+            [
+                ("jev_model_route_approved", "openrouter", "ok", 1, 0.00002, False),
+                ("jev_model_route_approved", "openrouter", "ok", 0, None, True),
+                ("jev_assess", "openrouter", "error", 0, None, True),
+                ("jev_model_route", "openrouter", "ok", 0, 0.0, False),
+                ("jev_assess", "unknown", "error", 0, 0.0, False),
+            ],
+        )
+        stats = tool_history.tool_stats(data_dir=self.data)
+        self.assertEqual(stats["request_count"], 1)
+        self.assertEqual(stats["hosted_calls"], 3)
+        self.assertEqual(stats["costed_calls"], 1)
+        self.assertEqual(stats["incomplete_cost_calls"], 2)
+        self.assertEqual(stats["uncosted_calls"], 2)
+        self.assertAlmostEqual(stats["total_cost"], 0.00002, places=9)
 
 
 class CwdShadowWarningTests(HermesHomeTestCase):

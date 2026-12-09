@@ -2368,9 +2368,13 @@ def register(ctx):
                         parsed, fallback_latency_ms=elapsed_ms
                     )
                 )
+                # A local denial never resolves the provider through a secret
+                # lookup; a call that may have reached a provider does.
                 record = tool_history.build_tool_record(
                     tool_name=name,
-                    provider=_recorded_provider(parsed, allow_secret_lookup=bool(ok or req_count > 0)),
+                    provider=_recorded_provider(
+                        parsed, allow_secret_lookup=bool(ok or req_count > 0 or cost_incomplete)
+                    ),
                     status="ok" if ok else "error",
                     request_count=req_count,
                     latency_ms=latency_ms,

@@ -379,6 +379,7 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(result["selected"])
         self.assertEqual(result["abstention_reason"], "stale_registry")
         self.assertEqual(client.calls, [])
+        self.assertEqual(result["request_count"], 0)
         excluded = {item["id"]: item["reasons"] for item in result["excluded_candidates"]}
         self.assertIn("stale_registry", excluded["cheap"])
 
@@ -434,6 +435,9 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(result["selected"])
         self.assertEqual(result["abstention_reason"], "no_eligible_candidates")
         self.assertEqual(client.calls, [])
+        # Local policy sent nothing; usage {} alone must not read as a request.
+        self.assertEqual(result["request_count"], 0)
+        self.assertEqual(result["usage"], {})
 
     def test_model_invalid_numeric_metadata_and_threshold_reject(self):
         base = {"id": "x", "description": "x", "approved": True, "cost": 0.1}

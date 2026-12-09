@@ -195,11 +195,9 @@ def _build_recorded_cost(
             for r in hosted_tools
             if r.get("cost") is not None and not r.get("cost_incomplete")
         )
-        incomplete_cost_tools = sum(
-            1
-            for r in hosted_tools
-            if r.get("cost") is not None and r.get("cost_incomplete") is True
-        )
+        # Every flagged call counts, with or without a known partial subtotal,
+        # so this matches tool_history.tool_stats()["incomplete_cost_calls"].
+        incomplete_cost_tools = sum(1 for r in hosted_tools if r.get("cost_incomplete") is True)
         tool_costs = [float(r["cost"]) for r in hosted_tools if r.get("cost") is not None]
         uncosted_tool_calls = len(hosted_tools) - complete_costed_tools
         uncosted_tool_calls_status = (
@@ -545,18 +543,16 @@ def format_text(report: dict[str, Any]) -> str:
             "Recorded adaptive-effort Jev cost (provider-reported): "
             f"{_format_cost_value(rc['effort_jev_cost'])} ({rc['costed_effort_jev_calls']} calls costed)"
         )
-    if rc.get("costed_explicit_tool_calls") or (
-        rc.get("incomplete_explicit_tool_calls") and rc.get("explicit_tool_jev_cost") is not None
-    ):
-        incomplete_note = (
-            f" + {rc['incomplete_explicit_tool_calls']} partial"
-            if rc.get("incomplete_explicit_tool_calls")
-            else ""
-        )
+    costed_tool_calls = rc.get("costed_explicit_tool_calls") or 0
+    incomplete_tool_calls = rc.get("incomplete_explicit_tool_calls") or 0
+    if costed_tool_calls or (incomplete_tool_calls and rc.get("explicit_tool_jev_cost") is not None):
+        # An incomplete call adds only its known partial subtotal, if any, to
+        # the value, so the note says "incomplete" rather than claiming its spend.
+        incomplete_note = f" + {incomplete_tool_calls} incomplete" if incomplete_tool_calls else ""
         lines.append(
             "Recorded explicit-tool Jev cost (provider-reported): "
             f"{_format_cost_value(rc['explicit_tool_jev_cost'])} "
-            f"({rc['costed_explicit_tool_calls']} calls costed{incomplete_note})"
+            f"({costed_tool_calls} calls costed{incomplete_note})"
         )
     if rc.get("uncosted_explicit_tool_calls") is None:
         tool_uncosted_clause = "explicit Jev tools"
