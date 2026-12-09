@@ -255,16 +255,24 @@ class ProjectorTests(unittest.TestCase):
         code_sample = "```python\n# Accept all cookies inside a code block must stay verbatim!\nprint('keep me')\n```"
         prose = (
             "# Installation Guide\n\n"
+            "The cookie policy changed on Tuesday.\n\n"
             "```inline``` does not start a fenced code block.\n\n"
+            "## Related Resources\n"
+            "- [API Reference](https://example.com/api)\n"
+            "- [Security Guide](https://example.com/security)\n"
+            "- [Release Notes](https://example.com/releases)\n"
+            "- [Migration Checklist](https://example.com/migrate)\n\n"
             "Run the installer and verify the SHA256 digest before enabling the service.\n"
             + ("Detailed deployment instruction paragraph. " * 15)
         )
+        shared_warning = "WARNING: Back up your cluster state and verify SHA256 before running this migration."
         footer = "Copyright 2026 Example Corp. All rights reserved.\nSubscribe to our newsletter for product updates."
-        page_md = f"{nav_block}\n\n\n\n{shared_banner}\n\n{prose}\n\n{code_sample}\n\n{footer}"
+        page_md = f"{nav_block}\n\n\n\n{shared_banner}\n\n{prose}\n\n{code_sample}\n\n{shared_warning}\n\n{footer}"
         results = [
             {
                 "url": f"https://example.com/p/{n}",
                 "title": f"Guide {n}",
+                "status_code": 200,
                 "content": page_md,
                 "markdown": page_md,
                 "raw_content": "<html><body>" + ("<div>raw markup</div>" * 120) + "</body></html>",
@@ -273,18 +281,24 @@ class ProjectorTests(unittest.TestCase):
             for n in range(2)
         ]
         raw = json.dumps({"results": results})
+        # Without links_and_media omitted, standalone images stay intact; status_code always stays intact.
         self.client.omit = ("raw_and_html", "page_chrome", "metadata")
         out = json.loads(self._run(raw, message="Summarize the installation steps", tool="web_extract"))
         self.assertEqual(out[pp.ANNOTATION]["schema"], "web_extract_v1")
         self.assertGreaterEqual(out[pp.ANNOTATION]["saved_bytes"], pp.MIN_SAVED_BYTES)
         self.assertEqual(Path(out[pp.ANNOTATION]["archive_path"]).read_text(encoding="utf-8"), raw)
-        for index, rec in enumerate(out["results"]):
+        for rec in out["results"]:
+            self.assertEqual(rec["status_code"], 200)
             self.assertNotIn("raw_content", rec)
             self.assertNotIn("metadata", rec)
-            # Same-record readable fields must not dedup lines against each other.
             self.assertEqual(rec["content"], rec["markdown"])
             text = rec["content"]
             self.assertIn("# Installation Guide", text)
+            self.assertIn("The cookie policy changed on Tuesday.", text)
+            self.assertIn("[Migration Checklist](https://example.com/migrate)", text)
+            self.assertIn(shared_warning, text)
+            self.assertIn(shared_banner, text)
+            self.assertIn("[IMAGE: decorative hero banner]", text)
             self.assertIn("```inline``` does not start a fenced code block.", text)
             self.assertIn("Accept all cookies inside a code block must stay verbatim!", text)
             self.assertIn("print('keep me')", text)
@@ -292,11 +306,42 @@ class ProjectorTests(unittest.TestCase):
             self.assertNotIn("Home | Docs | API | Pricing", text)
             self.assertNotIn("[Pricing](https://example.com/pricing)", text)
             self.assertNotIn("All rights reserved", text)
-            self.assertNotIn("[IMAGE: decorative hero banner]", text)
-            if index == 0:
-                self.assertIn(shared_banner, text)
-            else:
-                self.assertNotIn(shared_banner, text)
+
+        # When links_and_media is also omitted, header/footer standalone images are stripped too.
+        self.client.omit = ("raw_and_html", "page_chrome", "links_and_media", "metadata")
+        out_no_img = json.loads(
+            self._run(
+                raw,
+                message="Summarize the installation steps without media",
+                tool="web_extract",
+                call_id="c_noimg",
+            )
+        )
+        for rec in out_no_img["results"]:
+            self.assertEqual(rec["status_code"], 200)
+            self.assertNotIn("[IMAGE: decorative hero banner]", rec["content"])
+
+        # Chrome-only content stub + substantive raw_content must never drop both copies.
+        chrome_stub_raw = json.dumps(
+            {
+                "url": "https://docs.example.com/fallback",
+                "title": "Fallback",
+                "content": "We use cookies to personalize content. Accept all cookies.",
+                "raw_content": "Substantive raw body " * 250,
+                "metadata": {"trace": "x" * 2000},
+            }
+        )
+        stub_out = json.loads(
+            self._run(
+                chrome_stub_raw,
+                message="Read the fallback documentation",
+                tool="mcp__firecrawl__scrape",
+                call_id="c_stub",
+            )
+        )
+        self.assertIn("raw_content", stub_out)
+        self.assertNotIn("metadata", stub_out)
+        self.assertNotIn("raw_and_html", stub_out[pp.ANNOTATION]["omitted_groups"])
 
         # Single-page MCP doc fetch (sole raw_content preserved and omitted_groups stays truthful).
         sole_raw = json.dumps(

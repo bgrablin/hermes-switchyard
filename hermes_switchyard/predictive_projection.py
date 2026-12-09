@@ -84,7 +84,7 @@ _LAST_PROJECTION_LINE_COUNT: tuple[str, int, int, int, int] | None = None
 
 MANDATORY_KEYS = frozenset({
     "id", "node_id", "number", "key", "url", "html_url", "path", "name", "title", "state", "status",
-    "error", "errors", "warning", "warnings", "total", "total_count", "count", "has_more",
+    "status_code", "error", "errors", "warning", "warnings", "total", "total_count", "count", "has_more",
     "truncated", "next_cursor", "next_page", "page", "page_info",
 })
 
@@ -115,12 +115,12 @@ SCHEMAS: dict[str, tuple[tuple[str, ...], bool, dict[str, tuple[str, tuple[str, 
     "web_extract_v1": (("results", "pages", "documents", "entries", "items"), True, {
         "raw_and_html": ("Redundant raw HTML or uncleaned source markup when readable markdown/text content is present", (
             "raw_content", "html", "raw_html")),
-        "page_chrome": ("Navigation link bars, cookie/privacy banners, footers, social-share links, and repeated boilerplate in extracted pages", (
+        "page_chrome": ("Navigation link bars, cookie/privacy banners, footers, and social-share boilerplate in extracted pages", (
             "content", "markdown", "text")),
         "links_and_media": ("Images, thumbnails, favicons, links, citations, and screenshots", (
             "images", "thumbnails", "favicons", "links", "citations", "screenshots")),
         "metadata": ("Raw metadata, headers, debug, opengraph, and trace fields", (
-            "metadata", "headers", "raw", "debug", "trace", "opengraph", "status_code")),
+            "metadata", "headers", "raw", "debug", "trace", "opengraph")),
     }),
 }
 
@@ -156,9 +156,8 @@ _MCP_DOC_NOUNS = frozenset({
     "url", "urls", "web", "webpage", "site",
 })
 _COOKIE_CHROME_PHRASES = (
-    "accept all cookies", "accept cookies", "reject all cookies", "cookie settings",
-    "cookie policy", "cookie preferences", "manage cookies", "we use cookies",
-    "uses cookies to", "necessary cookies", "your privacy choices", "privacy choices",
+    "accept all cookies", "reject all cookies", "manage cookie preferences",
+    "cookie preferences", "we use cookies", "uses cookies to", "your privacy choices",
 )
 _FOOTER_CHROME_PHRASES = (
     "all rights reserved", "subscribe to our newsletter", "sign up for our newsletter",
@@ -478,11 +477,11 @@ def _is_standalone_image_line(stripped: str) -> bool:
     return False
 
 
-def _is_chrome_boilerplate_line(stripped: str) -> bool:
+def _is_chrome_boilerplate_line(stripped: str, *, strip_images: bool = False) -> bool:
     """Detect obvious standalone nav/cookie/footer chrome outside code fences in O(n)."""
     if not stripped or stripped.startswith("#"):
         return False
-    if _is_standalone_image_line(stripped):
+    if strip_images and _is_standalone_image_line(stripped):
         return True
     low = " ".join(stripped.lower().split())
     if low in _NAV_EXACT_CHROME:
@@ -521,38 +520,80 @@ def _fence_marker(stripped: str) -> tuple[str, int] | None:
 
 def _strip_page_chrome(
     text: str,
-    seen_boilerplate: set[str] | None = None,
-    record_seen: set[str] | None = None,
+    *,
+    strip_images: bool = False,
 ) -> str:
-    """Strip web-page chrome in O(n) time while preserving fenced code blocks, headings, and prose."""
+    """Strip explicit header/footer web-page chrome in O(n) while keeping article body and code fences verbatim."""
     lines = text.splitlines()
+    if not lines:
+        return ""
+    fenced = [False] * len(lines)
     first_heading_idx: int | None = None
     scan_fence: tuple[str, int] | None = None
     for idx, raw_line in enumerate(lines):
         stripped = raw_line.strip()
         marker = _fence_marker(stripped)
         if scan_fence is not None:
-            if marker is not None and marker[0] == scan_fence[0] and marker[1] >= scan_fence[1] and not stripped[marker[1] :].strip():
+            fenced[idx] = True
+            if (
+                marker is not None
+                and marker[0] == scan_fence[0]
+                and marker[1] >= scan_fence[1]
+                and not stripped[marker[1] :].strip()
+            ):
                 scan_fence = None
             continue
         if marker is not None:
+            fenced[idx] = True
             scan_fence = marker
             continue
-        if stripped.startswith("#"):
+        if first_heading_idx is None and stripped.startswith("#"):
             first_heading_idx = idx
-            break
+
+    # Header chrome zone: strictly before the first heading (capped at 30 lines), or when
+    # no heading exists, only the contiguous leading chrome prefix from line 0.
     if first_heading_idx is not None:
-        top_zone_end = min(first_heading_idx, 20)
-        tail_zone_start = max(first_heading_idx + 1, len(lines) - min(6, len(lines) // 5))
+        header_end = min(first_heading_idx, 30)
     else:
-        top_zone_end = min(12, len(lines) // 4)
-        tail_zone_start = len(lines) - min(6, len(lines) // 5)
+        i = 0
+        while i < len(lines) and not fenced[i]:
+            stripped = lines[i].strip()
+            if not stripped or _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
+                i += 1
+            elif _is_pure_nav_link_line(stripped):
+                run = i
+                while run < len(lines) and not fenced[run] and _is_pure_nav_link_line(lines[run].strip()):
+                    run += 1
+                if run - i >= _NAV_LINK_CLUSTER_MIN:
+                    i = run
+                else:
+                    break
+            else:
+                break
+        header_end = i
+
+    # Trailing footer chrome zone: only contiguous trailing chrome/footer lines at the very end.
+    floor = first_heading_idx + 1 if first_heading_idx is not None else header_end
+    j = len(lines) - 1
+    while j >= floor and not fenced[j]:
+        stripped = lines[j].strip()
+        if not stripped or _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
+            j -= 1
+        elif _is_pure_nav_link_line(stripped):
+            run = j
+            while run >= floor and not fenced[run] and _is_pure_nav_link_line(lines[run].strip()):
+                run -= 1
+            if j - run >= _NAV_LINK_CLUSTER_MIN:
+                j = run
+            else:
+                break
+        else:
+            break
+    footer_start = j + 1
 
     out: list[str] = []
     nav_buffer: list[str] = []
-    in_fence: tuple[str, int] | None = None
     blank_run = 0
-    page_seen: set[str] = set()
 
     def _flush_nav() -> None:
         nonlocal blank_run
@@ -563,20 +604,15 @@ def _strip_page_chrome(
             blank_run = 0
         nav_buffer.clear()
 
-    for idx, raw_line in enumerate(lines):
-        stripped = raw_line.strip()
-        marker = _fence_marker(stripped)
-        if in_fence is not None:
-            out.append(raw_line)
-            if marker is not None and marker[0] == in_fence[0] and marker[1] >= in_fence[1] and not stripped[marker[1] :].strip():
-                in_fence = None
-            continue
-        if marker is not None:
+    # 1. Clean leading header chrome zone (explicit chrome patterns only; no arbitrary prose dedup).
+    for idx in range(header_end):
+        raw_line = lines[idx]
+        if fenced[idx]:
             _flush_nav()
-            in_fence = marker
             blank_run = 0
             out.append(raw_line)
             continue
+        stripped = raw_line.strip()
         if not stripped:
             _flush_nav()
             blank_run += 1
@@ -587,26 +623,28 @@ def _strip_page_chrome(
             nav_buffer.append(raw_line)
             continue
         _flush_nav()
-        if _is_chrome_boilerplate_line(stripped):
+        if _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
             continue
-        norm = " ".join(stripped.split())
-        in_chrome_zone = idx < top_zone_end or idx >= tail_zone_start
-        if (
-            seen_boilerplate is not None
-            and in_chrome_zone
-            and not stripped.startswith("#")
-            and _TAIL_DEDUP_MIN_LINE_CHARS <= len(norm) <= 240
-        ):
-            if norm in seen_boilerplate:
-                continue
-            page_seen.add(norm)
         blank_run = 0
         out.append(raw_line)
     _flush_nav()
-    if record_seen is not None:
-        record_seen.update(page_seen)
-    elif seen_boilerplate is not None:
-        seen_boilerplate.update(page_seen)
+
+    # 2. Preserve article body verbatim (only collapse multi-blank runs outside code fences).
+    for idx in range(header_end, footer_start):
+        raw_line = lines[idx]
+        if fenced[idx]:
+            blank_run = 0
+            out.append(raw_line)
+            continue
+        if not raw_line.strip():
+            blank_run += 1
+            if blank_run <= 1 and out:
+                out.append("")
+            continue
+        blank_run = 0
+        out.append(raw_line)
+
+    # 3. Trailing footer chrome zone [footer_start, len(lines)) is omitted by construction.
     while out and not out[-1].strip():
         out.pop()
     return "\n".join(out)
@@ -616,7 +654,7 @@ def _project_records(
     records: list[dict[str, Any]],
     version: str,
     omitted: list[str],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Apply full-group drops and optional ranked tail-snippet or web-extract chrome compaction."""
     compact_tail = (
         version == "search_results_v1"
@@ -624,6 +662,7 @@ def _project_records(
         and "snippets_and_content" not in omitted
     )
     strip_chrome = version == "web_extract_v1" and "page_chrome" in omitted
+    strip_images = strip_chrome and "links_and_media" in omitted
     drop_raw_html = version == "web_extract_v1" and "raw_and_html" in omitted
     transform_groups = {"tail_snippets", "page_chrome", "raw_and_html"}
     drop_groups = [gid for gid in omitted if gid not in transform_groups]
@@ -631,24 +670,31 @@ def _project_records(
     tail_fields = SCHEMAS["search_results_v1"][2]["tail_snippets"][1] if compact_tail else ()
     chrome_fields = SCHEMAS["web_extract_v1"][2]["page_chrome"][1] if strip_chrome else ()
     seen_lines: set[str] = set()
-    seen_page_lines: set[str] | None = set() if (strip_chrome and len(records) > 1) else None
     projected: list[dict[str, Any]] = []
+    dropped_any_raw = False
     for index, record in enumerate(records):
         item = _project(record, drop) if drop else dict(record)
+        # Clean page chrome BEFORE evaluating raw_and_html so a chrome-only readable stub
+        # never causes raw_content/html to be dropped and leave the page empty.
+        if strip_chrome:
+            cleaned_map: dict[str, str] = {}
+            for key in chrome_fields:
+                val = item.get(key)
+                if isinstance(val, str) and key not in MANDATORY_KEYS:
+                    cleaned_map[key] = _strip_page_chrome(val, strip_images=strip_images)
+            has_any_text_after = any(cleaned.strip() for cleaned in cleaned_map.values()) or any(
+                isinstance(item.get(raw_key), str) and item[raw_key].strip()
+                for raw_key in _EXTRACT_RAW_KEYS
+            )
+            if has_any_text_after:
+                item.update(cleaned_map)
         if drop_raw_html and any(
             isinstance(item.get(key), str) and item[key].strip() for key in _EXTRACT_READABLE_KEYS
         ):
             for raw_key in _EXTRACT_RAW_KEYS:
-                if raw_key not in MANDATORY_KEYS:
+                if raw_key not in MANDATORY_KEYS and raw_key in item:
                     item.pop(raw_key, None)
-        if strip_chrome:
-            record_seen: set[str] | None = set() if seen_page_lines is not None else None
-            for key in chrome_fields:
-                val = item.get(key)
-                if isinstance(val, str) and key not in MANDATORY_KEYS:
-                    item[key] = _strip_page_chrome(val, seen_page_lines, record_seen)
-            if seen_page_lines is not None and record_seen:
-                seen_page_lines.update(record_seen)
+                    dropped_any_raw = True
         if compact_tail:
             if index < TAIL_SNIPPET_KEEP_TOP:
                 for key in tail_fields:
@@ -664,7 +710,12 @@ def _project_records(
                     if isinstance(val, str) and key not in MANDATORY_KEYS:
                         item[key] = _trim_snippet_text(val, seen_lines)
         projected.append(item)
-    return projected
+    actual_omitted = (
+        [gid for gid in omitted if gid != "raw_and_html"]
+        if (drop_raw_html and not dropped_any_raw)
+        else list(omitted)
+    )
+    return projected, actual_omitted
 
 
 class PredictiveProjector:
@@ -1074,16 +1125,7 @@ class PredictiveProjector:
         container, records = match
         if "tail_snippets" in omitted and "snippets_and_content" in omitted:
             omitted = [gid for gid in omitted if gid != "tail_snippets"]
-        if (
-            version == "web_extract_v1"
-            and "raw_and_html" in omitted
-            and not any(
-                any(isinstance(r.get(k), str) and r[k].strip() for k in _EXTRACT_READABLE_KEYS)
-                and any(k in r for k in _EXTRACT_RAW_KEYS)
-                for r in records
-            )
-        ):
-            omitted = [gid for gid in omitted if gid != "raw_and_html"]
+        projected_records, omitted = _project_records(records, version, omitted)
         if not omitted:
             self._count("policy_retain")
             self._record_event(
@@ -1091,7 +1133,6 @@ class PredictiveProjector:
                 raw_bytes=size, session_id=session_id, turn_id=turn_id,
             )
             return None
-        projected_records = _project_records(records, version, omitted)
         artifact_id = secrets.token_hex(12)
         archive_path = self._prepare_archive_path(artifact_id)
         if archive_path is None:
