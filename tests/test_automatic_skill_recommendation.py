@@ -148,6 +148,7 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
         import hermes_switchyard
 
         context = _Context({
+            "automatic_skill_recommendation": True,
             "automatic_skill_routing_mode": "local_only",
             "automatic_skill_consumer_mode": "advisory",
             "automatic_skill_candidates": [
@@ -191,6 +192,7 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
             return f"LOADED SKILL: {name}"
 
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=[
                 {"name": "docker-management", "description": "Manage Docker containers and Compose services."},
                 {"name": "network-printer-operations", "description": "Operate network printers and scanners."},
@@ -249,6 +251,7 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
     def test_typed_consumer_respects_explicit_skill_override(self):
         loaded = []
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=[
                 {"name": "docker-management", "description": "Manage Docker containers and Compose services."},
                 {"name": "network-printer-operations", "description": "Operate network printers and scanners."},
@@ -280,6 +283,7 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
         import hermes_switchyard
 
         context = _Context({
+            "automatic_skill_recommendation": True,
             "automatic_skill_candidates": [
                 {"name": "docker-management", "description": "Manage Docker containers."},
             ],
@@ -342,6 +346,7 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
 
         def build_context(settings=None):
             return _Context({
+                "automatic_skill_recommendation": True,
                 "automatic_skill_candidates": [
                     {"name": "docker-management", "description": "Manage Docker containers"},
                 ],
@@ -496,6 +501,7 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
             }
 
         hook = build_pre_llm_call_hook(
+            enabled=True,
             hosted_enabled=True,
             hosted_mode="always",
             public_or_sanitized_data_ack=True,
@@ -545,6 +551,7 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
             return DecisionClient(api_key="fixture-key", transport=transport)
 
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=[
                 {"name": "docker-management", "description": "SYNTHETIC_CONFIGURED_DESCRIPTION_MARKER private operator metadata"},
                 {"name": "printer", "description": "Operate network printers"},
@@ -858,6 +865,7 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
             raise AssertionError("restricted turn must not construct hosted client")
 
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=[{"name": "docker-management", "description": "Docker"}],
             hosted_enabled=True,
             public_or_sanitized_data_ack=True,
@@ -1104,6 +1112,7 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
             }
 
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=[{
                 "name": "docker-management",
                 "description": "SYNTHETIC_CANDIDATE_DESCRIPTION_MARKER",
@@ -1153,7 +1162,10 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
             )
             shutil.copytree(root, plugin)
             (home / "config.yaml").write_text(
-                "plugins:\n  enabled:\n    - hermes-switchyard\n", encoding="utf-8"
+                "plugins:\n  enabled:\n    - hermes-switchyard\n"
+                "  entries:\n    hermes-switchyard:\n      settings:\n"
+                "        automatic_skill_recommendation: true\n",
+                encoding="utf-8",
             )
             empty_bundled = workspace / "empty-bundled"
             empty_bundled.mkdir()
@@ -1271,6 +1283,7 @@ class AutomaticAdoptionContractTests(HermesHomeTestCase):
             return DecisionClient(api_key="fixture-key", transport=transport)
 
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=[
                 {"name": "docker-management", "description": "Manage Docker containers and Compose services."},
                 {"name": "network-printer-operations", "description": "Operate network printers and scanners."},
@@ -1313,6 +1326,7 @@ class AutomaticAdoptionContractTests(HermesHomeTestCase):
             raise AssertionError("advisory consumer must not construct hosted client")
 
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=[
                 {"name": "docker-management", "description": "Manage Docker containers and Compose services."},
             ],
@@ -1356,6 +1370,7 @@ class AutomaticAdoptionContractTests(HermesHomeTestCase):
 
         loaded = []
         on = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=candidates,
             routing_mode="local_only",
             consumer_mode="load",
@@ -1406,6 +1421,7 @@ class CopilotAdoptionContractFollowupTests(HermesHomeTestCase):
             },
         )
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=[
                 {"name": "docker-management", "description": "Manage Docker containers."},
             ],
@@ -1450,6 +1466,7 @@ class CopilotAdoptionContractFollowupTests(HermesHomeTestCase):
             raise AssertionError("mandatory-excluding candidates must not host")
 
         hook = build_pre_llm_call_hook(
+            enabled=True,
             configured_candidates=[
                 {"name": "docker-management", "description": "Manage Docker containers and Compose services."},
             ],

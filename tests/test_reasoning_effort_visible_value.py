@@ -120,7 +120,7 @@ class DefaultReceiptTests(unittest.TestCase):
             def register_middleware(self, *_a, **_k):
                 pass
 
-        receipt = register_reasoning_effort_adapter(Ctx(), client_factory=None)
+        receipt = register_reasoning_effort_adapter(Ctx(), enabled=True, client_factory=None)
         self.assertTrue(receipt["settings"]["receipt_line"])
         self.assertEqual(receipt["settings"]["receipt_mode"], "auto")
 

@@ -58,7 +58,6 @@ class PluginManifestSchemaTests(unittest.TestCase):
                 "pre_llm_call",
                 "post_llm_call",
                 "post_tool_call",
-                "transform_llm_output",
                 "post_api_request",
             ],
         )

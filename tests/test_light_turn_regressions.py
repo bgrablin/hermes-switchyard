@@ -41,6 +41,7 @@ class LightTurnRegressionTests(HermesHomeTestCase):
             for early in (False, True):
                 with self.subTest(verb=verb, early=early):
                     hook = automatic.build_pre_llm_call_hook(
+                        enabled=True,
                         consumer_mode="advisory", routing_mode="hosted_sanitized",
                         early_light_bypass_before_discover=early,
                         client_factory=mock.Mock(side_effect=AssertionError("no hosted call")),

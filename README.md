@@ -166,9 +166,9 @@ The complete list of what Switchyard adds to Hermes:
 
 | Surface | Available now | Default |
 | --- | --- | --- |
-| Tools (7) | `jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, `jev_session_search_rerank`, `jev_computer_use` | Callable when the matching toolset is selected (see [Toolsets](#toolsets-and-session-exposure)) |
-| Hooks (7) | `pre_llm_call` (skill routing and effort capture), `post_llm_call` (clears capture), `post_tool_call` (reconsiders effort, notes skill re-fetches), `transform_llm_output` (receipt line), `post_api_request` (token counts); optional `pre_tool_call` (requests approval) and `transform_tool_result` (output handling and stuck advice) | First five on after install; new tool hooks opt-in |
-| Middleware (1) | `llm_request` sets the reasoning effort for each request | On when your Hermes version supports it (0.21.4+) |
+| Tools (7) | `jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, `jev_session_search_rerank`, `jev_computer_use` | Callable when the `hermes_switchyard` toolset is selected (see [Toolsets](#toolsets-and-session-exposure)); `jev_computer_use` also needs `computer_use_enabled: true` |
+| Hooks (6) | `pre_llm_call` (skill routing and effort capture), `post_llm_call` (clears capture), `post_tool_call` (reconsiders effort, notes skill re-fetches), `post_api_request` (token counts); optional `pre_tool_call` (requests approval) and `transform_tool_result` (output handling and stuck advice) | All opt-in |
+| Middleware (1) | `llm_request` sets the reasoning effort for each request | Opt-in: registered only when `adaptive_reasoning_effort` or `defer_switchyard_tool_schemas` is `true` (Hermes 0.21.4+) |
 | CLI | `hermes switchyard setup`, `status`, `test`, `receipt`, `stats`, `guide`, `ensure-toolsets`, `cleanup` (alias: `hermes hermes-switchyard ...` in 0.6.1+ if another plugin claims `switchyard`) | Run when you want |
 | CLI (offline) | `hermes switchyard lint-skills [--json]` flags ambiguous descriptions ([guide](docs/LINT-SKILLS.md)); `hermes switchyard scan-catalog PATH` reviews package/MCP content with hashes and coverage gaps ([guide](docs/FEATURE-EXPANSION.md)) | Explicit only; no network, no edits |
 | Local report | `hermes switchyard wow` and `/switchyard wow` summarize what Switchyard recorded locally, including `recorded_cost` (routing receipts only) and `skills_refetched` ([guide](docs/WOW-LOCAL-REPORT.md)) | Last 7 days; read-only |
@@ -181,7 +181,7 @@ What each tool is for:
 - **`jev_session_search_rerank`** reorders Hermes' past-session search results for recall questions.
 - **`jev_computer_use`** drives a public web page or a desktop app, one Jev decision per step.
 
-`hermes plugins doctor` reports seven hook registrations by default, or eight with source prefetch enabled, because several handlers share `pre_llm_call` and `post_tool_call`. The manifest lists seven distinct hook kinds, including two optional tool hooks.
+`hermes plugins doctor` reports zero hook registrations by default, or one with source prefetch enabled. With the opt-in features on, several handlers share `pre_llm_call` and `post_tool_call`. The manifest lists six distinct hook kinds, including two optional tool hooks.
 
 ### Automatic source prefetch (opt-in pilot)
 
@@ -211,23 +211,21 @@ When a run thinks it's finished, it returns a *completion candidate* with `verif
 
 ## Toolsets and session exposure
 
-Hermes only lets a session call a plugin tool when that tool's **toolset** is turned on. Switchyard registers its seven tools under two toolsets:
+Hermes only lets a session call a plugin tool when that tool's **toolset** is turned on. Switchyard registers its seven tools under one toolset:
 
 | Toolset | Tools |
 | --- | --- |
-| `computer_use` | `jev_computer_use` |
-| `hermes_switchyard` | `jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, `jev_session_search_rerank` |
+| `hermes_switchyard` | `jev_assess`, `jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_model_route_approved`, `jev_session_search_rerank`, `jev_computer_use` |
 
-With Hermes' default selection, both are on, and `hermes switchyard setup` adds them to your CLI toolsets. One exception: if Hermes' coding focus mode (`agent.coding_context: focus`) is active, it overrides that list for sessions without `-t`. Check with `hermes switchyard status --json`. Watch out when you pin toolsets with `-t`: a pin **replaces** the defaults.
+With Hermes' default selection, it is on, and `hermes switchyard setup` adds it to your CLI toolsets. `jev_computer_use` stays hidden until you set `computer_use_enabled: true`; desktop runs still use Hermes' own computer use tool. One exception: if Hermes' coding focus mode (`agent.coding_context: focus`) is active, it overrides that list for sessions without `-t`. Check with `hermes switchyard status --json`. Watch out when you pin toolsets with `-t`: a pin **replaces** the defaults.
 
-- Pinning only `computer_use` leaves out the six decision tools.
-- Pinning only `hermes_switchyard` leaves out computer use.
+- Pinning only `hermes_switchyard` exposes the six decision tools, plus computer use when it is enabled.
 - A pin listing only other toolsets exposes none of the seven tools.
 
-To expose all seven in one CLI session:
+To expose all seven in one CLI session, enable computer use and run:
 
 ```text
-hermes -t computer_use,hermes_switchyard chat
+hermes -t hermes_switchyard chat
 ```
 
 `hermes switchyard status --json` tells you what a **fresh** session would get. It reports "registered" (Hermes knows the tool) and "callable" (the session can use it) separately. See [Confirm what a session exposes](docs/SETUP.md#confirm-what-a-session-exposes).

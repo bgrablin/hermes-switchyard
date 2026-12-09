@@ -13,8 +13,8 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping, Sequence
 
-# Plugin toolset only — jev_computer_use rides Hermes' computer_use toolset and
-# is never deferred by this module.
+# Decision tools only — jev_computer_use is never deferred by this module; Hermes
+# tool_search can defer it with the rest of the hermes_switchyard toolset.
 DEFERRED_SWITCHYARD_TOOL_NAMES = frozenset(
     {
         "jev_assess",

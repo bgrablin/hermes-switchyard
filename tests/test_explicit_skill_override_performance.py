@@ -121,6 +121,7 @@ class ExplicitSkillRegistryTests(HermesHomeTestCase):
                 client = mock.Mock(side_effect=AssertionError("explicit overrides must not call a provider"))
                 loader = mock.Mock(side_effect=AssertionError("explicit overrides must not load a skill"))
                 hook = automatic.build_pre_llm_call_hook(
+                    enabled=True,
                     configured_candidates=[configured],
                     routing_mode="hosted_sanitized",
                     public_or_sanitized_data_ack=True,

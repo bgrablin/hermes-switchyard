@@ -2154,7 +2154,7 @@ def _mark_persist_failure(metadata: dict[str, Any], failed: bool) -> None:
 
 def build_pre_llm_call_hook(
     *,
-    enabled: bool = True,
+    enabled: bool = False,
     configured_candidates: Any = None,
     routing_mode: str | None = None,
     hosted_enabled: bool | None = None,
@@ -2172,7 +2172,7 @@ def build_pre_llm_call_hook(
     mandatory_skills: Any = (),
     honor_no_skill_gate: bool = False,
     light_turn_bypass: bool = True,
-    early_light_bypass_before_discover: bool = False,
+    early_light_bypass_before_discover: bool = True,
     two_stage: TwoStageConfig | None = None,
     excerpt_loader: Callable[[str], Any] | None = None,
     environ: Mapping[str, str] | None = None,

@@ -44,6 +44,7 @@ def _loader(calls=None, body=BODY):
 
 def _hook(**overrides):
     options = {
+        "enabled": True,
         "configured_candidates": CANDIDATES,
         "routing_mode": "local_only",
         "consumer_mode": "load",
@@ -347,6 +348,7 @@ class _Context:
 
 class RegisterWiringTests(HermesHomeTestCase):
     SETTINGS = {
+        "automatic_skill_recommendation": True,
         "automatic_skill_candidates": CANDIDATES,
         "automatic_skill_routing_mode": "local_only",
         "automatic_skill_consumer_mode": "load",

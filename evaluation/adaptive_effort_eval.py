@@ -635,6 +635,7 @@ def child_environment(workspace: Path, home: Path, bundled: Path, *, live: bool)
 def _config_yaml(jev_provider: str) -> str:
     return ("plugins:\n  enabled: [hermes-switchyard]\n  entries:\n    hermes-switchyard:\n"
             "      settings:\n        automatic_skill_recommendation: false\n"
+            "        adaptive_reasoning_effort: true\n"
             f"        jev_provider: {jev_provider}\n")
 
 

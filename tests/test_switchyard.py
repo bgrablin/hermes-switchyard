@@ -1433,8 +1433,8 @@ class PluginEntryPointTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertIn(
-            "Automatic hosted skill routing is on by default (`hosted_sanitized` + `load`); "
-            "change it with `plugins.entries.hermes-switchyard.settings.automatic_skill_routing_mode`.",
+            "Automatic skill routing is off by default; opt in with "
+            "`plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation: true`.",
             stdout.getvalue(),
         )
 
@@ -1515,7 +1515,7 @@ class PluginEntryPointTests(unittest.TestCase):
         self.assertEqual(client.call_count, 0)
         self.assertEqual(context.dispatch_calls, [])
 
-    def test_jev_computer_use_registers_in_computer_use_toolset(self):
+    def test_jev_computer_use_registers_in_the_plugin_toolset(self):
         import hermes_switchyard
 
         class Context:
@@ -1539,7 +1539,7 @@ class PluginEntryPointTests(unittest.TestCase):
 
         context = Context()
         hermes_switchyard.register(context)
-        self.assertEqual(context.toolsets["jev_computer_use"], "computer_use")
+        self.assertEqual(context.toolsets["jev_computer_use"], "hermes_switchyard")
         for name in ("jev_assess", "jev_skill_select", "jev_skill_select_many", "jev_model_route", "jev_session_search_rerank"):
             self.assertEqual(context.toolsets[name], "hermes_switchyard")
 
@@ -1550,8 +1550,8 @@ class PluginEntryPointTests(unittest.TestCase):
             def __init__(self):
                 self.checks = {}
 
-            def get_config(self, _key, default=None):
-                return default
+            def get_config(self, key, default=None):
+                return True if key == "computer_use_enabled" else default
 
             def register_auxiliary_task(self, *_args, **_kwargs):
                 pass
@@ -1644,9 +1644,15 @@ class PluginEntryPointTests(unittest.TestCase):
         context = Context()
         with mock.patch.object(hermes_switchyard.sys, "platform", "win32"):
             hermes_switchyard.register(context)
+        self.assertNotIn("hermes-switchyard.computer-use", context.prompts)
+
+        context = Context()
+        context.get_config = lambda key, default=None: True if key == "computer_use_enabled" else default
+        with mock.patch.object(hermes_switchyard.sys, "platform", "win32"):
+            hermes_switchyard.register(context)
         prompt, options = context.prompts["hermes-switchyard.computer-use"]
-        self.assertIn("registered by default", prompt)
-        self.assertIn("computer_use toolset is enabled", prompt)
+        self.assertLessEqual(len(prompt), options["max_chars"])
+        self.assertIn("hermes_switchyard toolset is enabled", prompt)
         self.assertIn("Windows, macOS, and Linux", prompt)
         self.assertIn("public_or_sanitized_data_ack", prompt)
         self.assertIn("not blanket egress authorization", prompt)

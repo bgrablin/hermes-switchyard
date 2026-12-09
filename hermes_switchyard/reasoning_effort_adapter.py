@@ -671,8 +671,8 @@ def _set_effort_mapping(mapping: dict[str, Any], level: str) -> dict[str, Any]:
     return out
 
 
-# The receipt line that ``transform_llm_output`` appends: a blank line, then one line that
-# ``turn_receipt_line`` builds. Only these closed shapes at the end of an assistant turn match.
+# The receipt line that ``transform_llm_output`` appended in earlier releases: a blank line,
+# then one line that ``turn_receipt_line`` builds. Only these closed shapes at the end of an assistant turn match.
 # The legacy ``switchyard: effort …`` shape is kept so /resume history still strips old lines.
 # Plain ``Reasoning: …`` is constrained to the exact closed sets ``turn_receipt_line`` emits so
 # ordinary assistant text (for example a sentence that happens to start with Reasoning:) is kept.
@@ -735,10 +735,11 @@ def _strip_receipt_content(content: Any) -> Any:
 def strip_receipt_lines(request: Mapping[str, Any]) -> Mapping[str, Any]:
     """Remove Switchyard receipt lines from earlier assistant turns in an outbound request.
 
-    The receipt line is for the user. Hermes stores the ``transform_llm_output`` result in the
-    session, so without this step the next request replays the line to the model. The step
-    covers Chat Completions and Anthropic ``messages`` and Codex/Responses ``input``. It
-    changes only assistant items and only a trailing line with the exact receipt shape.
+    Earlier releases appended the receipt line through ``transform_llm_output``, and Hermes
+    stored that result in the session, so without this step the next request replays the line
+    to the model. The step covers Chat Completions and Anthropic ``messages`` and
+    Codex/Responses ``input``. It changes only assistant items and only a trailing line with
+    the exact receipt shape.
     Returns *request* itself when nothing changed.
     """
     out: dict[str, Any] | None = None
@@ -2624,8 +2625,8 @@ class ReasoningEffortController:
     ) -> dict[str, Any] | None:
         """llm_request middleware: remove replayed receipt lines, then apply adaptive effort.
 
-        Hermes stores the ``transform_llm_output`` result, so an earlier reply can carry the
-        receipt line. The line is for the user, so the model never gets it back.
+        Earlier releases stored a receipt line in replies through ``transform_llm_output``, so a
+        resumed session can still carry one. The line was for the user; the model never gets it.
         """
         raw_request = request if isinstance(request, Mapping) else {}
         try:
@@ -3444,7 +3445,7 @@ def _register_report_only_command(ctx: Any, reason: str) -> bool:
 def register_reasoning_effort_adapter(
     ctx: Any,
     *,
-    enabled: bool = True,
+    enabled: bool = False,
     default_effort: str = DEFAULT_EFFORT,
     client_factory: Callable[[], Any] | None = None,
     public_or_sanitized_data_ack: bool = True,
@@ -3453,13 +3454,18 @@ def register_reasoning_effort_adapter(
     exclude_models: Any = None,
     allow_raise: Any = False,
     record_decision: Callable[[dict[str, Any]], Any] | None = None,
-    step_adaptation: Any = True,
+    step_adaptation: Any = False,
     receipt_mode: Any = None,
     receipt_line: Any = None,
     client_identity: Callable[[], Any] | None = None,
     register_llm_request: bool = True,
 ) -> dict[str, Any]:
-    """Register llm_request middleware, turn and tool hooks, and ``/switchyard``."""
+    """Register llm_request middleware, turn and tool hooks, and ``/switchyard``.
+
+    Off by default. ``transform_llm_output`` is never registered: Hermes stores that hook's
+    result in the session, so no receipt line is appended to replies. ``strip_receipt_lines``
+    still removes lines that older releases persisted.
+    """
     global _LAST_REGISTRATION, _ACTIVE_LLM_REQUEST_CALLBACK
     _ACTIVE_LLM_REQUEST_CALLBACK = None
     seam = probe_llm_request_middleware_seam(ctx)
@@ -3544,7 +3550,6 @@ def register_reasoning_effort_adapter(
     register_hook = getattr(ctx, "register_hook", None)
     post_tool_registered = False
     pre_llm_registered = False
-    receipt_line_registered = False
     usage_registered = False
     if callable(register_hook):
         try:
@@ -3559,12 +3564,6 @@ def register_reasoning_effort_adapter(
             pre_llm_registered = True
         except Exception:  # noqa: BLE001 -- without capture the user's level is kept
             pre_llm_registered = False
-        try:
-            # Clears per-turn summaries; adds the receipt line only when the user turned it on.
-            register_hook("transform_llm_output", controller.build_transform_llm_output_hook())
-            receipt_line_registered = True
-        except Exception:  # noqa: BLE001 -- the receipt line is optional display
-            receipt_line_registered = False
         try:
             # Reads only the usage token counts, for the measured saved-token estimate.
             register_hook("post_api_request", controller.build_post_api_request_hook())
@@ -3606,7 +3605,7 @@ def register_reasoning_effort_adapter(
         "settings": settings,
         "post_tool_call_registered": post_tool_registered,
         "pre_llm_call_registered": pre_llm_registered,
-        "transform_llm_output_registered": receipt_line_registered,
+        "transform_llm_output_registered": False,
         "post_api_request_registered": usage_registered,
         "command_registered": command_registered,
         "client_pool_close_registered": pool_close_registered,
