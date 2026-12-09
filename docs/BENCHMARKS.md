@@ -4,14 +4,16 @@
 
 On December 8, 2026, Switchyard commit `b97c4617d4114a8e3aff5f22e265273dc672e28d` ran **177 live whole-turn Hermes Agent v1.0.0 sessions** (**336 main-model API calls**, **0 errors**, **100% complete token/cache usage**) through `evaluation/benchmark/native_ab.py --live` in hermetic temporary homes (`HERMES_DISABLE_LAZY_INSTALLS=1`, provider `nous` / model `openai/gpt-6.2-sol`, `reasoning_effort: high`, Jev via OpenRouter `typesafe/jev-1.13`).
 
+**Scope of this re-baseline:** These tables re-baseline whole-turn automatic skill routing (`large-72`, `scaled-247`) and adaptive reasoning effort (`small-12` ABBA) on Hermes Agent v1.0.0. The historical single-turn selector, model-route, typed-assess, and computer-use microbenches further below were not re-run in this pass and retain their earlier recorded revisions (`v0.6.2`, `v0.6.0`, and `v0.5.0`).
+
 ### Summary: what is proven vs. still opt-in
 
 | Feature | Live result vs. stock Hermes v1.0.0 | Default posture |
 | --- | --- | --- |
-| Safe default install (`light_turn_bypass: true`, opt-in hooks off) | Zero `pre_llm_call` hooks registered on the `effort-off` control arm; zero hot-path overhead when features are off. | **Default-on** |
+| Safe default install (`light_turn_bypass: true`, opt-in hooks off) | Switchyard registered zero `pre_llm_call` hooks on the `effort-off` control arm (the benchmark's `e2e-observer` still ran its own `pre_llm_call` hook for telemetry, so bare plugin-load overhead was not isolated separately). | **Default-on** |
 | Automatic skill routing — `hosted_detail: descriptions` | **0.0% refetch rate (0/53 preloads across all Switchyard arms)**. On `large-72` (`general`), cut API calls **−18.4%** (`38 → 31`), total tokens **−11.2%** vs. `stock@60` (**−32.8%** vs. `stock@256`), `skill_view` calls **−28.6%**, and median wall time **−10.5%** with tied recall (`17/19`). On `scaled-247` (`code` + `coding_context: focus`), saved 1 full round-trip and `7.0K–7.8K` tokens on 9 single-skill turns, but aggregate wall time was slower (`210.1 s` vs. `170.0 s`; median `+2.9%`) due to multi-skill follow-on exploration and Switchyard's bundled operations skill loading on Hermes-meta prompts. | **Opt-in (`default: false`)**; prefer `descriptions` over `compact_descriptions` |
 | Automatic skill routing — `hosted_detail: compact_descriptions` | Preloaded only `26.3%` (`large-72`) and `27.3%` (`scaled-247`) vs. `57.9%–59.1%` for two-stage `descriptions`. Packing 72+ 120-char snippets into Stage 1 diluted Jev 1.13 confidence and increased abstentions. | **Opt-in (`default: false`)**; not recommended over `descriptions` |
-| Adaptive reasoning effort (`PR #268` warm-cache latch) | **Passed all 3 ABBA gates** (`small-12`, 16 turns): **−9.8%** median wall time (`27,044 → 24,390 ms`), **−47.7%** median reasoning tokens (`162.5 → 85.0`), **−0.5%** total tokens, cache-read ratio within gate (`0.2369 → 0.2088`, `−2.81 pp`). One block still lost `~1,730` cached tokens on a `high → low` drop because the ~4K-token session stayed below `WARM_CACHE_LATCH_TOKENS` (`16,384`) even after `post_api_request` reported `1,046` live `cache_read_tokens`. | **Opt-in (`default: false`)** until observed-cache latch threshold is tuned for `<16K` cached prefixes and re-verified |
+| Adaptive reasoning effort (`PR #268` warm-cache latch) | **Passed all 3 ABBA gates** (`small-12`, 16 turns): **−9.8%** median wall time (`27,044 → 24,390 ms`), **−47.7%** median reasoning tokens (`162.5 → 85.0`), **−0.5%** total tokens, cache-read ratio within gate (`0.2369 → 0.2088`, `−2.81 pp`). One block still lost `~1,730` cached tokens on a `high → low` drop because the ~4K-token session stayed below `WARM_CACHE_LATCH_TOKENS` (`16,000`) even after `post_api_request` reported `1,046` live `cache_read_tokens`. | **Opt-in (`default: false`)** until observed-cache latch threshold is tuned for `<16K` cached prefixes and re-verified |
 | Paired `typesafe/jev-1.13` vs. `typesafe/jev-1.14` | **Not measured** (`TYPESAFE_API_KEY` not configured; OpenRouter workspace guardrails served only `typesafe/jev-1.13`). | Unmeasured boundary |
 
 ### Whole-turn skill routing: `large-72` (`general` cwd, 19 frozen tasks)
@@ -50,7 +52,7 @@ Four 4-turn sessions ran in balanced `A-B-B-A` order (`effort-off` vs. `effort-o
 | Cache-read ratio (median) | 0.2369 | 0.2088 | −2.81 pp | Pass (`on >= off - 0.05`) |
 | Adapted requests / effort transitions | 0 / 0 | 12 / 2 | — | Observed |
 
-**Cache-boundary finding:** Block 2 (`low` throughout, 0 transitions) matched stock's prompt-cache reads (`7,317` vs. `7,301–7,349` cached tokens) and finished in `23,303.5 ms` (`−13.8%` vs. stock median). Block 1 (`low → high → high → low`) lost `~1,730` cached tokens on Turn 3 (`3,502 → 1,797`) when effort dropped from `high` back to `low`, because the ~4K-token session was below `WARM_CACHE_LATCH_TOKENS` (`16,384`) even though `post_api_request` had already reported `1,046` live `cache_read_tokens` on Turn 1.
+**Cache-boundary finding:** Block 2 (`low` throughout, 0 transitions) matched stock's prompt-cache reads (`7,317` vs. `7,301–7,349` cached tokens) and finished in `23,303.5 ms` (`−13.8%` vs. stock median). Block 1 (`low → high → high → low`) lost `~1,730` cached tokens on Turn 3 (`3,502 → 1,797`) when effort dropped from `high` back to `low`, because the ~4K-token session was below `WARM_CACHE_LATCH_TOKENS` (`16,000`) even though `post_api_request` had already reported `1,046` live `cache_read_tokens` on Turn 1.
 
 ### Whole-turn A/B provenance and reproduction
 
@@ -58,27 +60,36 @@ Four 4-turn sessions ran in balanced `A-B-B-A` order (`effort-off` vs. `effort-o
 | --- | --- |
 | Switchyard commit | `b97c4617d4114a8e3aff5f22e265273dc672e28d` |
 | Plugin source hash | `569b2ee6a8e5aedcc56cfd51b90a04e7d71368a0bcc5d1b2f0c44ca89e7c8d10` |
-| Harness SHA-256 (`native_ab.py`) | `1ffe5f6c7894ee1dbde7ae845223d63136ac58daf4510e271f79b79d85ecbcaf` |
+| Harness SHA-256 (`native_ab.py` at collection) | `1ffe5f6c7894ee1dbde7ae845223d63136ac58daf4510e271f79b79d85ecbcaf` (a post-collection follow-up added a `list_plugins()` load check for `effort-off` arms without changing runner behavior) |
 | `fixtures.json` SHA-256 | `3b48ef771091ba8841f0d36dc51d99312b9da8d036c1c6cd7a6e256d7b648452` |
 | `full_catalog_cases.json` SHA-256 | `859d9ac79283084c7cf603fcb7c60d1bda550dc375fae6e8812506bcb9cbc0a3` |
 | Catalog hashes | `small-12`: `c57be9cc…`, `large-72`: `60ed9270…`, `scaled-247`: `39f93820…` |
 | Host & models | Hermes Agent `v1.0.0`, Python `3.14.9`, provider `nous` (`openai/gpt-6.2-sol`), Jev via OpenRouter (`typesafe/jev-1.13`) |
-| Boundaries | Public synthetic fixtures only; single-model main agent (`openai/gpt-6.2-sol`); Jev routing charges and provider latency vary by route; `typesafe/jev-1.14` unmeasured. |
+| Boundaries | Public synthetic fixtures only; single-model main agent (`openai/gpt-6.2-sol`); Jev routing charges and provider latency vary by route; `typesafe/jev-1.14` unmeasured; historical selector/model-route/assess/computer-use microbenches below were not re-run. |
 
 ```text
+# 1. Adaptive reasoning effort ABBA (small-12, general)
 python3 evaluation/benchmark/native_ab.py --suite effort-abba --live --public-synthetic-ack \
   --max-turns 16 --max-iterations 4 --abba-rounds 1 --cwd-mode general \
   --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
 
+# 2a. large-72 stock baselines (desc_limit 60 and 256)
+python3 evaluation/benchmark/native_ab.py --suite skills --live --public-synthetic-ack \
+  --max-turns 38 --max-iterations 4 --catalogs large-72 \
+  --arms stock --desc-limits 60,256 --cwd-mode general \
+  --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
+
+# 2b. large-72 Switchyard arms (desc_limit 60)
 python3 evaluation/benchmark/native_ab.py --suite skills --live --public-synthetic-ack \
   --max-turns 57 --max-iterations 4 --catalogs large-72 \
   --arms switchyard-names,switchyard-descriptions,switchyard-compact-descriptions \
   --desc-limits 60 --cwd-mode general --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
 
+# 3. scaled-247 code workspace with coding_context=focus (stock + Switchyard arms)
 python3 evaluation/benchmark/native_ab.py --suite skills --live --public-synthetic-ack \
-  --max-turns 44 --max-iterations 4 --catalogs scaled-247 \
-  --arms stock,switchyard-descriptions --desc-limits 60 --cwd-mode code --coding-context focus \
-  --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
+  --max-turns 66 --max-iterations 4 --catalogs scaled-247 \
+  --arms stock,switchyard-compact-descriptions,switchyard-descriptions --desc-limits 60 \
+  --cwd-mode code --coding-context focus --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
 ```
 
 ## v0.6.2 measurements

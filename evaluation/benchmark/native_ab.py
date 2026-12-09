@@ -1198,10 +1198,17 @@ class NativeRunner:
             modules = [getattr(cb, "__module__", "") for cb in manager.iter_hook_callbacks("pre_api_request")]
             if not any("e2e_observer" in module or "e2e-observer" in module for module in modules):
                 raise HarnessInvalid("file-backed e2e-observer did not load")
-            if home.arm.switchyard and (home.arm.automatic_skill or home.arm.adaptive_effort):
-                llm = [getattr(cb, "__module__", "") for cb in manager.iter_hook_callbacks("pre_llm_call")]
-                if not any("hermes_switchyard" in module for module in llm):
-                    raise HarnessInvalid("Switchyard pre_llm_call hook did not load")
+            if home.arm.switchyard:
+                loaded = [
+                    info for info in manager.list_plugins()
+                    if info.get("name") == SWITCHYARD_NAME and info.get("enabled") and not info.get("error")
+                ]
+                if not loaded:
+                    raise HarnessInvalid("Switchyard plugin did not load cleanly")
+                if home.arm.automatic_skill or home.arm.adaptive_effort:
+                    llm = [getattr(cb, "__module__", "") for cb in manager.iter_hook_callbacks("pre_llm_call")]
+                    if not any("hermes_switchyard" in module for module in llm):
+                        raise HarnessInvalid("Switchyard pre_llm_call hook did not load")
             db = SessionDB(home.home_dir / "state.db")
             stack.callback(db.close)
         except BaseException:
