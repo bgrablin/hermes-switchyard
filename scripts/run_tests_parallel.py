@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Run the offline unit suite in parallel ``unittest`` child processes, fail closed.
+"""Run the offline unit suite in a few parallel ``unittest`` shard processes, fail closed.
 
 The suite is collected exactly as ``python -m unittest discover -s tests`` collects it.
-Every test module becomes one target; the few classes that spawn many cold Hermes or
-release-builder processes are split into small method chunks so a single slow module
-cannot stall the tail. Targets run longest-first in ``python -m unittest discover``
-children, each with its own temporary directory and its own copy of ``HERMES_HOME``.
+Every test module becomes one work item; the few classes that spawn many cold Hermes or
+release-builder processes are split into small method groups so a single slow module
+cannot stall the tail. Work items are packed longest-first into a small number of
+balanced shards (two per worker by default), so the run pays one cold Python start per
+shard rather than one per module. Each shard runs in one child process with its own
+temporary directory and its own lightweight copy of ``HERMES_HOME``, and loads only the
+exact test ids in its manifest.
 
 The run passes only when every child exits 0 and every collected test is accounted for:
 each one either ran (``-v`` names it) or belongs to a class or module whose setup skipped.
@@ -22,15 +25,18 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = Path(__file__).resolve()
 START_DIR = "tests"
+WORKERS_VARIABLE = "SWITCHYARD_PARALLEL_WORKERS"
 
-# Measured single-threaded seconds on the slowest CI host. Only the order matters:
-# heavier targets start first, unknown targets count as light.
+# Measured single-threaded seconds on the slowest CI host. Only relative size matters:
+# heavier items are packed first, unknown modules count as light.
 MODULE_WEIGHTS = {
     "test_toolset_exposure": 625.0,
     "test_windows_installed_archive": 164.0,
@@ -44,22 +50,30 @@ MODULE_WEIGHTS = {
     "test_routing_value_fixtures": 25.0,
 }
 
-# Classes split into method chunks: (chunk size, per-method weights for known-slow tests).
-# A known-slow method always gets a chunk of its own; the rest are grouped by chunk size,
-# because every chunk pays the class's setUpClass again.
+# Classes split into method groups: (group size, per-method weights for known-slow tests).
+# A known-slow method always gets an item of its own; the rest are grouped by size,
+# because every group that lands in another shard pays the class's setUpClass again.
 SPLIT_CLASSES = {
     ("test_toolset_exposure", "RealHermesExposureTests"): (3, {
         "test_check_exit_codes_propagate_through_the_native_cli": 182.0,
         "test_a_saved_toolset_list_that_declined_the_plugin_toolset_is_reported": 144.0,
+        "test_ensure_toolsets_cli_seeds_defaults_and_exposes_required_toolsets": 70.0,
         "test_explicit_toolset_pins_match_hermes_own_catalog": 68.0,
         "test_the_documented_composition_is_ready_with_a_credential_and_needs_one": 53.0,
         "test_readiness_follows_the_key_of_the_provider_the_configured_route_uses": 40.0,
-        "test_ensure_toolsets_cli_seeds_defaults_and_exposes_required_toolsets": 40.0,
+        "test_the_default_selection_matches_hermes_own_catalog": 22.0,
     }),
-    ("test_windows_installed_archive", "WindowsInstalledArchiveTests"): (3, {}),
+    ("test_windows_installed_archive", "WindowsInstalledArchiveTests"): (2, {}),
     ("test_release", "ReleaseArchiveTests"): (3, {}),
 }
 DEFAULT_METHOD_WEIGHT = 20.0
+
+# Top-level HERMES_HOME entries a child never gets a copy of. Installed runtimes and
+# virtual environments are large and record absolute paths that break once relocated;
+# caches, sessions, and logs are not profile state the suite relies on.
+HOME_COPY_EXCLUDES = frozenset({
+    "installs", "environments", "venv", ".venv", "cache", ".cache", "sessions", "logs",
+})
 
 TEMP_VARIABLES = ("TMPDIR", "TEMP", "TMP")
 RAN_LINE = re.compile(r"^Ran (\d+) tests? in ", re.M)
@@ -102,22 +116,30 @@ class TestRef:
 
 @dataclass
 class Target:
+    """One work item: a whole module, or a group of methods from a split class."""
+
     name: str
     module: str
     tests: tuple[TestRef, ...]
-    patterns: tuple[str, ...] = ()
     weight: float = 0.0
 
-    def argv(self, python: str) -> list[str]:
-        command = [python, "-m", "unittest", "discover", "-s", START_DIR, "-p", f"{self.module}.py", "-v"]
-        for pattern in self.patterns:
-            command.extend(["-k", pattern])
-        return command
+
+@dataclass
+class Shard:
+    """The tests one child process runs, in collection order."""
+
+    name: str
+    items: tuple[Target, ...]
+    tests: tuple[TestRef, ...]
+    weight: float = 0.0
+
+    def argv(self, python: str, manifest: Path) -> list[str]:
+        return [python, str(SCRIPT), "--run-shard", str(manifest)]
 
 
 @dataclass
 class Outcome:
-    target: Target
+    shard: Shard
     returncode: int | None
     stdout: str
     stderr: str
@@ -164,7 +186,7 @@ def collect(python: str, root: Path, scratch: Path) -> list[TestRef]:
 
 
 def build_targets(refs: list[TestRef], split_classes=None) -> list[Target]:
-    """Group tests into module targets, chunking split classes, heaviest first."""
+    """Group tests into module items, splitting configured classes, heaviest first."""
     split_classes = SPLIT_CLASSES if split_classes is None else split_classes
     by_module: dict[str, list[TestRef]] = {}
     for ref in refs:
@@ -189,22 +211,41 @@ def build_targets(refs: list[TestRef], split_classes=None) -> list[Target]:
                     f"{module}.{cls}[{number}/{len(chunks)}]",
                     module,
                     tuple(chunk),
-                    patterns=tuple(f"*{ref.id}" for ref in chunk),
                     weight=sum(known.get(ref.method, DEFAULT_METHOD_WEIGHT) for ref in chunk),
                 ))
         if rest:
-            classes = sorted({ref.cls for ref in rest})
-            targets.append(Target(
-                f"{module}[rest]",
-                module,
-                tuple(rest),
-                patterns=tuple(f"*{module}.{cls}.*" for cls in classes),
-                weight=max(1.0, module_weight / 10),
-            ))
+            targets.append(Target(f"{module}[rest]", module, tuple(rest),
+                                  weight=max(1.0, module_weight / 10)))
     scheduled = [ref for target in targets for ref in target.tests]
     if sorted(scheduled, key=lambda ref: ref.id) != sorted(refs, key=lambda ref: ref.id):
         raise RunnerError("the schedule does not cover every collected test exactly once")
     return sorted(targets, key=lambda target: (-target.weight, target.name))
+
+
+def build_shards(refs: list[TestRef], targets: list[Target], count: int) -> list[Shard]:
+    """Pack items longest-processing-time first into at most ``count`` balanced shards.
+
+    Each shard lists its tests in collection order, so a class or module that lands in one
+    shard keeps its tests together and runs its setUpClass and setUpModule once there.
+    """
+    count = max(1, min(count, len(targets)))
+    bins: list[list[Target]] = [[] for _ in range(count)]
+    loads = [0.0] * count
+    for target in sorted(targets, key=lambda target: (-target.weight, target.name)):
+        index = min(range(count), key=lambda number: (loads[number], number))
+        bins[index].append(target)
+        loads[index] += target.weight
+    order = {ref: index for index, ref in enumerate(refs)}
+    shards = []
+    for index, items in enumerate(bins):
+        if not items:
+            continue
+        tests = sorted((ref for item in items for ref in item.tests), key=order.__getitem__)
+        shards.append(Shard(f"shard-{index + 1}", tuple(items), tuple(tests), loads[index]))
+    scheduled = [ref for shard in shards for ref in shard.tests]
+    if len(scheduled) != len(refs) or set(scheduled) != set(refs):
+        raise RunnerError("the shards do not cover every collected test exactly once")
+    return sorted(shards, key=lambda shard: (-shard.weight, shard.name))
 
 
 def parse_counts(text: str) -> dict[str, int] | None:
@@ -226,9 +267,9 @@ def parse_counts(text: str) -> dict[str, int] | None:
     return counts
 
 
-def account(target: Target, returncode: int | None, stdout: str, stderr: str, seconds: float) -> Outcome:
+def account(shard: Shard, returncode: int | None, stdout: str, stderr: str, seconds: float) -> Outcome:
     """Check that one child ran exactly the tests it was given."""
-    outcome = Outcome(target, returncode, stdout, stderr, seconds)
+    outcome = Outcome(shard, returncode, stdout, stderr, seconds)
     if returncode != 0:
         outcome.problems.append(f"exit code {returncode}")
     counts = parse_counts(stderr)
@@ -240,7 +281,7 @@ def account(target: Target, returncode: int | None, stdout: str, stderr: str, se
     if not counts["ok"]:
         outcome.problems.append("unittest reported FAILED")
 
-    expected = {ref.id: ref for ref in target.tests}
+    expected = {ref.id: ref for ref in shard.tests}
     started = {test_id for method, test_id in STARTED_LINE.findall(stderr)
                if test_id in expected and test_id.endswith(f".{method}")}
     skipped_scopes = {scope for _kind, scope in SETUP_SKIP_LINE.findall(stderr)}
@@ -252,11 +293,26 @@ def account(target: Target, returncode: int | None, stdout: str, stderr: str, se
         outcome.problems.append(f"{len(missing)} scheduled test(s) never ran: {', '.join(sorted(missing)[:5])}")
     if counts["ran"] != len(started):
         outcome.problems.append(f"child ran {counts['ran']} tests but {len(started)} scheduled tests were named")
+    if len(started) + len(not_run) != len(expected):
+        outcome.problems.append(f"{len(started)} ran + {len(not_run)} not run != {len(expected)} scheduled")
     return outcome
 
 
+def _ignore_heavy_home_entries(home: Path):
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        skipped = {name for name in names if name == "__pycache__"}
+        if Path(directory) == home:
+            skipped |= {name for name in names if name in HOME_COPY_EXCLUDES}
+        return skipped
+    return ignore
+
+
 def _child_environment(base: os._Environ | dict[str, str], temp: Path) -> dict[str, str]:
-    """Give one child its own temp directory and, when set, its own copy of HERMES_HOME."""
+    """Give one child its own temp directory and, when set, its own copy of HERMES_HOME.
+
+    Only lightweight profile state is copied (skills, config, plugins, plugin data);
+    installed runtimes, caches, sessions, and logs stay behind.
+    """
     temp.mkdir(parents=True, exist_ok=True)
     environment = dict(base)
     for name in TEMP_VARIABLES:
@@ -264,20 +320,27 @@ def _child_environment(base: os._Environ | dict[str, str], temp: Path) -> dict[s
     home = base.get("HERMES_HOME")
     if home:
         private = temp / "hermes-home"
-        if Path(home).is_dir():
-            shutil.copytree(home, private, symlinks=True)
+        source = Path(home)
+        if source.is_dir():
+            shutil.copytree(source, private, symlinks=True, ignore=_ignore_heavy_home_entries(source))
+        private.mkdir(parents=True, exist_ok=True)
         environment["HERMES_HOME"] = str(private)
     return environment
 
 
-def run_target(target: Target, python: str, root: Path, scratch: Path, timeout: float) -> Outcome:
-    temp = Path(tempfile.mkdtemp(prefix="target-", dir=scratch))
+def run_shard_process(shard: Shard, python: str, root: Path, scratch: Path, timeout: float,
+                      workers: int = 1) -> Outcome:
+    temp = Path(tempfile.mkdtemp(prefix="shard-", dir=scratch))
     started = time.monotonic()
     try:
+        manifest = temp / "manifest.json"
+        manifest.write_text(json.dumps({"start_dir": START_DIR, "tests": [ref.id for ref in shard.tests]}),
+                            encoding="utf-8")
         environment = _child_environment(os.environ, temp / "tmp")
+        environment[WORKERS_VARIABLE] = str(workers)
         try:
             completed = subprocess.run(
-                target.argv(python), cwd=root, env=environment, capture_output=True,
+                shard.argv(python, manifest), cwd=root, env=environment, capture_output=True,
                 encoding="utf-8", errors="replace", timeout=timeout,
             )
             returncode, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
@@ -287,10 +350,39 @@ def run_target(target: Target, python: str, root: Path, scratch: Path, timeout: 
             stderr = _text(exc.stderr) + f"\n[runner] timed out after {timeout:.0f}s\n"
     finally:
         shutil.rmtree(temp, ignore_errors=True)
-    outcome = account(target, returncode, stdout, stderr, time.monotonic() - started)
+    outcome = account(shard, returncode, stdout, stderr, time.monotonic() - started)
     if returncode is None:
         outcome.problems.insert(0, f"timed out after {timeout:.0f}s")
     return outcome
+
+
+def _flatten(node) -> list[unittest.TestCase]:
+    tests = []
+    for item in node:
+        tests.extend(_flatten(item) if isinstance(item, unittest.TestSuite) else [item])
+    return tests
+
+
+def run_shard(manifest: Path) -> int:
+    """Child side: load exactly the manifest's test ids and run them like ``discover -s``."""
+    data = json.loads(Path(manifest).read_text(encoding="utf-8"))
+    # Match ``python -m unittest discover -s tests``: the start directory first, then the
+    # working directory, and not this script's own directory.
+    script_dir = SCRIPT.parent
+    sys.path[:] = [entry for entry in sys.path if Path(entry or os.curdir).resolve() != script_dir]
+    sys.path.insert(0, os.getcwd())
+    sys.path.insert(0, os.path.abspath(data["start_dir"]))
+    names = list(data["tests"])
+    suite = unittest.TestLoader().loadTestsFromNames(names)
+    loaded = [test.id() for test in _flatten(suite)]
+    if loaded != names:
+        unexpected = sorted(set(loaded) - set(names))[:5]
+        absent = sorted(set(names) - set(loaded))[:5]
+        print(f"[shard] loaded tests differ from the manifest; unexpected {unexpected}, absent {absent}",
+              file=sys.stderr, flush=True)
+        return 3
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
 
 
 def _text(value) -> str:
@@ -301,20 +393,27 @@ def _text(value) -> str:
 
 def _print_output(outcome: Outcome, *, stream=None) -> None:
     stream = stream or sys.stdout
-    stream.write(f"\n===== {outcome.target.name}: stdout =====\n{outcome.stdout}")
-    stream.write(f"\n===== {outcome.target.name}: stderr =====\n{outcome.stderr}\n")
+    stream.write(f"\n===== {outcome.shard.name}: stdout =====\n{outcome.stdout}")
+    stream.write(f"\n===== {outcome.shard.name}: stderr =====\n{outcome.stderr}\n")
     stream.flush()
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--workers", type=int, default=min(4, max(1, os.cpu_count() or 2)))
+    parser.add_argument("--shards", type=int, default=0, metavar="N",
+                        help="child processes to pack the suite into (default: two per worker)")
     parser.add_argument("-v", "--verbose", action="store_true", help="print every child's full output")
     parser.add_argument("--top-slow", type=int, default=10, metavar="N")
-    parser.add_argument("--timeout", type=float, default=1800.0, help="seconds allowed per target")
+    parser.add_argument("--timeout", type=float, default=1800.0, help="seconds allowed per shard")
+    parser.add_argument("--run-shard", type=Path, metavar="MANIFEST", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.run_shard is not None:
+        return run_shard(args.run_shard)
     if args.workers < 1:
         parser.error("--workers must be at least 1")
+    if args.shards < 0:
+        parser.error("--shards must not be negative")
 
     python = sys.executable
     wall = time.monotonic()
@@ -323,34 +422,37 @@ def main(argv: list[str] | None = None) -> int:
         try:
             refs = collect(python, ROOT, scratch)
             targets = build_targets(refs)
+            shards = build_shards(refs, targets, args.shards or 2 * args.workers)
         except RunnerError as exc:
             print(f"run_tests_parallel: {exc}", file=sys.stderr)
             return 2
         print(f"Collected {len(refs)} tests in {len({ref.module for ref in refs})} modules; "
-              f"running {len(targets)} targets on {args.workers} workers", flush=True)
+              f"packed {len(targets)} items into {len(shards)} shards on {args.workers} workers", flush=True)
         outcomes: list[Outcome] = []
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = [pool.submit(run_target, target, python, ROOT, scratch, args.timeout) for target in targets]
+            futures = [pool.submit(run_shard_process, shard, python, ROOT, scratch, args.timeout, args.workers)
+                       for shard in shards]
             for future in as_completed(futures):
                 outcome = future.result()
                 outcomes.append(outcome)
                 state = "ok" if outcome.ok else "FAILED"
-                print(f"[{len(outcomes)}/{len(targets)}] {outcome.target.name}: {state} "
-                      f"(ran={outcome.ran} skipped={outcome.skipped}) in {outcome.seconds:.1f}s", flush=True)
+                print(f"[{len(outcomes)}/{len(shards)}] {outcome.shard.name}: {state} "
+                      f"({len(outcome.shard.tests)} tests, ran={outcome.ran} skipped={outcome.skipped}) "
+                      f"in {outcome.seconds:.1f}s", flush=True)
                 if args.verbose or not outcome.ok:
                     _print_output(outcome)
                 if not outcome.ok:
-                    print(f"[runner] {outcome.target.name}: " + "; ".join(outcome.problems), flush=True)
+                    print(f"[runner] {outcome.shard.name}: " + "; ".join(outcome.problems), flush=True)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
     seconds = time.monotonic() - wall
-    return summarize(refs, targets, outcomes, seconds, args.top_slow)
+    return summarize(refs, shards, outcomes, seconds, args.top_slow)
 
 
-def summarize(refs, targets, outcomes, seconds, top_slow) -> int:
+def summarize(refs, shards, outcomes, seconds, top_slow) -> int:
     failed = [outcome for outcome in outcomes if not outcome.ok]
-    if len(outcomes) != len(targets):
+    if len(outcomes) != len(shards):
         failed.append(None)
     ran = sum(outcome.ran for outcome in outcomes)
     skipped = sum(outcome.skipped for outcome in outcomes)
@@ -358,9 +460,10 @@ def summarize(refs, targets, outcomes, seconds, top_slow) -> int:
     errors = sum(outcome.errors for outcome in outcomes)
     not_run = sum(outcome.not_run for outcome in outcomes)
     print("\n" + "=" * 70)
-    print(f"Slowest {min(top_slow, len(outcomes))} targets:")
+    print(f"Slowest {min(top_slow, len(outcomes))} shards:")
     for outcome in sorted(outcomes, key=lambda item: -item.seconds)[:max(0, top_slow)]:
-        print(f"  {outcome.seconds:8.1f}s  {outcome.target.name} ({len(outcome.target.tests)} tests)")
+        print(f"  {outcome.seconds:8.1f}s  {outcome.shard.name} ({len(outcome.shard.tests)} tests, "
+              f"{len(outcome.shard.items)} items)")
     print(f"Collected {len(refs)} tests; ran {ran}, skipped {skipped}, failures {failures}, errors {errors}, "
           f"not run under a skipped setUpClass/setUpModule {not_run}")
     if ran + not_run != len(refs) and not failed:
@@ -372,8 +475,8 @@ def summarize(refs, targets, outcomes, seconds, top_slow) -> int:
     details = [f"{name}={value}" for name, value in (("failures", failures), ("errors", errors),
                                                      ("skipped", skipped)) if value]
     if failed:
-        names = [outcome.target.name for outcome in failed if outcome is not None]
-        print("Failed targets: " + (", ".join(names) or "accounting"))
+        names = [outcome.shard.name for outcome in failed if outcome is not None]
+        print("Failed shards: " + (", ".join(names) or "accounting"))
         print("FAILED" + (f" ({', '.join(details)})" if details else ""))
         return 1
     print("OK" + (f" ({', '.join(details)})" if details else ""))

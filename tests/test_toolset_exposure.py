@@ -787,7 +787,10 @@ class RealHermesExposureTests(unittest.TestCase):
         Every retained home is registered for cleanup before this returns or raises, so a
         failing sibling launch or an early assertion on another launch cannot leak one.
         """
-        workers = max(1, min(len(calls), 4, os.cpu_count() or 2))
+        # Under the parallel runner several shards already share the host, so overlap
+        # fewer cold Hermes starts per test to keep the total near the CPU count.
+        cap = 2 if os.environ.get("SWITCHYARD_PARALLEL_WORKERS") else 4
+        workers = max(1, min(len(calls), cap, os.cpu_count() or 2))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(self._launch_hermes, **call) for call in calls]
         # Leaving the executor waits for every future, so each result is final here.

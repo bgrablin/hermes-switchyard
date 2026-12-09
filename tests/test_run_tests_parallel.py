@@ -13,7 +13,7 @@ from unittest import mock
 
 from scripts import run_tests_parallel as runner
 from scripts.build_release import RELEASE_FILES
-from scripts.run_tests_parallel import TestRef, Target, account, build_targets, parse_counts
+from scripts.run_tests_parallel import Shard, Target, TestRef, account, build_shards, build_targets, parse_counts
 
 SYNTHETIC_MODULE = textwrap.dedent('''
     import os
@@ -40,7 +40,8 @@ SYNTHETIC_MODULE = textwrap.dedent('''
         def test_temp(self):
             record = os.environ["SYNTHETIC_RECORD"]
             with open(record, "a", encoding="utf-8") as handle:
-                handle.write(tempfile.gettempdir() + "|" + os.environ.get("HERMES_HOME", "") + "\\n")
+                handle.write("|".join([tempfile.gettempdir(), os.environ.get("HERMES_HOME", ""),
+                                       os.environ.get("SWITCHYARD_PARALLEL_WORKERS", "")]) + "\\n")
             Path(os.environ["HERMES_HOME"], "written-by-test").write_text("x", encoding="utf-8")
 
         @unittest.skip("synthetic skip")
@@ -72,6 +73,11 @@ def _refs(module, cls, *methods):
     return [TestRef(module, cls, method) for method in methods]
 
 
+def _shard(refs):
+    refs = tuple(refs)
+    return Shard("s", (Target("t", refs[0].module, refs),), refs)
+
+
 class ScheduleTests(unittest.TestCase):
     def test_every_collected_test_is_scheduled_once_and_heavy_targets_start_first(self):
         refs = (
@@ -88,11 +94,8 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual([ref.method for ref in targets[0].tests], ["test_slow"])
         heavy = [target for target in targets if target.name.startswith("test_mod.Heavy")]
         self.assertEqual([len(target.tests) for target in heavy], [1, 2, 1])
-        self.assertEqual(heavy[0].patterns, ("*test_mod.Heavy.test_slow",))
         rest = next(target for target in targets if target.name == "test_mod[rest]")
-        self.assertEqual(rest.patterns, ("*test_mod.Light.*",))
-        other = next(target for target in targets if target.name == "test_other")
-        self.assertEqual(other.patterns, ())
+        self.assertEqual(rest.tests, tuple(_refs("test_mod", "Light", "test_x")))
         weights = [target.weight for target in targets]
         self.assertEqual(weights, sorted(weights, reverse=True))
 
@@ -110,21 +113,72 @@ class ScheduleTests(unittest.TestCase):
             for method in known:
                 self.assertIn(f"def {method}(", source, f"{module}.{cls}.{method} no longer exists")
 
-    def test_child_command_uses_unittest_discover_with_exact_method_patterns(self):
-        target = Target("t", "test_mod", tuple(_refs("test_mod", "Heavy", "test_a")),
-                        patterns=("*test_mod.Heavy.test_a",))
-        self.assertEqual(
-            target.argv("python"),
-            ["python", "-m", "unittest", "discover", "-s", "tests", "-p", "test_mod.py", "-v",
-             "-k", "*test_mod.Heavy.test_a"],
-        )
+    def test_items_are_packed_longest_first_into_a_bounded_number_of_balanced_shards(self):
+        refs = []
+        for number in range(40):
+            refs += _refs(f"test_m{number:02d}", "Case", "test_one", "test_two")
+        refs += _refs("test_big", "Case", "test_slow")
+        weights = {"test_big": 50.0, **{f"test_m{number:02d}": 1.0 + number % 3 for number in range(40)}}
+        targets = [Target(module, module, tuple(ref for ref in refs if ref.module == module), weight)
+                   for module, weight in weights.items()]
+        shards = build_shards(refs, targets, 8)
+        self.assertEqual(len(shards), 8)
+        scheduled = [ref for shard in shards for ref in shard.tests]
+        self.assertEqual(len(scheduled), len(refs))
+        self.assertCountEqual(scheduled, refs)
+        # The heaviest item sits alone and every other shard is within one light item of the rest.
+        self.assertEqual(shards[0].weight, 50.0)
+        self.assertEqual([item.name for item in shards[0].items], ["test_big"])
+        light = [shard.weight for shard in shards[1:]]
+        self.assertLessEqual(max(light) - min(light), 3.0)
+        order = {ref: index for index, ref in enumerate(refs)}
+        for shard in shards:
+            self.assertEqual(list(shard.tests), sorted(shard.tests, key=order.__getitem__))
+        few = [ref for target in targets[:3] for ref in target.tests]
+        self.assertEqual(len(build_shards(few, targets[:3], 8)), 3)
+        with self.assertRaises(runner.RunnerError):
+            build_shards(refs, targets[:3], 8)
+
+    def test_the_child_command_runs_this_script_on_a_shard_manifest(self):
+        shard = _shard(_refs("test_mod", "Heavy", "test_a"))
+        manifest = Path("manifest.json")
+        self.assertEqual(shard.argv("python", manifest),
+                         ["python", str(runner.SCRIPT), "--run-shard", str(manifest)])
+
+    def test_the_child_hermes_home_keeps_profile_state_and_drops_installed_runtimes(self):
+        with tempfile.TemporaryDirectory(prefix="switchyard-parallel-home-test-") as tmp:
+            home = Path(tmp) / "home"
+            skill = home / "skills" / "devops" / "docker-management" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("fixture skill", encoding="utf-8")
+            (home / "config.yaml").write_text("model: fixture\n", encoding="utf-8")
+            for heavy in ("installs/fake-hash/environments/fake-env/venv", "environments/fake-env",
+                          "cache/x", "sessions/x", "logs/x", "skills/devops/__pycache__"):
+                (home / heavy).mkdir(parents=True)
+                (home / heavy / "bad.txt").write_text("must not be copied", encoding="utf-8")
+            (home / "skills" / "logs").mkdir()
+            (home / "skills" / "logs" / "SKILL.md").write_text("nested name kept", encoding="utf-8")
+
+            environment = runner._child_environment({"HERMES_HOME": str(home)}, Path(tmp) / "child")
+            private = Path(environment["HERMES_HOME"])
+            self.assertNotEqual(private, home)
+            self.assertEqual((private / skill.relative_to(home)).read_text(encoding="utf-8"), "fixture skill")
+            self.assertTrue((private / "config.yaml").is_file())
+            self.assertTrue((private / "skills" / "logs" / "SKILL.md").is_file())
+            for name in ("installs", "environments", "cache", "sessions", "logs"):
+                self.assertFalse((private / name).exists(), name)
+            self.assertFalse((private / "skills" / "devops" / "__pycache__").exists())
+            self.assertEqual(environment["TMPDIR"], str(Path(tmp) / "child"))
+
+            missing = runner._child_environment({"HERMES_HOME": str(Path(tmp) / "absent")}, Path(tmp) / "other")
+            self.assertTrue(Path(missing["HERMES_HOME"]).is_dir())
 
     def test_the_runner_is_a_repository_script_not_a_release_file(self):
         self.assertNotIn("scripts/run_tests_parallel.py", RELEASE_FILES)
 
 
 class AccountingTests(unittest.TestCase):
-    TARGET = Target("t", "test_mod", tuple(_refs("test_mod", "A", "test_one", "test_two")))
+    TARGET = _shard(_refs("test_mod", "A", "test_one", "test_two"))
 
     def test_parse_counts_reads_ok_and_failed_summaries(self):
         self.assertEqual(parse_counts("Ran 3 tests in 0.1s\n\nOK (skipped=1)\n"),
@@ -165,7 +219,7 @@ class AccountingTests(unittest.TestCase):
         outcome = account(self.TARGET, 0, "", stderr, 0.1)
         self.assertTrue(outcome.ok, outcome.problems)
         self.assertEqual(outcome.not_run, 2)
-        other = Target("t", "test_mod", tuple(_refs("test_mod", "B", "test_one")))
+        other = _shard(_refs("test_mod", "B", "test_one"))
         self.assertFalse(account(other, 0, "", stderr, 0.1).ok)
 
 
@@ -189,26 +243,29 @@ class EndToEndTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_all(self, split):
+    def run_all(self, split, shards):
         refs = runner.collect(sys.executable, self.root, self.scratch)
-        targets = build_targets(refs, split)
-        outcomes = [runner.run_target(target, sys.executable, self.root, self.scratch, 120) for target in targets]
-        return refs, targets, outcomes
+        planned = build_shards(refs, build_targets(refs, split), shards)
+        outcomes = [runner.run_shard_process(shard, sys.executable, self.root, self.scratch, 120, workers=2)
+                    for shard in planned]
+        return refs, planned, outcomes
 
-    def test_split_chunks_run_exactly_their_methods_in_isolated_temp_and_home(self):
+    def test_shards_run_exactly_their_tests_in_isolated_temp_and_home(self):
         split = {("test_synthetic", "Heavy"): (2, {"test_a": 99.0})}
-        refs, targets, outcomes = self.run_all(split)
+        refs, shards, outcomes = self.run_all(split, 2)
         self.assertEqual(len(refs), 7)
+        self.assertEqual(len(shards), 2)
         for outcome in outcomes:
-            self.assertTrue(outcome.ok, (outcome.target.name, outcome.problems, outcome.stderr))
-        by_name = {outcome.target.name: outcome for outcome in outcomes}
-        # "*...Heavy.test_a" must not also select test_a_more.
-        self.assertEqual(by_name["test_synthetic.Heavy[1/3]"].ran, 1)
+            self.assertTrue(outcome.ok, (outcome.shard.name, outcome.problems, outcome.stderr))
+        # The heaviest shard holds exactly Heavy.test_a, which must not also select test_a_more.
+        self.assertEqual([ref.id for ref in outcomes[0].shard.tests], ["test_synthetic.Heavy.test_a"])
+        self.assertEqual(outcomes[0].ran, 1)
         self.assertEqual(sum(outcome.ran for outcome in outcomes), 6)
         self.assertEqual(sum(outcome.not_run for outcome in outcomes), 1)
         self.assertEqual(sum(outcome.skipped for outcome in outcomes), 2)
 
-        temp, home = self.record.read_text(encoding="utf-8").strip().split("|")
+        temp, home, workers = self.record.read_text(encoding="utf-8").strip().split("|")
+        self.assertEqual(workers, "2")
         self.assertTrue(Path(temp).is_relative_to(self.scratch), temp)
         self.assertFalse(Path(temp).exists(), "the per-target temp directory was not cleaned up")
         self.assertNotEqual(Path(home), self.home)
@@ -217,26 +274,34 @@ class EndToEndTests(unittest.TestCase):
 
         stdout = io.StringIO()
         with redirect_stdout(stdout):
-            code = runner.summarize(refs, targets, outcomes, 1.0, 3)
+            code = runner.summarize(refs, shards, outcomes, 1.0, 3)
         self.assertEqual(code, 0)
         self.assertRegex(stdout.getvalue(), r"(?m)^Ran 6 tests in 1\.000s$")
         self.assertRegex(stdout.getvalue(), r"(?m)^OK \(skipped=2\)$")
 
     def test_a_failing_child_fails_the_run_and_keeps_its_full_output(self):
         (self.root / "tests" / "test_broken.py").write_text(FAILING_MODULE, encoding="utf-8")
-        refs, targets, outcomes = self.run_all({})
-        broken = next(outcome for outcome in outcomes if outcome.target.module == "test_broken")
+        refs, shards, outcomes = self.run_all({}, 2)
+        broken = next(outcome for outcome in outcomes
+                      if any(ref.module == "test_broken" for ref in outcome.shard.tests))
         self.assertFalse(broken.ok)
         self.assertIn("synthetic stdout marker", broken.stdout)
         self.assertIn("synthetic failure marker", broken.stderr)
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             runner._print_output(broken)
-            code = runner.summarize(refs, targets, outcomes, 1.0, 10)
+            code = runner.summarize(refs, shards, outcomes, 1.0, 10)
         self.assertEqual(code, 1)
         self.assertIn("synthetic failure marker", stdout.getvalue())
-        self.assertIn("Failed targets: test_broken", stdout.getvalue())
+        self.assertIn(f"Failed shards: {broken.shard.name}", stdout.getvalue())
         self.assertRegex(stdout.getvalue(), r"(?m)^FAILED \(failures=1, skipped=2\)$")
+
+    def test_a_shard_that_cannot_load_a_manifest_test_fails_closed(self):
+        ghost = TestRef("test_synthetic", "Heavy", "test_ghost")
+        outcome = runner.run_shard_process(_shard([ghost]), sys.executable, self.root, self.scratch, 120)
+        self.assertFalse(outcome.ok)
+        self.assertEqual(outcome.returncode, 3)
+        self.assertIn("loaded tests differ from the manifest", outcome.stderr)
 
     def test_an_import_error_fails_collection(self):
         (self.root / "tests" / "test_unimportable.py").write_text("import not_a_real_module_xyz\n", encoding="utf-8")
