@@ -16,7 +16,7 @@ Find the right page for what you want to do. Pages near the top are for everyone
 | Page | Feature | On by default? |
 | --- | --- | --- |
 | [Adaptive reasoning effort](ADAPTIVE-REASONING-EFFORT.md) | Lowers `/reasoning` on easy turns, never above your cap; inspect with `/switchyard effort status` | No (opt-in) |
-| [Automatic skill routing: setup](AUTOMATIC-SETUP.md) | Picks and loads a matching skill each turn | No (opt-in) |
+| [Automatic skill routing: setup](AUTOMATIC-SETUP.md) | Picks, pre-loads, and stages matching skills on `>= 40`-skill catalogs | Yes (`>= 40` skills; idle below 40) |
 | [Automatic skill routing: how it works](AUTOMATIC-INTEGRATION.md) | The full flow, privacy gates, receipts, and diagnostics | — (reference) |
 | [Browser and desktop computer use](DOM-BROWSER-BACKEND.md) | `jev_computer_use` for public web pages and desktop apps | No (opt-in tool; `computer_use_enabled: true`) |
 | [Automatic source prefetch](SOURCE-FINDER.md) | Finds an exact passage in a file you name | No (opt-in pilot) |

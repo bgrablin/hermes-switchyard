@@ -3,7 +3,7 @@ version: 0.6.2
 author: bgrablin
 manifest_version: 1
 requires_hermes: ">=0.21.3"
-description: "Hermes Agent plugin providing explicit Jev decision tools, plus opt-in skill routing, adaptive reasoning effort, and bounded computer use — with local receipts."
+description: "Hermes Agent plugin providing explicit Jev decision tools, off-critical-path field projection, large-catalog staged skill routing, cache-locked compaction registration, plus opt-in adaptive effort, speculative verification, cohort routing, and bounded computer use — with local receipts."
 license: MIT
 homepage: https://github.com/bgrablin/hermes-switchyard
 tags: [jev, computer-use, routing, skills]
@@ -113,4 +113,4 @@ config_schema:
   session_search_rerank_choice_confidence_threshold: {type: float, default: 0.8, description: "Uncalibrated local policy threshold for jev_session_search_rerank; below this the tool fail-opens to stock FTS order", label: "Session-search rerank confidence threshold"}
   session_search_rerank_winning_probability_threshold: {type: float, default: 0.8, description: "Uncalibrated winning-probability threshold for jev_session_search_rerank fail-open", label: "Session-search rerank probability threshold"}
   session_search_rerank_max_card_chars: {type: int, default: 360, description: "Per-card text cap after redaction for jev_session_search_rerank", label: "Session-search rerank max card chars"}
-  public_or_sanitized_data_ack: {type: bool, default: true, description: "Standing consent for Jev tool calls and for adaptive effort, which sends up to 1,200 characters of the clean current user message to Jev. On after install. Callers may omit the field. Set false to refuse Jev calls; adaptive effort then sends no message text.", label: "Standing public/sanitized data ack"}
+  public_or_sanitized_data_ack: {type: bool, default: true, description: "Standing consent for explicit Jev tools, default-on predictive field projection, predictive skill staging, cache-locked compaction engine registration, opt-in speculative verification and cohort routing, and opt-in adaptive effort (which sends up to 1,200 characters of the clean current user message to Jev). On after install. Callers may omit the field. Set false to refuse those hosted Jev calls (adaptive effort then sends no message text); also set automatic_skill_public_or_sanitized_data_ack false (or automatic_skill_routing_mode: local_only) to disable hosted automatic skill routing.", label: "Standing public/sanitized data ack"}

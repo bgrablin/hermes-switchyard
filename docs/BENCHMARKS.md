@@ -10,13 +10,13 @@ On December 8, 2026, Switchyard commit `b97c4617d4114a8e3aff5f22e265273dc672e28d
 
 | Feature | Live result vs. stock Hermes v1.0.0 | Default posture |
 | --- | --- | --- |
-| Safe default install (`light_turn_bypass: true`, opt-in hooks off) | Switchyard registered zero `pre_llm_call` hooks on the `effort-off` control arm (the benchmark's `e2e-observer` still ran its own `pre_llm_call` hook for telemetry, so bare plugin-load overhead was not isolated separately). | **Default-on** |
-| Automatic skill routing — `hosted_detail: descriptions` | **0.0% refetch rate (0/48 preloaded turns across all five Switchyard routing arms)**. On `large-72` (`general`), cut API calls **−18.4%** (`38 → 31`), total tokens **−11.2%** vs. `stock@60` (**−32.8%** vs. `stock@256`), `skill_view` calls **−28.6%**, and median wall time **−10.5%** with tied recall (`17/19`). On `scaled-247` (`code` + `coding_context: focus`), saved 1 full round-trip and `7.0K–7.8K` tokens on 9 single-skill turns, but aggregate wall time was slower (`210.1 s` vs. `170.0 s`; median `+2.9%`) due to multi-skill follow-on exploration and Switchyard's bundled operations skill loading on Hermes-meta prompts. | **Opt-in (`default: false`)**; prefer `descriptions` over `compact_descriptions` |
-| Automatic skill routing — `hosted_detail: compact_descriptions` | Preloaded only `26.3%` (`large-72`) and `27.3%` (`scaled-247`) vs. `57.9%–59.1%` for two-stage `descriptions`. Packing 72+ 120-char snippets into Stage 1 diluted Jev 1.13 confidence and increased abstentions. | **Opt-in (`default: false`)**; not recommended over `descriptions` |
-| Adaptive reasoning effort (`PR #268` warm-cache latch) | **Mixed by context length.** Passed all 3 ABBA gates on short `<16K` sessions (`small-12`, 16 turns: **−9.8%** median wall time, **−47.7%** median reasoning tokens, **−0.5%** total tokens, cache-read ratio `−2.81 pp`). **Failed all 3 ABBA gates on `>=16K` warm-cache sessions** (`effort-warm`, 16 turns): even a single monotonic upward `low → high` raise invalidated the ~22K-token prompt cache (`−6.14 pp` cache-read ratio, `+26.7%` total tokens, `+22.4%` wall time) despite 18 `warm_cache_latched` holds and 0 downward drops. | **Opt-in (`default: false`)** |
-| Predictive field projection (`predictive_field_projection`) | **Decisive win on synthetic GitHub issue listings** (24 turns, `github_list_issues` ~42 KB): cut total tokens **−59.3%** (`141,709 → 57,644`), prompt tokens **−59.5%**, median wall time **−38.3%** (`7,655.7 → 4,722.5 ms`), and total wall time **−22.4%** (`54.8 → 42.6 s`) with tied **10/10 (100%)** fact recall, `0` extra API calls, and `0` bytes of tool-result egress to Jev (`switchyard-off` stayed within `+0.03%` tokens of `stock`). | **Opt-in (`default: false`)**; proven on synthetic `github_items_v1`, pending broader schema and non-synthetic validation |
-| Cohort subagent routing (`cohort_delegation_routing`) | **Live routing verified; mixed on same-model tiers** (3 parallel 3-subagent batches / 18 children): Jev routed **3/3 batches (9/9 tasks, 0 errors)**, shifting subagent wire efforts from `high: 19` to `low: 19, high: 2` with tied recall (`8/9`). Cut median wall time **−17.4%** (`19.1 → 15.8 s`; `−20.0%` to `−22.9%` on retry-free batches), while one batch hit 3 upstream retries (`sum +15.6%`) and same-model tiers were token-flat (`+0.6%` combined). | **Opt-in (`default: false`)**; real cost savings require heterogeneous fast vs. deep model tiers |
-| Speculative verification (`speculative_verification`) | **Decisive verification-latency win after `4.0 s` background Jev deadline fix** (6 isolated 2-turn sessions, `2.5 s` synthetic test sleep): achieved **3/3 (100%) cache hits** (`0` Jev errors, `6/6` background runs; up from `1/3` at the earlier `0.8 s` deadline), cutting `terminal` duration **−99.7%** (`2,796 → 9.0 ms` median; `9,190 → 24 ms` sum), verify-turn (`t1`) wall time **−47.3%** median (**−45.1%** sum), and all-turn median wall time **−21.1%** with `100%` pass rate/recall and flat tokens (`+0.45%`). | **Opt-in (`default: false`)**; requires explicit workspace-scoped recipes and standing ack |
+| Predictive field projection (`predictive_field_projection`, Phase 4A + 5C) | **Decisive win across synthetic and real MCP / `data.web` contracts:** Cut total tokens **−42.0% to −49.5%** (`162k → 81.9k` in Phase 5C Run 2; **−59.3%** on Phase 4A GitHub issues) and total wall time **−13.6% to −21.9%** across `mcp__github__list_issues` and `mcp__docs__search_docs` (`data.web`) with **100% (`13/13`) recall**, `4/4` verified private archives, single-flight memoization, and `0 B` tool-arg/result egress. | **On by default (`true`)**; zero middleware, never waits for Jev |
+| Automatic skill routing + predictive skill staging (`automatic_skill_recommendation`, `predictive_skill_staging`, `hosted_detail: descriptions`, `min_catalog_size: 40`, Phase 3 + 5A) | **Decisive win on large catalogs (`>= 40` skills):** On multi-turn `large-72` (`skill-staging`, 27 turns), beat both stock Hermes (**−42.2% total tokens**, **−49.0% median tokens**, **−27.0% wall time**, **−38.9% API calls**, **−88.5% `skill_view`**, `0.0%` refetch, `9/9` accuracy) and blocking Switchyard (**−32.6% tokens**, **−32.5% wall time**). With `expose_operations_skill: false`, `scaled-247` (`coding_context: focus`) also turned net positive (**−7.1% tokens**, **−3.0% median wall**, **−34.3% `skill_view`**, `0.0%` refetch). Small catalogs (`< 40`) skip with zero Jev calls. | **On by default (`true`)** gated at `>= 40` skills with `descriptions` + idle staging |
+| Cache-locked compaction (`cache_locked_compaction` / `switchyard-cache-locked`, Phase 5B) | **Decisive warm-cache latency & deferral win:** At a shared 104K window (`cache-compaction`, 20 turns), eliminated both mid-session compactions (`0` vs. `2` stock via `12` warm deferrals), lifted prompt cache-read ratio **+12.63 pp** (`67.8% → 80.4%`, `97.7%` Turn 4), and cut wall time **−22.1%** (`95.5 → 74.4 s`) with `18/18` recall and flat uncached input (`+0.4%`). Total tokens incl. cached reads rose (`634K → 1.05M`); cold-phase extractive compaction remains unit-tested only. | **Registered by default (`true`)**; zero runtime overhead unless Hermes selects `context.engine: switchyard-cache-locked` |
+| Automatic skill routing — `hosted_detail: compact_descriptions` | Preloaded only `26.3%` (`large-72`) and `27.3%` (`scaled-247`) vs. `57.9%–59.1%` for two-stage `descriptions`. Packing 72+ 120-char snippets into Stage 1 diluted Jev 1.13 confidence and increased abstentions. | **Not default**; `descriptions` is the default |
+| Speculative verification (`speculative_verification`, Phase 4C + 5C) | **Decisive verification-latency win across V4A `patch`, omitted `workdir`, and Hermes finalizer:** Achieved **6/6 (100%) cache hits** (`speculative-v4a`, ignoring unrelated `NOTES.md` edits, `0` Jev errors, `0` policy fallthroughs), cutting `terminal` duration **−99.1%** (`7,979 → 71 ms`; **−47.3%** verify-turn wall time in Phase 4C) with `100%` pass rate and recall. | **Opt-in (`default: false`)**; requires explicit workspace root and recipes |
+| Cohort subagent routing (`cohort_delegation_routing`, Phase 4B) | **Live routing verified; mixed wall time across batches:** Routed `3/3` batches (`9/9` tasks, `0` Jev errors) on both same-model effort tiers (**−17.4%** median wall, `+15.6%` sum due to upstream retries) and heterogeneous `Haiku + Sol` tiers (**89%** child calls offloaded to Haiku, `4.5×` subagent cache reads, **−2.6%** median wall / `+7.2%` sum, `8/9` vs. `9/9` recall). | **Opt-in (`default: false`)**; requires `delegation.backend: switchyard-cohort` and 2+ routes |
+| Adaptive reasoning effort (`adaptive_reasoning_effort`, Phase 3 + 4) | **Mixed by context length.** Passed all 3 ABBA gates on short `<16K` sessions (`small-12`, 16 turns: **−9.8%** median wall time, **−47.7%** median reasoning tokens, **−0.5%** total tokens, cache-read ratio `−2.81 pp`). **Failed all 3 ABBA gates on `>=16K` warm-cache sessions** (`effort-warm`, 16 turns): even a single monotonic upward `low → high` raise invalidated the ~22K-token prompt cache (`−6.14 pp` cache-read ratio, `+26.7%` total tokens, `+22.4%` wall time) despite 18 `warm_cache_latched` holds and 0 downward drops. | **Opt-in (`default: false`)** |
 | Paired `typesafe/jev-1.13` vs. `typesafe/jev-1.14` | **Not measured** (`TYPESAFE_API_KEY` not configured; OpenRouter workspace guardrails served only `typesafe/jev-1.13`). | Unmeasured boundary |
 
 ### Whole-turn skill routing: `large-72` (`general` cwd, 19 frozen tasks)
@@ -113,7 +113,7 @@ python3 evaluation/benchmark/native_ab.py --suite skills --live --public-synthet
 
 ## Phase 4 & warm-cache effort live A/B results
 
-On December 9, 2026, `evaluation/benchmark/phase4_ab.py --live --public-synthetic-ack` ran **70 live whole-turn Hermes Agent v1.0.0 turns** across four hermetic suites (including a 12-turn verification re-run of `speculative` after fixing its cold-TLS background Jev deadline from `0.8 s` to `4.0 s`; **0 turn errors**, **100% complete usage**) on provider `nous` / model `openai/gpt-6.2-sol` (`reasoning_effort: high`) with Jev via OpenRouter (`typesafe/jev-1.13`). All four Phase 4 features remain opt-in (`default: false`).
+On December 9, 2026, `evaluation/benchmark/phase4_ab.py --live --public-synthetic-ack` ran **70 live whole-turn Hermes Agent v1.0.0 turns** across four hermetic suites (including a 12-turn verification re-run of `speculative` after fixing its cold-TLS background Jev deadline from `0.8 s` to `4.0 s`; **0 turn errors**, **100% complete usage**) on provider `nous` / model `openai/gpt-6.2-sol` (`reasoning_effort: high`) with Jev via OpenRouter (`typesafe/jev-1.13`). At collection time all four Phase 4 features were opt-in (`default: false`); after the Phase 5 real-Hermes contract runs below, `predictive_field_projection` was promoted to `default: true` while `adaptive_reasoning_effort`, `cohort_delegation_routing`, and `speculative_verification` remain opt-in (`default: false`).
 
 ### Phase 4A: Predictive field projection (`projection`, 24 turns, ~42 KB synthetic `github_list_issues`)
 
@@ -193,6 +193,86 @@ python3 evaluation/benchmark/phase4_ab.py --suite effort-warm --live --public-sy
 python3 evaluation/benchmark/phase4_ab.py --suite projection  --live --public-synthetic-ack --max-turns 24 --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
 python3 evaluation/benchmark/phase4_ab.py --suite cohort      --live --public-synthetic-ack --max-turns 6  --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
 python3 evaluation/benchmark/phase4_ab.py --suite speculative --live --public-synthetic-ack --max-turns 12 --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
+```
+
+## Phase 5 & real-Hermes v1.0.0 contract live A/B results
+
+On December 9, 2026, Switchyard ran **152 additional live whole-turn Hermes Agent v1.0.0 turns** across `evaluation/benchmark/phase5_ab.py`, `evaluation/benchmark/phase4_ab.py`, and `evaluation/benchmark/native_ab.py` (`0` turn errors, `100%` complete token/cache usage, provider `nous` / model `openai/gpt-6.2-sol`, `reasoning_effort: high`, Jev via OpenRouter `typesafe/jev-1.13`). These measurements tested the hardened real-Hermes `v1.0.0` contracts (double-underscore `mcp__<server>__<tool>` names, native `data.web` search envelopes, V4A `patch` edits, omitted `workdir` resolution, Hermes `finalize_foreground_result`, `expose_operations_skill: false`, heterogeneous `delegate_task` tiers, post-turn predictive skill staging, and cache-phase-locked compaction) and established which features earn **on by default** promotion.
+
+### Phase 5A: Predictive skill staging (`skill-staging`, 27 turns across 9 multi-turn `large-72` sessions)
+
+Three 3-turn sessions per arm over the frozen 72-skill catalog (`skills.index_desc_limit: 60`, `6.0 s` idle window between turns outside `wall_ms`), comparing stock Hermes, blocking Switchyard (`descriptions`), and off-critical-path staged Switchyard (`predictive_skill_staging: true`).
+
+| Arm (`skill-staging`, 9 turns / arm) | Skill accuracy | Main API calls | Total tokens (sum / median) | Wall time (total / median) | `skill_view` calls | Preload / refetch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stock` (`stock@60`) | 9/9 (100%) | 18 | 98,825 / 10,879.0 | 143.3 s / 11,788.7 ms | 26 | 0.0% / — |
+| `switchyard-descriptions` (blocking) | 9/9 (100%) | 15 (−16.7%) | 84,726 (−14.3%) / 9,402.0 | 155.1 s (+8.3%) / 13,507.2 ms | 13 (−50.0%) | 100% / 33.3% |
+| **`switchyard-staged` (5A)** | **9/9 (100%)** | **11 (−38.9%)** | **57,095 (−42.2%) / 5,549.0 (−49.0%)** | **104.6 s (−27.0%) / 11,383.7 ms (−3.4%)** | **3 (−88.5%)** | **100% / 0.0%** |
+
+`switchyard-staged` beat both stock Hermes (**−42.2% total tokens**, **−49.0% median tokens**, **−27.0% wall time**, **−38.9% API calls**) and blocking Switchyard (**−32.6% tokens**, **−32.5% wall time**), recording `9` stage jobs, `9` fingerprint jobs, `36` cached skill facets, `4` shortlist hits, `2` pivot fallbacks, `0` Jev errors, and `0.0%` refetch rate.
+
+### Phase 5B: Cache-phase-locked compaction (`cache-compaction`, 20 turns at shared 104K window)
+
+Two 5-turn sessions per arm read a ~73 KB synthetic API spec followed by three ~53 KB structured logs (`log_1.txt`–`log_3.txt`) and answered a 5-fact recall turn without re-reading. Both arms shared the identical Hermes `v1.0.0` budget (`context_length: 104,000`, `threshold_tokens: 78,000`; `switchyard-cache-locked` hard ceiling `91,520`).
+
+| Arm (`cache-compaction`, 10 turns / arm) | Compactions | Warm deferrals | Cache-read ratio (mean / Turn 4) | Warm requests (`>=16K`) | Wall time (total / median) | Fact recall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stock` (`compressor`) | 2 | — | 67.77% / 92.26% | 12 | 95.5 s / 7,942.1 ms | 18/18 (100%) |
+| **`switchyard-cache-locked`** | **0** | **12** | **80.40% (+12.63 pp) / 97.72%** | **16** | **74.4 s (−22.1%) / 7,066.6 ms (−11.0%)** | **18/18 (100%)** |
+
+On Turn 3, crossing `78,000` tokens caused stock `compressor` to compact mid-session on both sessions (adding auxiliary summarizer latency and lowering Turn 3 cache-read ratio to `71.2%` and Turn 4 cache read to `23.2K`), whereas `switchyard-cache-locked` deferred compaction while the prompt cache remained warm (`88.8%` cache-read ratio on Turn 3 and `97.7%` on Turn 4, `5` background Jev metadata calls / `6` blocks scored / `1` Jev error). **Trade-off disclosure:** deferring compaction kept the full ~85.6K warm transcript on Turns 3–4 (`1,047,198` total tokens including cached reads vs. `634,335` stock; `20` vs. `18` API calls because the model ran 2 extra `search_files` calls on Turn 3), while uncached prompt input stayed flat (`205,071` vs. `204,166`, `+0.4%`) and stock paid 2 unbilled-in-main-usage auxiliary summarizer calls plus `+21.1 s` of wall time. Cold-phase extractive compaction (`65%–75%`) is verified in unit tests and remains unmeasured live.
+
+### Phase 5C: Real-Hermes MCP & `data.web` field projection (`projection-real`, 16 turns/run, two live runs)
+
+Four 2-turn sessions per arm called benchmark-registered Hermes `v1.0.0` MCP-named tools (`mcp__github__list_issues`, ~42 KB per repo, including a 2-repo multi-call turn testing P2 single-flight memoization; and `mcp__docs__search_docs` returning Hermes' native `{"success": true, "data": {"web": [...]}}` ~36 KB envelope) dispatched through Hermes' deferred `tool_call` bridge (`450 ms` tool delay).
+
+| Run & arm (`projection-real`, 8 turns / 16 API calls) | Fact recall | Total tokens (sum / median) | Wall time (total / median) | Hits / saved bytes / archives | Jev calls / errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Run 1 — `stock` | 13/13 (100%) | 162,338 / 18,582.5 | 55.6 s / 6,021.7 ms | 0 / 0 B / 0 | 0 / 0 |
+| Run 1 — **`switchyard-projection`** | **13/13 (100%)** | **94,230 (−42.0%) / 11,617.5 (−37.5%)** | **43.4 s (−21.9%) / 4,956.1 ms (−17.7%)** | *(pre-counter harness)* | *(0 errors)* |
+| Run 2 — `stock` | 12/13 (92.3%) | 162,321 / 18,579.5 | 57.6 s / 6,097.5 ms | 0 / 0 B / 0 | 0 / 0 |
+| Run 2 — **`switchyard-projection`** | **13/13 (100%)** | **81,936 (−49.5%) / 9,349.0 (−49.7%)** | **49.7 s (−13.6%) / 5,620.0 ms (−7.8%)** | **4/5 (`3/3` GitHub, `1/2` Docs) / 122,180 B / 4** | **4 / 0** |
+
+In Run 2, `mcp__github__list_issues` projected `3/3` calls (`122,409 → 13,699` chars, **−88.8%** payload bytes), `mcp__docs__search_docs` projected `1/2` calls (`12,426` bytes saved), `4` Jev calls covered `5` eligible tool calls (`0` errors, verifying P2 single-flight memoization on `gh-multi`), `4/4` private local full-result archives were verified on disk, and `0` bytes of tool arguments or tool results left the host. *(Hardened Phase 4A `github_list_issues` re-verification at `fcb5145` similarly cut tokens **−42.2%**, `141,762 → 81,892`, with tied `10/10` recall.)*
+
+### Phase 5C: Speculative verification with V4A `patch`, omitted `workdir`, and Hermes finalizer (`speculative-v4a`, 12 turns)
+
+Three isolated 2-turn sessions per arm fixed `calc.py` with V4A `patch`, also edited an unrelated doc (`NOTES.md`, verifying non-input edits do not cancel in-flight runs), ran an interleaved approved lint recipe (`python3 check_style.py`) without `workdir`, then ran `python3 test_calc.py` (`2.5 s` synthetic sleep) without `workdir` on Turn 1. Reused results passed Hermes pre-dispatch authorization and Hermes' `finalize_foreground_result`.
+
+| Metric (3 isolated 2-turn sessions / 6 turns per arm) | `stock` | `switchyard-speculative` (`finalizer: hermes`, `workdir` omitted) | Delta |
+| --- | ---: | ---: | ---: |
+| Cache hits / misses (`hit_rate`) | 0 / 0 | **6 / 0 (100.0%)** (`3` `calc.py` edits seen, `3` `NOTES.md` edits ignored, `3` Jev calls, `0` errors, `0` policy fallthroughs) | **6/6 hits** |
+| `terminal` duration (sum / median) | 7,979 ms / 1,331.0 ms | **71 ms (−99.1%) / 10.5 ms (−99.2%)** | **−7,908 ms** |
+| All-turn wall time (sum / median) | 72.3 s / 12,555.3 ms | **70.5 s (−2.4%) / 12,258.6 ms (−2.4%)** | −1.8 s |
+| Total tokens (sum / median) | 102,798 / 16,399.0 | **98,301 (−4.4%) / 16,381.0** | −4.4% |
+| `calc_pass_rate` / fact recall | 100% / 3/3 | **100% / 3/3** | Tied |
+
+*(Hardened Phase 4C `speculative` re-verification at `fcb5145` also achieved `3/3 (100%)` hits, cutting `terminal` median `2,596 → 8.0 ms` (−99.7%), all-turn median wall time `8,168 → 5,973 ms` (−26.9%), and total wall time `47.5 → 41.2 s` (−13.3%).)*
+
+### Post-`expose_operations_skill: false` & heterogeneous Phase 4B re-measurements (`fcb5145`)
+
+- **`scaled-247` (`code` / `coding_context: focus`, 22 tasks, `expose_operations_skill: false`):** Eliminating ambient operations-skill loads turned `switchyard-descriptions@60` net positive vs. `stock@60`: total tokens `329,756 → 306,462` (**−7.1%**, −23,294), median tokens `15,365 → 15,180.5` (**−1.2%**), median wall `10,252 → 9,940 ms` (**−3.0%**), `skill_view` calls `67 → 44` (**−34.3%**), `0.0%` refetch (`0/13`), recall `20/22` vs. `21/22` (`clear_postgres_migration_001` selected `database-migrations`).
+- **`large-72` single-turn (`general`, 19 tasks, `expose_operations_skill: false`):** Tied `17/19` recall, `0.0%` refetch (`0/12`), `skill_view` `48 → 40` (**−16.7%**), total tokens flat (`167,490 → 168,561`, `+0.6%`; 6 single-skill wins cut ~50% tokens, offset by one 4-call exploration outlier). Pairing automatic routing with `predictive_skill_staging: true` (`skill-staging` above) removes the blocking pre-LLM tax on multi-turn sessions.
+- **Phase 4B heterogeneous cohort (`fast: anthropic/claude-haiku-5.5` low + `deep: openai/gpt-6.2-sol` high, 3 batches / 9 children):** Routed `3/3` batches (`9/9` observations, `0` Jev errors), offloading **89% (`16/18`)** of child calls to Haiku with **4.5×** higher subagent cache reads (`9,667 → 43,708`); median wall `16,690 → 16,260 ms` (**−2.6%**; warm batches `−14.6%` & `−11.8%`), total wall `51.6 → 55.3 s` (`+7.2%` due to cold Batch 0), recall `8/9` vs. `9/9`.
+
+### Phase 5 provenance and reproduction
+
+| Field | Value |
+| --- | --- |
+| Plugin source hashes | `4bbb1a1d147c…` (`fcb5145`: `scaled-247`, `large-72`, `4B` hetero, hardened `4A`/`4C`); `5dafc4b8e1c1…` (`skill-staging`, `projection-real` Run 1); `e3e56a876307…` (`cache-compaction`); `9abb1dc6f7b1…` (`projection-real` Run 2, `speculative-v4a`) |
+| Harness SHA-256 (`phase5_ab.py`) | `f3037178d577…` (`skill-staging`); `0ed59e0cdec2…` (`cache-compaction`); `dda3581d3524…` (`projection-real` Run 2, `speculative-v4a`) |
+| Host & models | Hermes Agent `v1.0.0`, Python `3.14.9`, provider `nous` (`openai/gpt-6.2-sol`, `reasoning_effort: high`; plus `anthropic/claude-haiku-5.5` on `4B` hetero), Jev via OpenRouter (`typesafe/jev-1.13`) |
+| Boundaries | Public synthetic fixtures only; single main model (`openai/gpt-6.2-sol`); `cache-compaction` measured warm-cache deferral (`compression_count: 0` vs. `2`) and did not exercise cold-phase extractive compaction live; `speculative-v4a` used a `2.5 s` synthetic test sleep; `skill-staging` inserted a `6.0 s` inter-turn idle window outside `wall_ms`. |
+
+```text
+# Offline dry-run check (no network or model calls)
+python3 evaluation/benchmark/phase5_ab.py --suite all --dry-run
+
+# Live Phase 5 suites (billed model + hosted Jev requests)
+python3 evaluation/benchmark/phase5_ab.py --suite skill-staging    --live --public-synthetic-ack --max-turns 27 --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
+python3 evaluation/benchmark/phase5_ab.py --suite cache-compaction --live --public-synthetic-ack --max-turns 20 --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
+python3 evaluation/benchmark/phase5_ab.py --suite projection-real  --live --public-synthetic-ack --max-turns 16 --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
+python3 evaluation/benchmark/phase5_ab.py --suite speculative-v4a  --live --public-synthetic-ack --max-turns 12 --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
 ```
 
 ## v0.6.2 measurements

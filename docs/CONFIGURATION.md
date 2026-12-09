@@ -1,6 +1,6 @@
 # Configuration reference
 
-Every Switchyard setting, grouped by feature, with its default and what it does in plain language. Clean installs keep background hooks, `llm_request` middleware, and `jev_computer_use` off so nothing adds latency or invalidates prompt caches unless you opt in.
+Every Switchyard setting, grouped by feature, with its default and what it does in plain language. Clean installs enable proven, zero-middleware wins (`predictive_field_projection: true`, `automatic_skill_recommendation: true` + `predictive_skill_staging: true` gated at `>= 40` skills with `descriptions`, and `cache_locked_compaction: true` engine registration) while keeping `llm_request` / `tool_execution` middleware, `adaptive_reasoning_effort`, `jev_computer_use`, `speculative_verification`, `cohort_delegation_routing`, and `expose_operations_skill` off unless you opt in.
 
 ## How to change a setting
 
@@ -28,9 +28,11 @@ An empty string (`""`) or empty list (`[]`) means "nothing configured." The defa
 
 | I want to… | Setting | Value |
 | --- | --- | --- |
-| Opt into automatic skill routing | `automatic_skill_recommendation` | `true` |
-| Keep opted-in skill routing on my machine | `automatic_skill_routing_mode` | `local_only` |
-| Get opted-in skill suggestions without auto-loading | `automatic_skill_consumer_mode` | `advisory` |
+| Activate Switchyard's cache-locked context engine in Hermes | `context.engine` *(Hermes setting)* | `switchyard-cache-locked` |
+| Keep automatic skill routing strictly on my machine | `automatic_skill_routing_mode` | `local_only` |
+| Restrict hosted skill routing to bare skill names | `automatic_skill_hosted_detail` | `names` |
+| Turn off automatic skill routing or predictive field projection | `automatic_skill_recommendation` / `predictive_field_projection` | `false` |
+| Get skill suggestions without auto-loading | `automatic_skill_consumer_mode` | `advisory` |
 | Opt into adaptive reasoning effort | `adaptive_reasoning_effort` | `true` |
 | Always use my `/reasoning` level when effort is enabled | `adaptive_reasoning_effort_mode` | `pinned` |
 | Opt into `jev_computer_use` | `computer_use_enabled` | `true` |
@@ -64,19 +66,22 @@ API keys are **not** stored in `config.yaml`. Save `TYPESAFE_API_KEY` or `OPENRO
 
 ## Automatic skill routing: everyday settings
 
-**Opt-in (default off).** When enabled, picks and loads a matching skill at the start of a turn. **Performance warning:** adds blocking pre-LLM discovery and Jev network latency before first token on non-light turns. Full guides: [setup](AUTOMATIC-SETUP.md) and [how it works](AUTOMATIC-INTEGRATION.md).
+**On by default for large catalogs (`>= 40` skills).** Picks, pre-loads, and stages matching skills so Hermes avoids duplicate `skill_view` round-trips. Auto-discovered catalogs under 40 skills skip turn-start routing with zero Jev calls (`automatic_skill_min_catalog_size: 40`). Full guides: [setup](AUTOMATIC-SETUP.md) and [how it works](AUTOMATIC-INTEGRATION.md).
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `automatic_skill_recommendation` | `false` | Opt-in master switch for automatic skill routing. When `false` (default), registers no skill-routing hooks and makes no Jev calls. |
+| `automatic_skill_recommendation` | `true` | Master switch for automatic skill routing (gated at `>= 40` auto-discovered skills by default and paired with idle `predictive_skill_staging`). Set `false` to register no skill-routing hooks and make no Jev calls. |
+| `automatic_skill_min_catalog_size` | `40` | Skips turn-start automatic skill routing when an auto-discovered catalog has fewer than this many skills (`0` disables the floor). Explicit `automatic_skill_candidates` lists are never floored. |
+| `predictive_skill_staging` | `true` | Off-critical-path skill facet fingerprinting and post-turn predictive shortlist staging so later turns can preload a staged skill without waiting on a blocking Jev call. Idle when automatic routing does not run (for example catalogs below `automatic_skill_min_catalog_size`). Requires `public_or_sanitized_data_ack: true`, `automatic_skill_recommendation: true`, `hosted_sanitized`, and `load`. Set `false` to opt out. |
 | `automatic_skill_routing_mode` | `hosted_sanitized` | `hosted_sanitized` may ask Jev: after a local privacy scan when Hermes supplies no policy for the turn, or directly (redacted, not re-scanned) when Hermes authorizes the text. `local_only` uses only on-device matching, and `off` disables routing. |
 | `automatic_skill_consumer_mode` | `load` | `load` loads the chosen skill through Hermes' normal loader. `advisory` only adds a suggestion to the context, and never calls Jev. |
-| `automatic_skill_public_or_sanitized_data_ack` | `true` | Your standing agreement that turns sent for hosted routing are public or sanitized. `false` stops hosted routing. This is not a data classifier. |
+| `automatic_skill_public_or_sanitized_data_ack` | `true` | Your standing agreement that turns sent for hosted automatic skill routing are public or sanitized. `false` stops hosted automatic skill routing. This is not a data classifier. |
 | `automatic_skill_candidates` | `[]` | Empty uses every skill in the active profile. Otherwise, an explicit list of names or `{name, description}` objects to choose from. |
 | `automatic_skill_mandatory_skills` | `[]` | Exact skill IDs that an automatic load must never displace. A conflicting pick is recorded as `mandatory_conflict` and not loaded. |
 | `automatic_skill_platforms` | `[]` | Empty covers interactive platforms and skips API-server, batch, cron, webhook, and Kanban worker turns. `[all]` covers every platform; `[cli, telegram]` covers just those. |
-| `automatic_skill_hosted_detail` | `names` | What Jev sees about candidate skills. `names` sends names only; `descriptions` and `excerpt` add bounded detail for stage-two finalists; `compact_descriptions` sends one scanned, Hermes-redacted ≤120-character snippet per offered skill in stage one (1 request up to 254 skills; failing snippets fall back to bare names). Only send more than names if you have approved it. |
+| `automatic_skill_hosted_detail` | `descriptions` | What Jev sees about candidate skills. `descriptions` (default) sends bounded, scanned Stage-2 finalist descriptions and predictive-staging facet descriptions; `names` sends bare names only; `excerpt` adds bounded `SKILL.md` excerpts for Stage-2 finalists; `compact_descriptions` sends one scanned, Hermes-redacted ≤120-character snippet per offered skill in stage one (1 request up to 254 skills; failing snippets fall back to bare names). |
 | `automatic_skill_light_turn_bypass` | `true` | Skips hosted routing for obvious no-skill turns ("thanks", a greeting, or "List the files in the current directory. Do not modify anything."). Listings of other paths still use Jev. |
+| `expose_operations_skill` | `false` | Opt-in. Exposes Switchyard's bundled `hermes-switchyard-operations` skill in the model's Skills index (`false` keeps `/switchyard` and `hermes switchyard` CLI active with zero ambient skill-index token cost). |
 
 ## Automatic skill routing: tuning (advanced)
 
@@ -101,6 +106,21 @@ You rarely need these. Thresholds are local policy values, not calibrated probab
 | `automatic_skill_stage1_min_probability` | `0.05` | Minimum first-stage score to become a finalist (0–1). |
 | `automatic_skill_parallel_requests` | `4` | Maximum parallel first-stage requests (1–8). |
 | `automatic_skill_jev` | `true` | Deprecated. Kept for old configs; it does not enable hosted routing by itself. |
+
+## Off-critical-path performance helpers (field projection, cache-locked compaction, cohort routing, speculative verification)
+
+Field projection and cache-locked engine registration start **on** (`predictive_field_projection: true`, `cache_locked_compaction: true`) with zero default middleware; cohort subagent routing and speculative verification start **off** (`false`) because they require operator-configured routes or workspace recipes. Measured live results: [BENCHMARKS.md](BENCHMARKS.md).
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `predictive_field_projection` | `true` | On by default when `public_or_sanitized_data_ack` is `true` (set `false` to opt out). While an eligible read-only GitHub, web-search, or MCP (`mcp__<server>__<tool>`) list/search tool runs, asks Jev in the background which bulky optional field groups the current turn does not need and omits them from large JSON results before they enter context. Sends up to 1,600 scrubbed characters of the current user message and fixed field-group labels only (`0 B` tool-arg/result egress), archives the full raw result locally with private permissions, never waits for Jev, and bypasses full/verbatim requests. |
+| `cache_locked_compaction` | `true` | On by default for registration when `public_or_sanitized_data_ack` is `true`: registers the `switchyard-cache-locked` `ContextEngine` (subclassing Hermes' built-in `ContextCompressor`). Registration alone has zero runtime overhead and makes zero Jev calls; the engine runs only when Hermes selects `context.engine: switchyard-cache-locked`. Defers compaction during warm `>= 16k`-token prompt caches (up to 88% hard ceiling) and compacts early from 65% once cold using background Jev metadata scoring. Set `false` to skip registration. |
+| `cache_locked_compaction_send_excerpts` | `false` | Opt-in. When `true`, allows `switchyard-cache-locked` to send bounded redacted 800-character excerpts (400 head + 400 tail) of completed middle tool/assistant blocks to Jev for scoring. `false` (default) sends structural metadata only (role, tool name, size, age, error marker). |
+| `cache_locked_compaction_ttl_seconds` | `300.0` | Prompt-cache warmth window in seconds for `switchyard-cache-locked` when Hermes provides no host prompt-cache clock verdict (`300 s` default for 5-minute caches; raise toward `3600` only for 1-hour caches; clamped to `30`–`86400`). |
+| `cohort_delegation_routing` | `false` | Opt-in (default off). Registers the `switchyard-cohort` delegation provider, `tool_execution` middleware, and passive `subagent_start` / `subagent_stop` hooks. When Hermes `delegation.backend: switchyard-cohort` has 2+ routes configured, routes 2–16 task parallel `delegate_task` batches with one bounded Jev call (`<= 0.8 s`, up to 400 goal chars + 240 context chars per task, only if scan/redaction leaves every task unchanged). |
+| `speculative_verification` | `false` | Opt-in (default off). Ranks operator-approved verification recipes in the background after matching `write_file` / `patch` edits and executes them in a private temporary snapshot (still under your host user account), reusing fresh results on matching foreground `terminal` calls after repeating Hermes pre-dispatch checks and foreground finalization. Registers no hooks or middleware when off or without a valid root and recipes. |
+| `speculative_verification_root` | `""` | Absolute workspace directory without symlinks for `speculative_verification`. |
+| `speculative_verification_recipes` | `[]` | Up to 24 operator-approved verification recipes (`id`, `version`, public/sanitized `description`, exact `command`, equivalent `argv` list, relative `inputs` globs covering every workspace dependency, plus optional `env_keys` and `timeout_seconds`). |
 
 ## Automatic source prefetch (opt-in pilot)
 
@@ -158,7 +178,7 @@ All six runtime switches default to `false` and add no listeners when off. Guide
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `public_or_sanitized_data_ack` | `true` | Your standing agreement that inputs to Jev tools and adaptive effort are public or sanitized. `false` refuses all Jev tool calls and stops adaptive effort from sending message text. A caller can also refuse a single call. |
+| `public_or_sanitized_data_ack` | `true` | Your standing agreement that inputs to explicit Jev tools, default-on `predictive_field_projection`, `predictive_skill_staging`, `cache_locked_compaction` registration, and opt-in `speculative_verification`, `cohort_delegation_routing`, and `adaptive_reasoning_effort` are public or sanitized. `false` refuses all of those hosted Jev calls; also set `automatic_skill_public_or_sanitized_data_ack: false` (or `automatic_skill_routing_mode: local_only`) to stop hosted automatic skill routing. A tool caller can also refuse a single call. |
 | `defer_switchyard_tool_schemas` | `false` | Experimental opt-in. When `true`, registers `llm_request` middleware (Hermes deep-copies requests per middleware) to hide the six decision-tool descriptions on turns that will not use them. Toggling tool schemas mid-session can invalidate provider prompt caches. Leave off unless you understand the trade-off. |
 
 ## Settings that do not exist
