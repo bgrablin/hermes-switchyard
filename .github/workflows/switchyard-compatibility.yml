@@ -374,7 +374,7 @@ jobs:
               echo '| Setup | not-run |'
             fi
             if [ -f "$receipts/unit_suite.log" ]; then
-              python3 -c 'import pathlib,re,sys; text=pathlib.Path(sys.argv[1]).read_text(errors="replace"); counts=re.findall(r"^Ran [0-9]+ tests? in [^\n]+|^FAILED \([^\n]+\)|^OK(?: \([^\n]+\))?$",text,re.M); print("- Unit suite: " + "; ".join(counts[-2:] or ["no completion line"]))' "$receipts/unit_suite.log"
+              python3 -c 'import pathlib,re,sys; text=pathlib.Path(sys.argv[1]).read_text(errors="replace"); counts=re.findall(r"^Ran [0-9]+ tests? in [^\r\n]+|^FAILED(?: \([^\r\n]+\))?(?=\r?$)|^OK(?: \([^\r\n]+\))?(?=\r?$)",text,re.M); print("- Unit suite: " + "; ".join(counts[-2:] or ["no completion line"]))' "$receipts/unit_suite.log"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 

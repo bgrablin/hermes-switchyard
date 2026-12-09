@@ -783,11 +783,32 @@ class RealHermesExposureTests(unittest.TestCase):
         Each call keeps its own disposable HERMES_HOME, scenario, and process, exactly as a
         sequential ``run_hermes`` would. Only the cold process starts overlap: every assertion
         runs afterwards on the test thread through ``_finish_hermes``.
+
+        Every retained home is registered for cleanup before this returns or raises, so a
+        failing sibling launch or an early assertion on another launch cannot leak one.
         """
         workers = max(1, min(len(calls), 4, os.cpu_count() or 2))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(self._launch_hermes, **call) for call in calls]
-            return [future.result() for future in futures]
+        # Leaving the executor waits for every future, so each result is final here.
+        launches, first_error = [], None
+        for future in futures:
+            error = future.exception()
+            if error is not None:
+                first_error = first_error or error
+                continue
+            launch = future.result()
+            self._adopt_retained_home(launch)
+            launches.append(launch)
+        if first_error is not None:
+            raise first_error
+        return launches
+
+    def _adopt_retained_home(self, launch):
+        """Register a launch's retained home for test cleanup once (test thread only)."""
+        if launch.retained is not None:
+            self.addCleanup(launch.retained.cleanup)
+            launch.retained = None
 
     def _launch_hermes(self, *, pin=None, catalog_pins=(), catalog_default=False, credential=False,
                        settings=None, extra_config="", shadows=(), command=None, home=None,
@@ -874,8 +895,7 @@ class RealHermesExposureTests(unittest.TestCase):
 
     def _finish_hermes(self, launch, *, expect_exit=0, parse_status=True):
         """Assert on one launched probe and return plugin/Hermes answers (test thread only)."""
-        if launch.retained is not None:
-            self.addCleanup(launch.retained.cleanup)
+        self._adopt_retained_home(launch)
         completed = launch.completed
         if completed.returncode != 0:
             self.fail(f"probe failed with {completed.returncode}: {completed.stderr.strip()[-1500:]}")
@@ -1129,6 +1149,52 @@ class RealHermesExposureTests(unittest.TestCase):
             self.assertIs(status.status["tool_exposure"]["tools"][name]["callable"], True, name)
 
 
+
+
+class ConcurrentLaunchCleanupTests(unittest.TestCase):
+    """``run_hermes_concurrently`` must hand every retained home to test cleanup."""
+
+    def _case(self, outcomes):
+        case = RealHermesExposureTests("run_hermes")
+
+        def launch(*, index):
+            outcome = outcomes[index]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        case._launch_hermes = launch
+        return case
+
+    @staticmethod
+    def _retained_launch():
+        holder = tempfile.TemporaryDirectory(prefix="switchyard-exposure-test-")
+        return SimpleNamespace(completed=None, result=None, home=Path(holder.name), retained=holder)
+
+    def test_retained_homes_are_registered_when_a_sibling_launch_raises(self):
+        first, last = self._retained_launch(), self._retained_launch()
+        homes = [first.home, last.home]
+        case = self._case([first, RuntimeError("synthetic launch failure"), last])
+        with self.assertRaisesRegex(RuntimeError, "synthetic launch failure"):
+            case.run_hermes_concurrently([{"index": index} for index in range(3)])
+        self.assertIsNone(first.retained)
+        self.assertIsNone(last.retained)
+        self.assertTrue(all(home.is_dir() for home in homes))
+        case.doCleanups()
+        self.assertFalse(any(home.exists() for home in homes))
+
+    def test_retained_homes_are_registered_before_any_assertion_runs(self):
+        launches = [self._retained_launch(), self._retained_launch()]
+        homes = [launch.home for launch in launches]
+        case = self._case(launches)
+        returned = case.run_hermes_concurrently([{"index": index} for index in range(2)])
+        self.assertEqual(returned, launches)
+        self.assertEqual(len(case._cleanups), 2)
+        # Finishing a launch must not register its home a second time.
+        case._adopt_retained_home(returned[0])
+        self.assertEqual(len(case._cleanups), 2)
+        case.doCleanups()
+        self.assertFalse(any(home.exists() for home in homes))
 
 
 class ToolsetCompositionTests(unittest.TestCase):
