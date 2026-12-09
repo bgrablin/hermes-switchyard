@@ -203,7 +203,8 @@ COHORT_TASKS = (  # (inventory row, release minor, buggy function, corrected exp
 
 
 def cohort_arms(provider: str, model: str, max_iterations: int) -> list[P4Arm]:
-    route = {"provider": provider, "model": model, "reasoning_effort": "high", "max_iterations": max_iterations}
+    route = {"provider": provider, "model": model, "reasoning_effort": "high",
+             "max_iterations": max_iterations, "oneshot_max_children": 12}
     routes = [{"tier": tier, "provider": provider, "model": model, "reasoning_effort": effort}
               for tier, effort in (("fast", "low"), ("deep", "high"))]
     kw = {"toolsets": ("delegation", "file")}
@@ -283,13 +284,42 @@ class Turn:
     tools: list[list[str]] = field(default_factory=list)
 
 
+def _text_of(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(str(part.get("text") if isinstance(part, dict) else part) for part in value)
+    return "" if value is None else str(value)
+
+
 def tool_messages(messages: Sequence[Any]) -> list[list[str]]:
-    """``[tool name, content]`` for each tool result, joined to its call by ``tool_call_id``."""
-    names = {call.get("id"): (call.get("function") or {}).get("name") or call.get("name")
-             for message in messages if isinstance(message, dict)
-             for call in message.get("tool_calls") or [] if isinstance(call, dict)}
-    return [[str(names.get(m.get("tool_call_id")) or m.get("name")), str(m.get("content") or "")]
-            for m in messages if isinstance(m, dict) and m.get("role") == "tool"]
+    """``[tool name, content]`` for each tool result across Chat and Responses message shapes."""
+    names: dict[str, str] = {}
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("type") == "function_call" and message.get("call_id") and message.get("name"):
+            names[str(message["call_id"])] = str(message["name"])
+        for call in message.get("tool_calls") or ():
+            if isinstance(call, dict):
+                cid, fn = call.get("id") or call.get("call_id"), call.get("function")
+                name = (fn.get("name") if isinstance(fn, dict) else None) or call.get("name")
+            else:
+                cid, fn = getattr(call, "id", None) or getattr(call, "call_id", None), getattr(call, "function", None)
+                name = getattr(fn, "name", None) or getattr(call, "name", None)
+            if cid and name:
+                names[str(cid)] = str(name)
+    out: list[list[str]] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "tool":
+            name = names.get(str(m.get("tool_call_id") or "")) or m.get("tool_name") or m.get("name")
+            out.append([str(name), _text_of(m.get("content"))])
+        elif m.get("type") == "function_call_output":
+            name = names.get(str(m.get("call_id") or "")) or m.get("name")
+            out.append([str(name), _text_of(m.get("output"))])
+    return out
 
 
 def dry_project(raw: str, prompt: str, omit: Sequence[str], data_dir: Path) -> str:
@@ -533,10 +563,14 @@ def run_arm(runner, args, arm: P4Arm, label: str, sessions, plan,
         install_bench_tools(home.home_dir, args.tool_delay_ms / 1000.0 if args.live else 0.0)
     if setup:
         setup(home.cwd)
-    if arm.delegation is not None and runner.bundled_delegation is not None:
-        # The hermetic bundled dir is empty; delegation.backend "default" needs Hermes' own strategy.
-        shutil.copytree(runner.bundled_delegation, home.bundled_dir / "delegation" / "default",
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    if arm.delegation is not None:
+        # Join delegate_task cohorts synchronously inside the tool call (finite one-shot mode),
+        # preventing detached background subagents from outliving the hermetic temp directory.
+        home.env["HERMES_SINGLE_QUERY_SESSION"] = "1"
+        if runner.bundled_delegation is not None:
+            # The hermetic bundled dir is empty; delegation.backend "default" needs Hermes' own strategy.
+            shutil.copytree(runner.bundled_delegation, home.bundled_dir / "delegation" / "default",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     config = render_config(arm, workspace=home.cwd, provider=args.provider, model=args.model,
                            max_turns=args.max_iterations)
     (home.home_dir / "config.yaml").write_text(config, encoding="utf-8", newline="\n")

@@ -357,12 +357,13 @@ def _session_key(kwargs: Mapping[str, Any]) -> str:
 
 class SpeculativeVerifier:
     def __init__(self, client_factory: Callable[[], Any], *, root: Path, recipes: tuple[Recipe, ...],
-                 enabled: Callable[[], bool], deadline_seconds: float = 0.8) -> None:
+                 enabled: Callable[[], bool], deadline_seconds: float = 4.0) -> None:
         self._client = client_factory
         self._enabled = enabled
         self._root = root
         self._recipes = {recipe.command: recipe for recipe in recipes}
-        self._deadline = min(2.0, max(0.1, deadline_seconds))
+        # Runs off the critical path on a background worker; allow cold TLS handshakes to complete.
+        self._deadline = min(8.0, max(0.1, float(deadline_seconds)))
         self._service = AsyncDecisionService(max_workers=1, max_pending=4, max_entries=MAX_ENTRIES,
                                              ttl_seconds=TTL_SECONDS)
         self._lock = threading.Lock()

@@ -186,9 +186,14 @@ class CliAndValidityTests(unittest.TestCase):
                 self.assertIn(status_key, err)
 
     def test_tool_messages_join_results_to_their_calls(self):
-        messages = [{"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "terminal"}}]},
-                    {"role": "tool", "tool_call_id": "c1", "content": "ok"}, {"role": "assistant", "content": "x"}]
-        self.assertEqual(p4.tool_messages(messages), [["terminal", "ok"]])
+        messages = [
+            {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "terminal"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"type": "function_call", "call_id": "c2", "name": "github_list_issues"},
+            {"type": "function_call_output", "call_id": "c2", "output": "{\"items\": []}"},
+            {"role": "assistant", "content": "x"},
+        ]
+        self.assertEqual(p4.tool_messages(messages), [["terminal", "ok"], ["github_list_issues", "{\"items\": []}"]])
 
 
 if __name__ == "__main__":

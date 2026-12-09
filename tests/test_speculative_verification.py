@@ -309,3 +309,15 @@ class VerificationTests(unittest.TestCase):
         fake_stat = mock.Mock(st_file_attributes=0x400)
         with mock.patch.object(spec.os, "name", "nt"), mock.patch.object(spec.os, "lstat", return_value=fake_stat):
             self.assertTrue(spec._is_link_or_junction(fake_path))
+
+        # Off-critical-path background Jev deadline defaults to 4.0 s and clamps to [0.1, 8.0].
+        recipes = spec.parse_recipes([self.recipe], self.root)
+        default_v = spec.SpeculativeVerifier(self.factory, root=self.root, recipes=recipes, enabled=lambda: True)
+        high_v = spec.SpeculativeVerifier(self.factory, root=self.root, recipes=recipes, enabled=lambda: True, deadline_seconds=99.0)
+        low_v = spec.SpeculativeVerifier(self.factory, root=self.root, recipes=recipes, enabled=lambda: True, deadline_seconds=0.01)
+        try:
+            self.assertEqual((default_v._deadline, high_v._deadline, low_v._deadline), (4.0, 8.0, 0.1))
+        finally:
+            default_v.close()
+            high_v.close()
+            low_v.close()
