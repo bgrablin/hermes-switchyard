@@ -319,7 +319,13 @@ def _append_line(path: Path, line: str, before: os.stat_result) -> bool:
     This best-effort diagnostic write does not fsync every turn. A partial
     write is reported as a failure and repaired on the next compaction.
     """
-    flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_WRONLY
+        | os.O_APPEND
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError:

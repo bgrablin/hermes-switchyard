@@ -726,8 +726,14 @@ def build_hermetic_home(
     (home / "config.yaml").write_text(render_config(arm, max_turns=max_turns), encoding="utf-8")
     env_file = home / ".env"
     fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
         handle.writelines(f"{name}={value}\n" for name, value in sorted(credentials.items()))
+    if os.name == "nt":
+        if str(repo) not in sys.path:
+            sys.path.insert(0, str(repo))
+        from hermes_switchyard import _win_acl
+
+        _win_acl.set_private_dacl(env_file)
     count = write_skill_tree(home / "skills", skills)
     observer = home / "plugins" / OBSERVER_NAME
     observer.mkdir(parents=True)

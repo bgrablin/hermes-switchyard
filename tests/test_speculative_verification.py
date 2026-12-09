@@ -291,7 +291,11 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(self.terminal(verifier, session_id="s-dirty"), "native")
         self.assertEqual(json.loads(self.terminal(verifier, session_id="s-clean"))["exit_code"], 3)
 
-        # Oversized subprocess output aborts without caching.
+        # Oversized subprocess output aborts without caching; CRLF output normalizes to LF.
+        crlf = self.create({**self.recipe, "argv": [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\r\\n')"]})
+        self.edit(crlf)
+        self.wait(crlf)
+        self.assertEqual(json.loads(self.terminal(crlf)), {"output": "ok\n", "exit_code": 0})
         noisy = self.create({**self.recipe, "argv": [sys.executable, "-c", "print('x' * 4096)"]})
         with mock.patch.object(spec, "MAX_OUTPUT_BYTES", 512):
             self.edit(noisy)
