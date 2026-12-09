@@ -210,6 +210,36 @@ def _collapse_glob_parts(pattern: str) -> tuple[str, ...]:
     return tuple(part for i, part in enumerate(raw) if not (part == "**" and i > 0 and raw[i - 1] == "**"))
 
 
+def _parts_match(rel_parts: tuple[str, ...], pat_parts: tuple[str, ...]) -> bool:
+    """Pure in-memory glob match matching ``_matches`` semantics without touching the filesystem."""
+    memo: dict[tuple[int, int], bool] = {}
+
+    def match(ri: int, pi: int) -> bool:
+        key = (ri, pi)
+        if key in memo:
+            return memo[key]
+        if pi == len(pat_parts):
+            res = ri == len(rel_parts)
+        elif pat_parts[pi] == "**":
+            res = match(ri, pi + 1) or (ri < len(rel_parts) and match(ri + 1, pi))
+        elif ri == len(rel_parts):
+            res = False
+        else:
+            res = fnmatch(rel_parts[ri], pat_parts[pi]) and match(ri + 1, pi + 1)
+        memo[key] = res
+        return res
+
+    return match(0, 0)
+
+
+def _path_matches_inputs(relative: str, patterns: tuple[str, ...]) -> bool:
+    """True when ``relative`` (POSIX path under root) matches any declared recipe input glob."""
+    rel_parts = tuple(part for part in Path(relative).parts if part not in ("", "."))
+    if not rel_parts or any(part in _SKIP for part in rel_parts):
+        return False
+    return any(_parts_match(rel_parts, _collapse_glob_parts(pattern)) for pattern in patterns)
+
+
 def _input_paths(root: Path, patterns: list[str] | tuple[str, ...]) -> set[Path]:
     paths: set[Path] = set()
     visited: set[tuple[Path, tuple[str, ...]]] = set()
@@ -504,6 +534,13 @@ class SpeculativeVerifier:
                     return
                 if relative not in edited:
                     edited.append(relative)
+            # Edits outside every recipe's declared inputs cannot invalidate or trigger speculation.
+            if not any(
+                _path_matches_inputs(relative, recipe.inputs)
+                for relative in edited
+                for recipe in self._recipes.values()
+            ):
+                return
             with self._lock:
                 self._edit_gen += 1
                 gen = self._edit_gen

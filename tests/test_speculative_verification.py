@@ -404,6 +404,20 @@ class VerificationTests(unittest.TestCase):
                 verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"),
                 "native",
             )
+        # Hermes scoped_session_cwd (AIAgent(cwd=...)) resolves omitted workdir when no refusal scope is active.
+        real_attr = spec.host_compat.host_attr
+        with mock.patch.object(
+            spec.host_compat, "host_attr",
+            side_effect=lambda m, a: (
+                (lambda: "") if (m, a) == ("agent.runtime_cwd", "scope_terminal_cwd")
+                else (lambda: str(self.root)) if (m, a) == ("agent.runtime_cwd", "scoped_session_cwd")
+                else real_attr(m, a)
+            ),
+        ):
+            self.assertNotEqual(
+                verifier.tool_execution("terminal", {"command": COMMAND}, downstream, session_id="s1"),
+                "native",
+            )
 
     def test_virtualenv_links_and_vendor_trees_are_skipped(self):
         outside = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -546,3 +560,41 @@ class VerificationTests(unittest.TestCase):
         with mock.patch.object(spec.host_compat, "host_attr", return_value=None), \
                 mock.patch.object(spec, "redact_for_jev", return_value=(None, "unavailable")):
             self.assertEqual(self.terminal(verifier), "native")
+
+    def test_edit_outside_recipe_inputs_does_not_call_jev_or_supersede_inflight_run(self):
+        verifier = self.create()
+        notes = self.root / "NOTES.md"
+        notes.write_text("# Notes\n", encoding="utf-8")
+        # Direct edit to NOTES.md (not matching "**/*.txt" or "check.py") skips Jev and _edit_gen.
+        self.edit(verifier, args={"path": str(notes)})
+        self.assertEqual(verifier.status()["edits_seen"], 0)
+        self.assertEqual(verifier._edit_gen, 0)
+        self.factory.assert_not_called()
+
+        # Editing NOTES.md while a matching input run is in flight does not supersede it.
+        entered, release = threading.Event(), threading.Event()
+        real_run = spec._run_bounded
+
+        def slow_run(argv, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release worker")
+            return real_run(argv, **kwargs)
+
+        with mock.patch.object(spec, "_run_bounded", side_effect=slow_run):
+            self.edit(verifier)
+            self.assertTrue(entered.wait(5))
+            try:
+                self.edit(
+                    verifier,
+                    tool_name="patch",
+                    args={"mode": "patch", "patch": "*** Begin Patch\n*** Update File: NOTES.md\n@@\n+# Note\n*** End Patch\n"},
+                    result='{"success": true}',
+                )
+            finally:
+                release.set()
+            self.wait(verifier)
+        self.assertEqual(verifier.status()["edits_seen"], 1)
+        self.assertEqual(verifier.status()["runs_completed"], 1)
+        self.assertEqual(self.client.decide.call_count, 1)
+        self.assertEqual(json.loads(self.terminal(verifier))["exit_code"], 3)
