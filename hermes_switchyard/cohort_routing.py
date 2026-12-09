@@ -10,6 +10,7 @@ the default delegation route.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -54,6 +55,9 @@ AMBIGUOUS = (
 BASE_FAILURE = 0.05
 LAMBDA_COST, MU_REPAIR, GAMMA_AFFINITY = 0.25, 1.5, 0.1
 EWMA_ALPHA = 0.3
+MAX_PLANS = 128
+PLAN_TTL_SECONDS = 60.0
+_UNSCORED_STATUSES = frozenset({"interrupted", "cancelled"})
 
 
 def _number(value: Any, low: float, high: float) -> float | None:
@@ -76,10 +80,13 @@ def _default_route(config: Any) -> dict[str, Any]:
 
 
 def _load_delegation_config() -> Mapping[str, Any]:
-    load_config = host_attr("hermes_cli.config", "load_config")
+    # The read-only loader skips a full-config deep copy; copy only the section we read.
+    load_config = host_attr("hermes_cli.config", "load_config_readonly")
+    if not callable(load_config):
+        load_config = host_attr("hermes_cli.config", "load_config")
     config = load_config() if callable(load_config) else None
     section = config.get("delegation") if isinstance(config, Mapping) else None
-    return section if isinstance(section, Mapping) else {}
+    return copy.deepcopy(section) if isinstance(section, Mapping) else {}
 
 
 def parse_routes(delegation: Any) -> list[dict[str, Any]]:
@@ -170,9 +177,15 @@ class CohortRouter:
         self.deadline_seconds = min(2.0, max(0.1, float(deadline_seconds)))
         self.clock = clock
         self._lock = threading.Lock()
+        # Batches dispatching on this thread; routes resolved here only ever use their own plan.
         self._local = threading.local()
-        self._pending: OrderedDict[tuple[str, str, str], deque[tuple[object, str | None]]] = OrderedDict()
-        self._active: OrderedDict[str, str] = OrderedDict()
+        # (task index, goal+context digest) -> planned routes of in-flight batches, process-wide so a
+        # provider called from another thread (``plugins.isolation: host``) still finds its plan.
+        self._plans: OrderedDict[
+            tuple[int, str], deque[tuple[object, tuple[str, str], dict[str, Any], str | None, float, float]]
+        ] = OrderedDict()
+        self._pending: OrderedDict[tuple[str, str, str], deque[tuple[object, str | None, float]]] = OrderedDict()
+        self._active: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._observed: OrderedDict[str, list[float]] = OrderedDict()
         self._counters = dict.fromkeys(("batches_routed", "tasks_routed", "bypassed", "jev_errors", "observations"), 0)
 
@@ -203,28 +216,47 @@ class CohortRouter:
 
         return SwitchyardCohortProvider()
 
+    def _purge_expired_locked(self, now: float) -> None:
+        for key, entries in list(self._plans.items()):
+            kept = deque(item for item in entries if item[5] > now)
+            if kept:
+                self._plans[key] = kept
+            else:
+                del self._plans[key]
+
+    def _take_plan(self, index: Any, digest: str) -> tuple[Any, ...] | None:
+        """Pop this task's planned route: the current thread's batch, else the oldest live one."""
+        stack = getattr(self._local, "stack", None)
+        own = stack[-1] if stack else None
+        with self._lock:
+            self._purge_expired_locked(self.clock())
+            entries = self._plans.get((index, digest)) if isinstance(index, int) else None
+            if not entries:
+                return None
+            for position, item in enumerate(entries):
+                if own is None or item[0] is own:
+                    del entries[position]
+                    if not entries:
+                        del self._plans[(index, digest)]
+                    return item
+        return None
+
     def route_task(self, task: Any, config: Any) -> dict[str, Any]:
         try:
-            stack = getattr(self._local, "stack", None)
-            frame = stack[-1] if stack else None
-            if frame is None or frame[2] is None:
-                return _default_route(config)
-            batch, scope, plan = frame
             index, goal = task.get("index"), task.get("goal")
-            digest = _digest(goal, task.get("context"))
-            hit = plan.get(index)
-            if hit is None or hit[0] != digest:
+            hit = self._take_plan(index, _digest(goal, task.get("context")))
+            if hit is None:
                 return _default_route(config)
-            _, route, obs_key = hit
+            batch, scope, route, obs_key, task_difficulty, _ = hit
             pending_key = (scope[0], scope[1], _digest(goal))
             with self._lock:
                 entries = self._pending.setdefault(pending_key, deque(maxlen=MAX_COHORT_TASKS))
-                if obs_key is None or any(existing_key != obs_key for _, existing_key in entries):
-                    entries = deque(((b, None) for b, _ in entries), maxlen=MAX_COHORT_TASKS)
-                    entries.append((batch, None))
+                if obs_key is None or any(existing_key != obs_key for _, existing_key, _ in entries):
+                    entries = deque(((b, None, d) for b, _, d in entries), maxlen=MAX_COHORT_TASKS)
+                    entries.append((batch, None, task_difficulty))
                     self._pending[pending_key] = entries
                 else:
-                    entries.append((batch, obs_key))
+                    entries.append((batch, obs_key, task_difficulty))
                 self._pending.move_to_end(pending_key)
                 while len(self._pending) > 128:
                     self._pending.popitem(last=False)
@@ -254,14 +286,25 @@ class CohortRouter:
             plan = None
         if plan is None:
             self._count("bypassed")
+        else:
+            with self._lock:
+                now = self.clock()
+                self._purge_expired_locked(now)
+                for index, (digest, route, obs_key, task_difficulty) in plan.items():
+                    self._plans.setdefault((index, digest), deque()).append(
+                        (batch, scope, route, obs_key, task_difficulty, now + PLAN_TTL_SECONDS))
+                    self._plans.move_to_end((index, digest))
+                while len(self._plans) > MAX_PLANS:
+                    self._plans.popitem(last=False)
         stack = self._local.__dict__.setdefault("stack", [])
-        stack.append((batch, scope, plan))
+        stack.append(batch)
         try:
             return next_call(args)
         finally:
             stack.pop()
             if plan is not None:
                 with self._lock:
+                    self._drop_batch(self._plans, batch)
                     self._drop_batch(self._pending, batch)
 
     @staticmethod
@@ -273,7 +316,7 @@ class CohortRouter:
             else:
                 del store[key]
 
-    def _plan(self, args: Any) -> dict[int, tuple[str, dict[str, Any], str | None]] | None:
+    def _plan(self, args: Any) -> dict[int, tuple[str, dict[str, Any], str | None, float]] | None:
         if not isinstance(args, Mapping) or not self.enabled() or args.get("action") not in (None, "", "spawn"):
             return None
         tasks = args.get("tasks")
@@ -310,6 +353,7 @@ class CohortRouter:
                 _digest(task.get("goal"), task.get("context")),
                 routes[r]["route"],
                 routes[r]["key"] if len(goal_routes[_digest(task.get("goal"))]) == 1 else None,
+                signals[i],
             )
             for i, (task, r) in enumerate(zip(tasks, pick))
         }
@@ -386,11 +430,11 @@ class CohortRouter:
         with self._lock:
             pending = self._pending.get(pending_key)
             if pending:
-                _, obs_key = pending.popleft()
+                _, obs_key, task_difficulty = pending.popleft()
                 if not pending:
                     del self._pending[pending_key]
                 if obs_key is not None:
-                    self._active[child_session_id] = obs_key
+                    self._active[child_session_id] = (obs_key, task_difficulty)
                     while len(self._active) > 256:
                         self._active.popitem(last=False)
         return None
@@ -399,10 +443,15 @@ class CohortRouter:
                          duration_ms: Any = None, **_kwargs: Any) -> None:
         seconds = _number(duration_ms, 0, 86_400_000)
         with self._lock:
-            key = self._active.pop(child_session_id, None) if isinstance(child_session_id, str) else None
-            if key is None or seconds is None:
+            active = self._active.pop(child_session_id, None) if isinstance(child_session_id, str) else None
+            # An interrupted or cancelled child says nothing about its route.
+            if active is None or seconds is None or child_status in _UNSCORED_STATUSES \
+                    or _kwargs.get("exit_reason") in _UNSCORED_STATUSES:
                 return None
-            latency, failed = seconds / 1000.0, float(child_status != "completed")
+            key, task_difficulty = active
+            # Store the route's base latency: the optimizer scales it by (0.5 + difficulty) per task.
+            latency = seconds / 1000.0 / (0.5 + task_difficulty)
+            failed = float(child_status != "completed")
             seen = self._observed.get(key)
             if seen is None:
                 self._observed[key] = [latency, failed, 1]

@@ -129,18 +129,20 @@ class ProjectorTests(unittest.TestCase):
         self.projector = pp.PredictiveProjector(lambda: self.client, service=self.service,
                                                 data_dir=lambda: self.tmp)
 
+    def _settle(self):
+        for future, _, _ in list(self.service._entries.values()):
+            if not future.cancelled():
+                future.exception(timeout=5)
+
     def _run(self, result, *, message="Which open issues mention login?", tool="mcp_github_list_issues",
-             call_id="c1", turn_id="turn-1", **transform):
-        self.projector.capture_intent(user_message=message, **SCOPE)
-        self.projector.on_tool_start(
-            tool_name=tool, args={"repo": SECRET_ARG}, turn_id=turn_id, tool_call_id=call_id, **SCOPE
-        )
-        scope = self.projector._scope(SCOPE["session_id"], SCOPE["task_id"])
-        entry = self.service._entries.get((*scope, turn_id, call_id)) if scope is not None else None
-        if entry is not None:
-            entry[0].result(timeout=5)
+             call_id="c1", turn_id="turn-1", args=None, capture=True, **transform):
+        args = {"repo": SECRET_ARG, "page": call_id} if args is None else args
+        if capture:
+            self.projector.capture_intent(user_message=message, **SCOPE)
+        self.projector.on_tool_start(tool_name=tool, args=args, turn_id=turn_id, tool_call_id=call_id, **SCOPE)
+        self._settle()
         return self.projector.transform_tool_result(
-            tool_name=tool, result=result, turn_id=turn_id, tool_call_id=call_id,
+            tool_name=tool, args=args, result=result, turn_id=turn_id, tool_call_id=call_id,
             **{"status": "ok", **SCOPE, **transform},
         )
 
@@ -182,11 +184,8 @@ class ProjectorTests(unittest.TestCase):
         # Warning payloads always pass through unmodified.
         self.assertIsNone(self._run(json.dumps({"results": results, "warnings": ["rate limited"]}),
                                     tool="web_search", call_id="c_warn"))
-        # Root JSON arrays preserve their array shape without wrapping.
-        array_out = json.loads(self._run(json.dumps(results), tool="web_search", call_id="c3"))
-        self.assertIsInstance(array_out, list)
-        self.assertEqual(len(array_out), 10)
-        self.assertEqual([set(r) for r in array_out], [{"url", "title"}] * 10)
+        # Root JSON arrays cannot carry an annotation, so semantic content is never dropped from them.
+        self.assertIsNone(self._run(json.dumps(results), tool="web_search", call_id="c3"))
 
     def test_archive_path_points_to_private_original(self):
         raw = _issues()
@@ -225,9 +224,9 @@ class ProjectorTests(unittest.TestCase):
         self.assertEqual([set(r) for r in out["data"]["web"]], [{"title", "url", "position"}] * 10)
         self.assertEqual(out[pp.ANNOTATION]["omitted_groups"], ["snippets_and_content"])
         self.assertEqual(Path(out[pp.ANNOTATION]["archive_path"]).read_text(encoding="utf-8"), raw)
-        # A retain decision leaves the native result untouched.
+        # A retain decision (a new request, so a new memoized decision) leaves the native result untouched.
         self.client.omit = ()
-        self.assertIsNone(self._run(raw, tool="web_search", call_id="keep"))
+        self.assertIsNone(self._run(raw, tool="web_search", call_id="keep", message="Quote every page in full"))
 
     def test_native_web_extract_results_project(self):
         results = [{"url": f"https://example.com/{n}", "title": f"T{n}", "content": "c" * 800} for n in range(6)]
@@ -266,7 +265,7 @@ class ProjectorTests(unittest.TestCase):
         self.assertIsNone(self._run("not json " * 1000, call_id="text"))
         self.assertIsNone(self._run(json.dumps({"items": [{"name": "no number"}] * 200}), call_id="shape"))
         self.client.probability = 0.7
-        self.assertIsNone(self._run(raw, call_id="weak"))
+        self.assertIsNone(self._run(raw, call_id="weak", message="Which closed issues mention logout?"))
 
     def test_unfinished_decision_never_blocks_and_turn_or_consent_changes_invalidate(self):
         gate = threading.Event()
@@ -281,7 +280,8 @@ class ProjectorTests(unittest.TestCase):
         self.projector.capture_intent(user_message="Summarize issue 3", **SCOPE)
         self.projector.on_tool_start(tool_name="mcp_github_list_issues", turn_id="t2", tool_call_id="c9", **SCOPE)
         scope = self.projector._scope(SCOPE["session_id"], SCOPE["task_id"])
-        self.service._entries[(*scope, "t2", "c9")][0].result(timeout=5)
+        intent_hash = self.projector._intent(scope)[1]
+        self.service._entries[(scope, intent_hash, pp.PREWARM)][0].result(timeout=5)
         self.assertIsNone(self.projector.transform_tool_result(
             tool_name="mcp_github_list_issues", result=_issues(), turn_id="t1", tool_call_id="c9",
             status="ok", **SCOPE))
@@ -310,6 +310,66 @@ class ProjectorTests(unittest.TestCase):
             self.assertIsNone(self._run(tiny_savings, tool="web_extract", call_id="noop"))
             after = sorted(p.name for p in (self.tmp / pp.ARTIFACT_DIR).glob("*.json"))
             self.assertEqual(after, before)
+
+    def test_projection_one_jev_call_per_intent(self):
+        self.projector.capture_intent(user_message="Which open issues mention login?", **SCOPE)
+        for n in range(5):
+            self.projector.on_tool_start(tool_name="mcp_github_list_issues", args={"page": n},
+                                         turn_id="turn-1", tool_call_id=f"c{n}", **SCOPE)
+        self._settle()
+        for n in range(5):
+            out = self.projector.transform_tool_result(
+                tool_name="mcp_github_list_issues", args={"page": n}, result=_issues(), turn_id="turn-1",
+                tool_call_id=f"c{n}", status="ok", **SCOPE)
+            self.assertIsNotNone(out, n)
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertEqual(self.service.stats()["submitted"], 1)
+
+    def test_projection_prewarm_after_eligible_turn(self):
+        # No eligible tool yet: a turn's intent alone never calls Jev.
+        self.projector.capture_intent(user_message="Which open issues mention login?", **SCOPE)
+        self._settle()
+        self.assertEqual(self.client.calls, [])
+        self.assertIsNotNone(self._run(_issues(), capture=False))
+        self.assertEqual(len(self.client.calls), 1)
+        # The next turn starts one combined decision for every schema before any tool runs.
+        self.projector.capture_intent(user_message="Which open issues mention logout?", **SCOPE)
+        self._settle()
+        self.assertEqual(len(self.client.calls), 2)
+        state, questions = self.client.calls[1]
+        self.assertEqual(state["schema_version"], pp.PREWARM)
+        self.assertEqual(set(questions), set(state["field_groups"]))
+        self.assertEqual(len(questions), 10)
+        self.assertTrue(all(name.startswith(("g_", "s_")) for name in questions))
+        out = self._run(_issues(), call_id="c2", turn_id="turn-2", capture=False)
+        self.assertEqual(json.loads(out)[pp.ANNOTATION]["omitted_groups"], ["body", "reactions_and_meta"])
+        self.assertEqual(len(self.client.calls), 2)
+        # The countdown ends after three turns without an eligible tool.
+        for n in range(4):
+            self.projector.capture_intent(user_message=f"Unrelated question {n}", **SCOPE)
+            self._settle()
+        self.assertEqual(len(self.client.calls), 5)
+
+    def test_projection_root_array_keeps_semantic_fields(self):
+        self.client.omit = ("snippets_and_content", "metadata")
+        results = [{"url": f"https://example.com/{n}", "title": f"T{n}", "content": "c" * 200,
+                    "metadata": {"raw": "m" * 600}} for n in range(10)]
+        out = json.loads(self._run(json.dumps(results), tool="web_search"))
+        self.assertIsInstance(out, list)
+        self.assertEqual([set(r) for r in out], [{"url", "title", "content"}] * 10)
+        self.client.omit = ("snippets_and_content",)
+        self.assertIsNone(self._run(json.dumps(results), tool="web_search", call_id="c2",
+                                    message="Which pages mention retention?"))
+
+    def test_projection_repeat_call_bypasses(self):
+        raw, args = _issues(), {"repo": SECRET_ARG}
+        self.assertIsNotNone(self._run(raw, args=args, call_id="a1"))
+        # The model asks again for exactly the same call: it gets the whole result.
+        self.assertIsNone(self._run(raw, args=args, call_id="a2"))
+        self.assertIsNone(self._run(raw, args=args, call_id="a3", turn_id="turn-2"))
+        self.assertIsNotNone(self._run(raw, args={"repo": SECRET_ARG, "page": 2}, call_id="a4", turn_id="turn-2"))
+        # Recovery covers the projecting turn and the next one only.
+        self.assertIsNotNone(self._run(raw, args=args, call_id="a5", turn_id="turn-4"))
 
 
 if __name__ == "__main__":

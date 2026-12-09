@@ -36,7 +36,7 @@ MAX_OUTPUT_CHARS = 100_000
 MAX_OUTPUT_BYTES = MAX_OUTPUT_CHARS * 4
 MAX_RUNS_PER_EDIT = 2
 MAX_ENTRIES = 32
-MAX_DIRTY_SESSIONS = 256
+MAX_TAINTED_SESSIONS = 256
 TTL_SECONDS = 180.0
 MAX_PATCH_PATHS = 64
 _SKIP = frozenset({
@@ -48,6 +48,14 @@ _V4A_FILE = re.compile(r"\*\*\*\s*(?:Update|Add|Delete)\s+File:\s*(.+)")
 _V4A_MOVE_TO = re.compile(r"\*\*\*\s*Move\s+to:\s*(.+)")
 _V4A_MOVE_FILE = re.compile(r"\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)")
 _ERRORS = {"error", "failed", "blocked", "interrupted"}
+# Commands that can change a session's persistent shell state (Hermes keeps the local
+# terminal's environment between calls), matched at the start of any shell segment.
+_SHELL_STATE = re.compile(
+    r"(?:^|[;&|(){}`\n])\s*(?:"
+    r"(?:export|unset|alias|unalias|source|set|shopt|declare|typeset|readonly|local|eval|exec|ulimit"
+    r"|umask|hash|trap|function|enable|builtin|deactivate|workon|conda|mamba|micromamba|nvm|pyenv"
+    r"|rbenv|asdf|direnv|chruby|sdk)\b|\.\s|[A-Za-z_][A-Za-z0-9_]*\+?=|[A-Za-z_][\w-]*\s*\(\s*\))"
+)
 _PRIVATE_ENV = {"HOME", "TMPDIR", "TEMP", "TMP"}
 _PROVIDER_KEYS = {"OPENROUTER_API_KEY", "TYPESAFE_API_KEY"}
 
@@ -291,7 +299,8 @@ def _workspace_digest(root: Path, recipe: Recipe, env: dict[str, str], env_diges
     inputs = _snapshot_inputs(root, recipe, destination)
     if inputs is None:
         return None
-    return _digest((recipe.id, recipe.version, recipe.argv, env_digest, interpreter, inputs))
+    # Bound to the host-local backend: a cached entry can never stand in for another backend.
+    return _digest(("local", recipe.id, recipe.version, recipe.argv, env_digest, interpreter, inputs))
 
 
 def _clean_text(text: str) -> bool:
@@ -425,11 +434,14 @@ class SpeculativeVerifier:
         self._lock = threading.Lock()
         self._closed = False
         self._edit_gen = 0
-        self._cache: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
-        self._dirty_sessions: OrderedDict[str, None] = OrderedDict()
+        # Advanced by every non-recipe terminal call; a result is reusable only while unchanged.
+        self._cmd_gen = 0
+        # (expires, cmd_gen, returncode, output) per (command, workspace identity).
+        self._cache: OrderedDict[tuple[str, str], tuple[float, int, int, str]] = OrderedDict()
+        self._shell_tainted: OrderedDict[str, None] = OrderedDict()
         self._counts = dict.fromkeys((
             "edits_seen", "jev_calls", "jev_errors", "runs_completed", "runs_failed",
-            "cache_hits", "cache_misses", "stale_misses",
+            "cache_hits", "cache_misses", "stale_misses", "policy_fallthroughs",
         ), 0)
 
     def enabled(self) -> bool:
@@ -532,6 +544,8 @@ class SpeculativeVerifier:
                 self._execute(recipe, gen)
 
     def _execute(self, recipe: Recipe, gen: int | None = None) -> None:
+        with self._lock:
+            cmd_gen = self._cmd_gen  # before the snapshot: any later unknown command invalidates it
         try:
             with tempfile.TemporaryDirectory(prefix="switchyard-spec-") as directory:
                 snapshot, home = Path(directory) / "workspace", Path(directory) / "home"
@@ -548,12 +562,11 @@ class SpeculativeVerifier:
                 if outcome is None:
                     raise ValueError("verification exceeded timeout or output cap")
                 returncode, output = outcome
-            result = json.dumps({"output": output, "exit_code": returncode}, ensure_ascii=False)
             if self.enabled():
                 with self._lock:
                     if not self._closed and not self._superseded(gen):
                         key = (recipe.command, identity)
-                        self._cache[key] = (time.monotonic() + TTL_SECONDS, result)
+                        self._cache[key] = (time.monotonic() + TTL_SECONDS, cmd_gen, returncode, output)
                         self._cache.move_to_end(key)
                         if len(self._cache) > MAX_ENTRIES:
                             self._cache.popitem(last=False)
@@ -561,30 +574,56 @@ class SpeculativeVerifier:
         except Exception:  # noqa: BLE001 -- failed speculation leaves normal tool dispatch intact
             self._count("runs_failed")
 
-    def _mark_dirty(self, session: str) -> None:
+    def _record_unknown_command(self, session: str, command: str) -> None:
         with self._lock:
-            self._dirty_sessions[session] = None
-            self._dirty_sessions.move_to_end(session)
-            while len(self._dirty_sessions) > MAX_DIRTY_SESSIONS:
-                self._dirty_sessions.popitem(last=False)
+            self._cmd_gen += 1
+            if _SHELL_STATE.search(command):
+                self._shell_tainted[session] = None
+                self._shell_tainted.move_to_end(session)
+                while len(self._shell_tainted) > MAX_TAINTED_SESSIONS:
+                    self._shell_tainted.popitem(last=False)
 
     def tool_execution(self, tool_name="", args=None, next_call=None, **kwargs) -> Any:
         if tool_name == "terminal":
             session = _session_key(kwargs)
             raw_command = args.get("command") if isinstance(args, Mapping) else None
             command = raw_command.strip() if isinstance(raw_command, str) else ""
-            try:
-                if self.enabled() and isinstance(args, Mapping):
-                    if (result := self._lookup(args, command, session, kwargs)) is not None:
-                        return result
-            except Exception:  # noqa: BLE001 -- fail open without catching downstream exceptions
-                pass
             if command not in self._recipes:
-                self._mark_dirty(session)
+                self._record_unknown_command(session, command)
+            else:
+                try:
+                    if self.enabled() and isinstance(args, Mapping):
+                        if (result := self._serve(args, command, session, kwargs)) is not None:
+                            return result
+                except Exception:  # noqa: BLE001 -- fail open without catching downstream exceptions
+                    pass
         return next_call(args)
 
+    def _serve(self, args: Mapping, command: str, session: str, context: Mapping[str, Any]) -> str | None:
+        """Return a cached result shaped like Hermes' own, or None to take normal dispatch."""
+        entry = self._lookup(args, command, session, context)
+        if entry is None:
+            return None
+        returncode, output = entry
+        # This middleware runs before Hermes' authorization, so a hit must pass the same checks.
+        if not host_compat.authorize_speculative_terminal(command, args, context):
+            self._count("policy_fallthroughs")
+            return None
+        workdir = args.get("workdir")
+        result = host_compat.finalize_terminal_result(
+            command=command, returncode=returncode, output=output,
+            workdir=workdir if isinstance(workdir, str) and workdir.strip() else None,
+            command_cwd=str(self._root), context=context,
+        )
+        if result is None:
+            result = _fallback_result(command, returncode, output)
+        if not isinstance(result, str):
+            return None
+        self._count("cache_hits")
+        return result
+
     def _lookup(self, args: Mapping, command: str, session: str,
-                context: Mapping[str, Any] | None = None) -> str | None:
+                context: Mapping[str, Any] | None = None) -> tuple[int, str] | None:
         if args.get("timeout") is not None or any(
             args.get(key) for key in ("background", "pty", "notify", "notify_on_complete")
         ):
@@ -604,18 +643,27 @@ class SpeculativeVerifier:
         if recipe is None:
             return None
         with self._lock:
-            if session in self._dirty_sessions:
+            if session in self._shell_tainted:
                 return None
         identity = _workspace_digest(self._root, recipe, *_execution_env(recipe))
         if not self.enabled():
             return None
         with self._lock:
             now = time.monotonic()
-            result = self._cache.get((recipe.command, identity))
-            if result is not None and result[0] > now:
-                self._counts["cache_hits"] += 1
-                return result[1]
+            entry = self._cache.get((recipe.command, identity))
+            if entry is not None and entry[0] > now and entry[1] == self._cmd_gen:
+                return entry[2], entry[3]
             stale = any(cmd == recipe.command and expires > now
-                        for (cmd, _), (expires, _) in self._cache.items())
+                        for (cmd, _), (expires, *_rest) in self._cache.items())
             self._counts["stale_misses" if stale else "cache_misses"] += 1
         return None
+
+
+def _fallback_result(command: str, returncode: int, output: str) -> str | None:
+    """Redacted ``{"output", "exit_code"}`` JSON for hosts without the terminal finalizer."""
+    safe = host_compat.redact_terminal_output(output, command)
+    if safe is None:
+        safe, reason = redact_for_jev(output)
+        if safe is None or reason is not None:
+            return None
+    return json.dumps({"output": safe, "exit_code": returncode}, ensure_ascii=False)

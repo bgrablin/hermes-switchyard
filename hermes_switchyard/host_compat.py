@@ -14,7 +14,8 @@ Optional and drifting Hermes host seams (``agent.*``, ``tools.*``, ``hermes_cli.
 ``gateway.*`` and top-level host modules) are reached through :func:`host_attr` /
 :func:`require_host_attr` so a moved or renamed seam degrades to the caller's fallback.
 Private host helpers get a named wrapper here that also absorbs signature drift:
-``_get_platform_tools``, ``_doctor_runtime`` and ``_reasoning_fields``.
+``_get_platform_tools``, ``_doctor_runtime``, ``_reasoning_fields`` and
+``_context_pruned_argument_paths``.
 ``tests/test_host_compat.py`` rejects private host imports anywhere else.
 The public ``ContextEngine`` base and built-in ``ContextCompressor`` are reached
 through :func:`context_engine_base` / :func:`context_compressor_base` /
@@ -30,7 +31,7 @@ import inspect
 import os
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 
@@ -132,6 +133,82 @@ def _loaded_host_attr(module_name: str, attr_name: str) -> Any:
     """Read an attribute only if ``module_name`` is already imported in this process."""
     module = sys.modules.get(module_name)
     return getattr(module, attr_name, None) if module is not None else None
+
+
+_HOOK_ID_KEYS = ("task_id", "session_id", "tool_call_id", "turn_id", "api_request_id", "conversation_id")
+
+
+def _context_text(context: Mapping[str, Any], key: str) -> str:
+    value = context.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def authorize_speculative_terminal(command: str, args: Mapping[str, Any], context: Mapping[str, Any]) -> bool:
+    """True only when Hermes' pre-dispatch policy would run this ``terminal`` call unchanged.
+
+    ``tool_execution`` middleware runs before Hermes authorizes a call, so a plugin that
+    answers without ``next_call`` repeats those checks: hosted-scope refusal, the
+    compressed-argument guard, the hardline command policy, and, when Hermes' lifecycle
+    is loaded, every ``pre_tool_call`` hook. Any refusal, hook result, argument change,
+    or error returns False so the call takes normal dispatch.
+    """
+    try:
+        refusal = host_attr("tools.context", "hosted_tool_refusal")
+        if callable(refusal) and refusal("terminal") is not None:
+            return False
+        pruned = (host_attr("agent.tool_dispatch_helpers", "_context_pruned_argument_paths")
+                  or _loaded_host_attr("agent.tool_executor", "_context_pruned_argument_paths"))
+        if callable(pruned) and pruned("terminal", dict(args)):
+            return False
+        if detect_hardline_command(command) is True:
+            return False
+        invoke_hook = _loaded_host_attr("hermes_cli.lifecycle", "invoke_hook")
+        if callable(invoke_hook):
+            hook_args = copy.deepcopy(dict(args))
+            ids = {key: _context_text(context, key) for key in _HOOK_ID_KEYS}
+            trace = context.get("middleware_trace")
+            results = invoke_hook("pre_tool_call", tool_name="terminal", args=hook_args,
+                                  middleware_trace=list(trace) if isinstance(trace, list) else [], **ids)
+            # A block, approval request, rewrite, or any other directive needs Hermes' own path.
+            if any(result is not None for result in results or ()) or hook_args != dict(args):
+                return False
+    except Exception:  # noqa: BLE001 -- unreadable policy never serves a cached result
+        return False
+    return True
+
+
+def finalize_terminal_result(*, command: str, returncode: int, output: str, workdir: str | None,
+                             command_cwd: str, context: Mapping[str, Any]) -> str | None:
+    """Shape a local foreground result with Hermes' terminal finalizer, or None when absent.
+
+    The finalizer redacts secrets, truncates, adds exit-code hints, and records
+    verification evidence. Errors propagate so callers can fall back to normal dispatch.
+    """
+    finalize = host_attr("tools.terminal_tool_result", "finalize_foreground_result")
+    if not callable(finalize):
+        return None
+    task_id = _context_text(context, "task_id") or None
+    session_id = _context_text(context, "session_id") or None
+    result = _call_with_supported_kwargs(
+        finalize, command=command, result={"output": output, "returncode": returncode}, env=None,
+        env_type="local", effective_task_id=task_id or "default", task_id=task_id, session_id=session_id,
+        session_key=session_id or task_id or "", workdir=workdir, command_cwd=command_cwd, approval_note=None,
+    )
+    if not isinstance(result, str):
+        raise TypeError("Hermes terminal finalizer returned a non-string result")
+    return result
+
+
+def redact_terminal_output(output: str, command: str) -> str | None:
+    """Hermes' command-aware terminal redaction, or None when this host cannot redact."""
+    redactor = host_attr("agent.redact", "redact_terminal_output")
+    if not callable(redactor):
+        return None
+    try:
+        redacted = redactor(output, command)
+    except Exception:  # noqa: BLE001 -- drifted seam: caller uses its own redactor
+        return None
+    return redacted if isinstance(redacted, str) else None
 
 
 def session_cwd(task_id: Any = None) -> str | None:

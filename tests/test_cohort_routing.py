@@ -135,32 +135,51 @@ class CohortRoutingTests(unittest.TestCase):
         self.assertEqual(self.router.status()["jev_errors"], 9)
         self.assertEqual(self.client.close.call_count, 9)
 
-    def test_dispatch_clears_plan_on_return_or_exception_without_retrying_or_cross_thread_leak(self):
+    def test_dispatch_clears_plan_on_return_or_exception_without_retrying(self):
         args = {"tasks": self.tasks}
         failure = RuntimeError("dispatch failed")
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            for error in (None, failure):
-                with self.subTest(error=error):
-                    def dispatch(received):
-                        # Another thread never steals this call's active plan.
-                        self.assertEqual(worker.submit(self.resolve, received).result(timeout=5),
-                                         [{"model": "default-model"}] * 3)
-                        picked = self.resolve(received)
-                        self.assertEqual(picked, [FAST_ROUTE, FAST_ROUTE, DEEP_ROUTE])
-                        if error is not None:
-                            raise error
-                        return picked
+        for error in (None, failure):
+            with self.subTest(error=error):
+                def dispatch(received):
+                    picked = self.resolve(received)
+                    self.assertEqual(picked, [FAST_ROUTE, FAST_ROUTE, DEEP_ROUTE])
+                    # Each planned route is consumed once.
+                    self.assertEqual(self.resolve(received), [{"model": "default-model"}] * 3)
+                    if error is not None:
+                        raise error
+                    return picked
 
-                    next_call = Mock(side_effect=dispatch)
-                    if error is None:
-                        self.assertEqual(self.router.tool_execution("delegate_task", args, next_call),
-                                         [FAST_ROUTE, FAST_ROUTE, DEEP_ROUTE])
-                    else:
-                        with self.assertRaises(RuntimeError) as raised:
-                            self.router.tool_execution("delegate_task", args, next_call)
-                        self.assertIs(raised.exception, failure)
-                    next_call.assert_called_once_with(args)
-                    self.assertEqual(self.resolve(args), [{"model": "default-model"}] * 3)
+                next_call = Mock(side_effect=dispatch)
+                if error is None:
+                    self.assertEqual(self.router.tool_execution("delegate_task", args, next_call),
+                                     [FAST_ROUTE, FAST_ROUTE, DEEP_ROUTE])
+                else:
+                    with self.assertRaises(RuntimeError) as raised:
+                        self.router.tool_execution("delegate_task", args, next_call)
+                    self.assertIs(raised.exception, failure)
+                next_call.assert_called_once_with(args)
+                self.assertEqual(self.resolve(args), [{"model": "default-model"}] * 3)
+                self.assertEqual(self.router._plans, {})
+
+    def test_cohort_plan_visible_across_threads(self):
+        # Under plugins.isolation: host the provider runs on another thread than the middleware.
+        args = {"tasks": self.tasks}
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            def dispatch(received):
+                return worker.submit(self.resolve, received).result(timeout=5)
+
+            self.assertEqual(self.router.tool_execution("delegate_task", args, dispatch),
+                             [FAST_ROUTE, FAST_ROUTE, DEEP_ROUTE])
+            # Nothing is left behind for a later batch, and an expired plan is never served.
+            self.assertEqual(worker.submit(self.resolve, args).result(timeout=5), [{"model": "default-model"}] * 3)
+
+            def expire(received):
+                self.clock.return_value = 10.0 + routing.PLAN_TTL_SECONDS + 1
+                return worker.submit(self.resolve, received).result(timeout=5)
+
+            self.assertEqual(self.router.tool_execution("delegate_task", args, expire),
+                             [{"model": "default-model"}] * 3)
+        self.assertEqual(self.router._plans, {})
 
     def test_explicit_zero_capability_and_distinct_credential_slots(self):
         cred_key = "api_" + "key"
@@ -191,7 +210,10 @@ class CohortRoutingTests(unittest.TestCase):
         stats = self.router.status()
         self.assertEqual((stats["observations"], stats["routes_tracked"]), (4, 2))
         fast_key = routing.parse_routes(self.config)[0]["key"]
-        self.assertEqual(self.router._observed[fast_key], [72.0, 0.3, 2])
+        # Latency is stored per unit of task difficulty: (0.5 + d) for the easy task is 0.52.
+        latency, failure, count = self.router._observed[fast_key]
+        self.assertAlmostEqual(latency, 60 / 0.52 + 0.3 * (100 - 60) / 0.52)
+        self.assertEqual((failure, count), (0.3, 2))
         self.client.decide.return_value = answers(self.easy, self.easy)
         self.assertEqual(self.router.tool_execution("delegate_task", args, self.resolve), [DEEP_ROUTE, DEEP_ROUTE])
 
@@ -268,3 +290,48 @@ class CohortRoutingTests(unittest.TestCase):
                              [{"model": "default-model"}])
             release.set()
             self.assertEqual(f1.result(timeout=5), [FAST_ROUTE, DEEP_ROUTE])
+
+    def test_cohort_latency_learning_normalizes_by_difficulty_and_ignores_interrupted(self):
+        args = {"tasks": [{"goal": "Easy goal"}, {"goal": "Hard goal"}]}
+        self.config = delegation({**FAST, "latency_s": 10.0}, {**DEEP, "latency_s": 50.0})
+        self.client.decide.return_value = answers(self.easy, self.hard)
+        easy_d = routing.difficulty(self.easy[0], self.easy[1] / 3.0, self.easy[2])
+        hard_d = routing.difficulty(self.hard[0], self.hard[1] / 3.0, self.hard[2])
+
+        def spawn(received, suffix):
+            picked = self.resolve(received)
+            for goal in ("Easy", "Hard"):
+                self.router.on_subagent_start(f"{goal}-{suffix}", f"{goal} goal",
+                                              parent_session_id="s1", parent_turn_id=suffix)
+            return picked
+
+        self.router.tool_execution("delegate_task", args, lambda r: spawn(r, "t1"), session_id="s1", turn_id="t1")
+        # The same 10 s base route latency on easy and hard tasks takes different wall times.
+        self.router.on_subagent_stop("Easy-t1", "completed", 10_000 * (0.5 + easy_d))
+        self.router.on_subagent_stop("Hard-t1", "completed", 50_000 * (0.5 + hard_d))
+        fast_key, deep_key = (route["key"] for route in routing.parse_routes(self.config))
+        self.assertAlmostEqual(self.router._observed[fast_key][0], 10.0)
+        self.assertAlmostEqual(self.router._observed[deep_key][0], 50.0)
+        # Interrupted or cancelled children are neither latency nor failure evidence.
+        self.router.tool_execution("delegate_task", args, lambda r: spawn(r, "t2"), session_id="s1", turn_id="t2")
+        self.router.on_subagent_stop("Easy-t2", "interrupted", 1)
+        self.router.on_subagent_stop("Hard-t2", "failed", 1, exit_reason="cancelled")
+        self.assertEqual(self.router._observed[fast_key], [10.0, 0.0, 1])
+        self.assertEqual(self.router.status()["observations"], 2)
+        self.assertEqual(self.router._active, {})
+
+    def test_delegation_config_prefers_readonly_loader_and_copies_section(self):
+        shared = {"delegation": {"backend": routing.NAME, "backends": {}}}
+        readonly = Mock(return_value=shared)
+        full = Mock(return_value=shared)
+        seams = {"load_config_readonly": readonly, "load_config": full}
+        with patch.object(routing, "host_attr", side_effect=lambda _m, name: seams.get(name)):
+            section = routing._load_delegation_config()
+        readonly.assert_called_once_with()
+        full.assert_not_called()
+        self.assertEqual(section, shared["delegation"])
+        self.assertIsNot(section, shared["delegation"])
+        seams.pop("load_config_readonly")
+        with patch.object(routing, "host_attr", side_effect=lambda _m, name: seams.get(name)):
+            self.assertEqual(routing._load_delegation_config(), shared["delegation"])
+        full.assert_called_once_with()
