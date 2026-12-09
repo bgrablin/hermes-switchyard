@@ -58,7 +58,7 @@ SETTING_TO_STATUS = {
     "predictive_field_projection": "predictive_field_projection",
     "speculative_verification": "speculative_verification",
 }
-STATUS_KEYS = tuple(SETTING_TO_STATUS.values())
+STATUS_KEYS = (*SETTING_TO_STATUS.values(), "hosted_construction_allowed")
 STAGER_COUNTERS = ("fingerprint_jobs", "stage_jobs", "jev_errors", "zero_rtt_hits", "shortlist_hits",
                    "pivot_fallbacks")
 COMPACTION_COUNTERS = ("warm_deferrals", "cold_proactive_triggers", "extractive_compactions",
@@ -124,6 +124,8 @@ def render_config(arm: P5Arm, *, workspace: Path, provider: str, model: str, max
              "agent:", f"  max_turns: {int(max_turns)}"]
     if arm.skills:
         lines += ["skills:", f"  index_desc_limit: {DESC_LIMIT}"]
+    if "terminal" in arm.toolsets:
+        lines += ["terminal:", f"  cwd: {json.dumps(str(workspace))}"]
     if arm.context_engine is not None:
         # Same window and threshold on both arms; only context.engine differs.
         lines += [f"compression: {json.dumps({'enabled': True, 'threshold': ENGINE_THRESHOLD})}",
@@ -822,10 +824,45 @@ class LiveRunner(nab.NativeRunner):
     """``NativeRunner`` that keeps text, tool results, receipts, live status and the engine each agent ran."""
 
     idle_seconds = 0.0
+    _prev_terminal_cwd: str | None = None
 
     def open_arm(self, home, skills, *, toolsets: Sequence[str] = ("file",), arm: P5Arm | None = None) -> None:
         self.toolsets, self.arm, self.engine_info = list(toolsets), arm, {}
+        if "terminal" in self.toolsets:
+            self._prev_terminal_cwd = os.environ.get("TERMINAL_CWD")
+            os.environ["TERMINAL_CWD"] = str(home.cwd)
         super().open_arm(home, skills)
+        if arm is not None and arm.status_key == "predictive_field_projection":
+            self._verify_projection_hooks(home, arm.name)
+
+    def close_arm(self) -> None:
+        try:
+            super().close_arm()
+        finally:
+            if "terminal" in getattr(self, "toolsets", ()):
+                if self._prev_terminal_cwd is None:
+                    os.environ.pop("TERMINAL_CWD", None)
+                else:
+                    os.environ["TERMINAL_CWD"] = self._prev_terminal_cwd
+                self._prev_terminal_cwd = None
+
+    @staticmethod
+    def _verify_projection_hooks(home, arm_name: str) -> None:
+        """Fail closed when the host dropped ``on_tool_start`` or ``transform_tool_result``."""
+        from hermes_cli import lifecycle
+
+        plugin_dir = (home.home_dir / "plugins" / nab.SWITCHYARD_NAME).resolve()
+        for hook_name in ("on_tool_start", "transform_tool_result"):
+            callbacks = list(lifecycle.iter_hook_callbacks(hook_name)) if hasattr(lifecycle, "iter_hook_callbacks") else []
+            found = False
+            for cb in callbacks:
+                mod = sys.modules.get(getattr(cb, "__module__", "") or "")
+                path = getattr(mod, "__file__", None)
+                if path and Path(path).resolve().is_relative_to(plugin_dir):
+                    found = True
+                    break
+            if not found:
+                raise nab.HarnessInvalid(f"{arm_name}: Switchyard {hook_name} hook is not registered in the live arm")
 
     def switchyard_status(self, home) -> dict[str, Any] | None:
         """``_runtime_status_value`` from this arm's loaded Switchyard module, read before unload."""
@@ -890,6 +927,12 @@ def validate_live_status(arm: P5Arm, status: dict[str, Any] | None,
                                      f"{entry.get('mode') or entry.get('reason')}")
         if arm.status_key == "cache_locked_compaction" and entry.get("registered") is not True:
             raise nab.HarnessInvalid(f"{arm.name}: Switchyard cache_locked_compaction engine was not registered")
+    if arm.automatic_skill and (status or {}).get("hosted_construction_allowed") is not True:
+        raise nab.HarnessInvalid(f"{arm.name}: Switchyard hosted_construction_allowed is not True in the live arm")
+    if arm.settings is not None and arm.settings.get("predictive_skill_staging") is False:
+        stager = (status or {}).get("predictive_skill_staging")
+        if isinstance(stager, dict) and stager.get("enabled") is True:
+            raise nab.HarnessInvalid(f"{arm.name}: Switchyard predictive_skill_staging stayed enabled on control arm")
     if arm.context_engine is not None:
         if not engines:
             raise nab.HarnessInvalid(f"{arm.name}: no context engine was observed for any session")
@@ -1050,8 +1093,15 @@ def suite_cache_compaction(runner, args) -> dict[str, Any]:
         }
         results.append({**_public(result), "compaction": result["compaction"]})
     budget = validate_context_budget(raw)
+    observed_ceilings = [
+        info.get("hard_ceiling_tokens")
+        for item in raw
+        for info in (item.get("engines") or {}).values()
+        if isinstance(info, dict) and isinstance(info.get("hard_ceiling_tokens"), int)
+    ]
+    hard_ceiling = observed_ceilings[0] if observed_ceilings else int(budget["context_length"] * HARD_CEILING_RATIO)
     return {"suite": "cache-compaction", "context_budget": {
-        **budget, "hard_ceiling_tokens": int(budget["context_length"] * HARD_CEILING_RATIO),
+        **budget, "hard_ceiling_tokens": hard_ceiling,
         "warm_cache_tokens": WARM_CACHE_TOKENS, "threshold_percent": ENGINE_THRESHOLD}, "results": results}
 
 

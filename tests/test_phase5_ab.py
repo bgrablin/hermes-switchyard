@@ -481,10 +481,25 @@ class CliAndValidityTests(unittest.TestCase):
                     synthetic = False
 
                     def switchyard_status(self, home, _k=status_key, _p=payload):
-                        return {_k: _p}
+                        return {"hosted_construction_allowed": True, _k: _p}
                 code, report, err = run_dry("--suite", suite, runner=BadStatus())
                 self.assertEqual((code, report), (1, None))
                 self.assertIn(status_key, err)
+        # Control skill-routing arm must fail closed if hosted routing is disabled or stager bleeds enabled.
+        for label, status in (
+            ("hosted_construction_allowed", {"hosted_construction_allowed": False}),
+            ("predictive_skill_staging", {"hosted_construction_allowed": True,
+                                          "predictive_skill_staging": {"enabled": True}}),
+        ):
+            with self.subTest(control_bleed=label):
+                class BleedStatus(p5.DryRunner):
+                    synthetic = False
+
+                    def switchyard_status(self, home, _s=status):
+                        return dict(_s)
+                code, report, err = run_dry("--suite", "skill-staging", runner=BleedStatus())
+                self.assertEqual((code, report), (1, None))
+                self.assertIn(label, err)
 
     def test_a_cache_locked_arm_that_fell_back_to_the_compressor_is_invalid(self):
         class FellBack(p5.DryRunner):
