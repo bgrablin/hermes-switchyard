@@ -34,6 +34,7 @@ python scripts/build_release.py --source-sha "$(git rev-parse --verify HEAD)" --
 What these do:
 
 - **Unit tests** run offline with synthetic fixtures. Some tests skip, with a stated reason, when no Hermes runtime can be imported.
+- **CI runs the same suite in parallel** with `python scripts/run_tests_parallel.py -v`. It collects tests exactly as `unittest discover -s tests` does, runs them in isolated `unittest` child processes (own temp directory and `HERMES_HOME` copy each), and fails unless every collected test is accounted for. Use `--workers N` to change the default of up to four workers.
 - **The evaluator** uses public synthetic fixtures. It never calls the live Decisions service or drives a real GUI.
 - **The portability check** scans for private paths, credentials, and stale branding. `--history` scans the Git history as well.
 - **The release builder** reads its fixed file allowlist from Git at the given commit and writes a deterministic ZIP. It then verifies extraction, hashes, the manifest, the entrypoint, and the source reference. If you add a doc that the README links to, add it to `RELEASE_FILES` in `scripts/build_release.py`.

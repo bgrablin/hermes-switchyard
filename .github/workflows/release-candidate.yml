@@ -80,7 +80,7 @@ jobs:
           "$HERMES_PYTHON" -m compileall -q hermes_switchyard evaluation tests scripts
           "$HERMES_PYTHON" scripts/check_portability.py
           "$HERMES_PYTHON" scripts/check_portability.py --history
-          "$HERMES_PYTHON" -m unittest discover -s tests -v
+          "$HERMES_PYTHON" scripts/run_tests_parallel.py -v
           "$HERMES_PYTHON" evaluation/evaluate.py --validate --output "$RUNNER_TEMP/switchyard-synthetic-results.json"
 
       - name: Build deterministic source-bound archive

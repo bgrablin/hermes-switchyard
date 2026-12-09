@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -671,15 +672,24 @@ def _hermes_environment(home: Path) -> dict[str, str]:
     return environment
 
 
+_HERMES_IMPORT_PROBE = ("hermes_cli.main", "model_tools", "toolsets", "tools.registry")
+
+
 def _can_import_hermes(python: str, extra_environment: dict[str, str]) -> str | None:
     """Return None when the interpreter imports Hermes, otherwise a short reason."""
+    if python == sys.executable and not extra_environment and all(
+        name in sys.modules for name in _HERMES_IMPORT_PROBE
+    ):
+        # This interpreter has already imported every probed module, so a cold child that
+        # repeats the same imports would prove nothing new.
+        return None
     with tempfile.TemporaryDirectory(prefix="switchyard-import-", ignore_cleanup_errors=True) as scratch:
         home = Path(scratch)
         environment = _hermes_environment(home)
         environment.update(extra_environment)
         try:
             completed = subprocess.run(
-                [python, "-c", "import hermes_cli.main, model_tools, toolsets, tools.registry"],
+                [python, "-c", "import " + ", ".join(_HERMES_IMPORT_PROBE)],
                 env=environment,
                 cwd=scratch,
                 capture_output=True,
@@ -755,10 +765,7 @@ class RealHermesExposureTests(unittest.TestCase):
             raise unittest.SkipTest(message)
         cls.runner = outcome
 
-    def run_hermes(self, *, pin=None, catalog_pins=(), catalog_default=False, credential=False,
-                   settings=None, extra_config="", shadows=(), command=None, expect_exit=0,
-                   parse_status=True, home=None, retain_home=False, catalog_error=False,
-                   computer_use=True):
+    def run_hermes(self, *, expect_exit=0, parse_status=True, **launch):
         """Run a hermes switchyard command for real and return plugin/Hermes answers.
 
         ``computer_use`` opts in to ``jev_computer_use`` so every tool can reach the catalog;
@@ -767,9 +774,33 @@ class RealHermesExposureTests(unittest.TestCase):
         When ``retain_home`` is true, the disposable HERMES_HOME is retained until test cleanup and returned as ``.home`` so a follow-up call can pass ``home=`` and reuse it.
         When ``home`` is provided, the existing profile is reused (plugin files not rewritten).
         """
+        return self._finish_hermes(self._launch_hermes(**launch), expect_exit=expect_exit,
+                                   parse_status=parse_status)
+
+    def run_hermes_concurrently(self, calls):
+        """Start independent ``run_hermes`` calls together; return launches in input order.
+
+        Each call keeps its own disposable HERMES_HOME, scenario, and process, exactly as a
+        sequential ``run_hermes`` would. Only the cold process starts overlap: every assertion
+        runs afterwards on the test thread through ``_finish_hermes``.
+        """
+        workers = max(1, min(len(calls), 4, os.cpu_count() or 2))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(self._launch_hermes, **call) for call in calls]
+            return [future.result() for future in futures]
+
+    def _launch_hermes(self, *, pin=None, catalog_pins=(), catalog_default=False, credential=False,
+                       settings=None, extra_config="", shadows=(), command=None, home=None,
+                       retain_home=False, catalog_error=False, computer_use=True):
+        """Run the probe in a disposable Hermes home and return its raw answer without asserting.
+
+        This is safe to call from a worker thread: it touches no test state, and a retained
+        home is handed back for ``_finish_hermes`` to register for cleanup.
+        """
         python, extra_environment = self.runner
         owns_temp = home is None
         scratch_ctx = tempfile.TemporaryDirectory(prefix="switchyard-exposure-", ignore_cleanup_errors=True) if owns_temp else None
+        retained = None
         try:
             if owns_temp:
                 scratch = scratch_ctx.__enter__()
@@ -831,16 +862,25 @@ class RealHermesExposureTests(unittest.TestCase):
                 env=environment, cwd=str(base), capture_output=True, encoding="utf-8", errors="replace",
                 timeout=300,
             )
-            if completed.returncode != 0:
-                self.fail(f"probe failed with {completed.returncode}: {completed.stderr.strip()[-1500:]}")
-            result = json.loads((base / "result.json").read_text(encoding="utf-8"))
+            result = None
+            if completed.returncode == 0:
+                result = json.loads((base / "result.json").read_text(encoding="utf-8"))
+            if scratch_ctx is not None and retain_home:
+                retained, scratch_ctx = scratch_ctx, None
         finally:
             if scratch_ctx is not None:
-                if retain_home:
-                    self.addCleanup(scratch_ctx.cleanup)
-                else:
-                    scratch_ctx.cleanup()
+                scratch_ctx.cleanup()
+        return SimpleNamespace(completed=completed, result=result, home=home, retained=retained)
 
+    def _finish_hermes(self, launch, *, expect_exit=0, parse_status=True):
+        """Assert on one launched probe and return plugin/Hermes answers (test thread only)."""
+        if launch.retained is not None:
+            self.addCleanup(launch.retained.cleanup)
+        completed = launch.completed
+        if completed.returncode != 0:
+            self.fail(f"probe failed with {completed.returncode}: {completed.stderr.strip()[-1500:]}")
+        result = launch.result
+        home = launch.home
         self.assertEqual(result["exit_code"], expect_exit, result["stdout"])
         lines = result["stdout"].strip().splitlines()
         status = None
@@ -903,17 +943,22 @@ class RealHermesExposureTests(unittest.TestCase):
             ("terminal", True, False, "tools_not_callable", 1),
             (pin, True, True, "exposure_unverified", 1),
         )
-        for selected, credential, catalog_error, expected_status, expected_exit in cases:
-            for check in (False, True):
-                with self.subTest(status=expected_status, check=check):
-                    outcome = self.run_hermes(
-                        pin=selected, credential=credential, catalog_error=catalog_error,
-                        command=["status", "--json", *(["--check"] if check else [])],
-                        expect_exit=expected_exit if check else 0,
-                    )
-                    self.assertEqual(outcome.status["status"], expected_status)
-                    self.assertNotIn(PLACEHOLDER_CREDENTIAL, outcome.stdout)
-                    self.assertNotIn("synthetic catalog failure", outcome.stdout)
+        runs = [(case, check) for case in cases for check in (False, True)]
+        # The eight probes are independent cold Hermes processes; start them together and
+        # keep every assertion on the test thread, in the original case order.
+        launches = self.run_hermes_concurrently([
+            {
+                "pin": selected, "credential": credential, "catalog_error": catalog_error,
+                "command": ["status", "--json", *(["--check"] if check else [])],
+            }
+            for (selected, credential, catalog_error, _status, _exit), check in runs
+        ])
+        for ((_selected, _credential, _error, expected_status, expected_exit), check), launch in zip(runs, launches):
+            with self.subTest(status=expected_status, check=check):
+                outcome = self._finish_hermes(launch, expect_exit=expected_exit if check else 0)
+                self.assertEqual(outcome.status["status"], expected_status)
+                self.assertNotIn(PLACEHOLDER_CREDENTIAL, outcome.stdout)
+                self.assertNotIn("synthetic catalog failure", outcome.stdout)
 
     def test_explicit_toolset_pins_match_hermes_own_catalog(self):
         pins = (
@@ -922,9 +967,10 @@ class RealHermesExposureTests(unittest.TestCase):
             f"{COMPUTER_USE_TOOLSET},terminal",
             f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}",
         )
-        for pin in pins:
+        launches = self.run_hermes_concurrently([{"pin": pin, "catalog_pins": (pin,)} for pin in pins])
+        for pin, launch in zip(pins, launches):
             with self.subTest(pin=pin):
-                outcome = self.run_hermes(pin=pin, catalog_pins=(pin,))
+                outcome = self._finish_hermes(launch)
                 catalog = set(outcome.catalogs[pin]["tools"])
                 self.assert_status_agrees_with_hermes(outcome.status, catalog)
                 selected = set(pin.split(","))
@@ -944,10 +990,14 @@ class RealHermesExposureTests(unittest.TestCase):
 
     def test_the_documented_composition_is_ready_with_a_credential_and_needs_one(self):
         pin = f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}"
-        ready = self.run_hermes(pin=pin, catalog_pins=(pin,), credential=True)
+        ready_launch, keyless_launch = self.run_hermes_concurrently([
+            {"pin": pin, "catalog_pins": (pin,), "credential": True},
+            {"pin": pin, "catalog_pins": (pin,), "credential": False},
+        ])
+        ready = self._finish_hermes(ready_launch)
         self.assertLessEqual(set(TOOL_TOOLSETS), set(ready.catalogs[pin]["tools"]))
         self.assertEqual(ready.status["status"], "ready")
-        keyless = self.run_hermes(pin=pin, catalog_pins=(pin,), credential=False)
+        keyless = self._finish_hermes(keyless_launch)
         self.assertEqual(keyless.status["status"], "credential_required")
         self.assert_status_agrees_with_hermes(keyless.status, set(keyless.catalogs[pin]["tools"]))
 
@@ -1035,12 +1085,16 @@ class RealHermesExposureTests(unittest.TestCase):
     def test_readiness_follows_the_key_of_the_provider_the_configured_route_uses(self):
         pin = f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}"
         # The probe supplies a TypeSafe key only, so an OpenRouter route has no key to use.
-        mismatched = self.run_hermes(pin=pin, catalog_pins=(pin,), credential=True, settings={"jev_provider": "openrouter"})
+        mismatched_launch, matched_launch = self.run_hermes_concurrently([
+            {"pin": pin, "catalog_pins": (pin,), "credential": True, "settings": {"jev_provider": "openrouter"}},
+            {"pin": pin, "catalog_pins": (pin,), "credential": True, "settings": {"jev_provider": "typesafe"}},
+        ])
+        mismatched = self._finish_hermes(mismatched_launch)
         self.assert_status_agrees_with_hermes(mismatched.status, set(mismatched.catalogs[pin]["tools"]))
         self.assertEqual(mismatched.status["effective_provider"], "openrouter")
         self.assertEqual(mismatched.status["credential_presence"], {"typesafe": True, "openrouter": False})
         self.assertEqual(mismatched.status["status"], "credential_required")
-        matched = self.run_hermes(pin=pin, catalog_pins=(pin,), credential=True, settings={"jev_provider": "typesafe"})
+        matched = self._finish_hermes(matched_launch)
         self.assertEqual(matched.status["effective_provider"], "typesafe")
         self.assertEqual(matched.status["status"], "ready")
 

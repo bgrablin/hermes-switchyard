@@ -309,7 +309,7 @@ class CiContractTests(unittest.TestCase):
         for check in (
             "check_native_hermes.py",
             "check_native_tool_invocation.py",
-            "-m unittest discover -s tests -v",
+            "scripts/run_tests_parallel.py -v",
             '"$receipts/steps.tsv"',
         ):
             self.assertIn(check, gate["run"])
