@@ -22,15 +22,16 @@ CONVERSATIONAL_TRIVIAL_WORDS = frozenset(
     """
     hi hello hey hiya yo morning afternoon evening night gm gn bye goodbye cheers
     thanks thank thx ty tysm you so very much appreciate appreciated
-    ok okay k kk fine right correct agreed
-    great cool nice perfect awesome good excellent lgtm got it sounds that's
+    ok okay k kk fine right correct
+    great cool nice perfect awesome good excellent got it that's
     """.split()
 )
-# Answers to the previous message: skip skill routing, but the work they release
-# depends on context Jev cannot see, so they never lower reasoning effort.
+# Answers and approvals tied to the previous message: skip skill routing, but the
+# work they release depends on context Jev cannot see, so they never lower effort.
 CONTINUATION_WORDS = frozenset(
     """
     yes yep yeah yup sure no nope nah go ahead continue proceed done again
+    lgtm agreed sounds
     """.split()
 )
 TRIVIAL_ACK_WORDS = CONVERSATIONAL_TRIVIAL_WORDS | CONTINUATION_WORDS

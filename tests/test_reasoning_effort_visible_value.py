@@ -87,9 +87,16 @@ class DeferredRecordTests(unittest.TestCase):
         self.assertEqual((record["jev_provider"], record["jev_cost_usd"]), ("typesafe", 0.00003))
         self.assertEqual(record["jev_usage"], {"cost": 0.00003, "total_tokens": 50})
         send_with_id(controller, "high", turn="t1", request_id="r2")
-        controller.close()
+        # A retry inside the same turn flushes the prior attempt immediately; post_llm_call flushes the turn.
+        send_with_id(controller, "high", turn="t1", request_id="r3")
         self.assertEqual(len(records), 2)
+        self.assertIsNotNone(records[1].get("_recorded_at"))
+        controller.build_post_llm_call_hook()(session_id=SESSION, task_id=SESSION, turn_id="t1")
+        self.assertEqual(len(records), 3)
         self.assertNotIn("cache_read_input_tokens", build_effort_record(records[1]))
+        # Off-turn requests (turn_id=None) write immediately instead of waiting for post_api_request.
+        send_with_id(controller, "high", turn=None, request_id="r4")
+        self.assertEqual(len(records), 4)
 
 
 class ShapeJev:

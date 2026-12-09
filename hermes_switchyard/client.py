@@ -8,6 +8,8 @@ import inspect
 import json
 import logging
 import math
+import os
+import re
 import ssl
 import threading
 import time
@@ -176,14 +178,18 @@ def endpoint_for_model(model: Any) -> str | None:
     return None
 
 
-# HTTP 403 sub-codes, in match order. Provider error text is only matched against
-# these closed keywords; it is never kept, logged, or written to a receipt.
+# HTTP 403 sub-codes, in match order. Provider error text is tokenized and matched
+# only against these closed words; it is never kept, logged, or written to a receipt.
+_HTTP_403_TOKEN_RE = re.compile(r"[a-z0-9]+")
 _HTTP_403_RULES = (
-    ("http_403_moderation", ("moderation", "flagged")),
-    ("http_403_spend_limit", ("limit", "credit", "spend", "budget", "quota", "insufficient")),
-    ("http_403_model_permission", ("model",)),
-    ("http_403_auth", ("auth", "key", "token", "account")),
-    ("http_403_policy", ("policy", "terms", "region", "country", "blocked")),
+    ("http_403_moderation", frozenset({"moderation", "flagged"})),
+    (
+        "http_403_spend_limit",
+        frozenset({"limit", "credit", "credits", "spend", "budget", "quota", "funds", "balance"}),
+    ),
+    ("http_403_policy", frozenset({"policy", "terms", "region", "country", "blocked"})),
+    ("http_403_auth", frozenset({"auth", "authentication", "unauthorized", "key", "token", "account"})),
+    ("http_403_model_permission", frozenset({"model"})),
 )
 
 
@@ -200,9 +206,9 @@ def _http_403_detail(envelope: Any) -> str:
         metadata = part.get("metadata")
         if isinstance(metadata, dict):
             words.extend(str(key)[:64].casefold() for key in metadata)
-    text = " ".join(words)
+    tokens = frozenset(_HTTP_403_TOKEN_RE.findall(" ".join(words)))
     for code, needles in _HTTP_403_RULES:
-        if any(needle in text for needle in needles):
+        if tokens & needles:
             return code
     return "http_403"
 
@@ -421,32 +427,48 @@ def request_budget_scope(
 
 
 _SSL_LOCK = threading.Lock()
-_SSL_CONTEXT: ssl.SSLContext | None = None
+_SSL_CONTEXT: tuple[tuple[str, str], ssl.SSLContext] | None = None
+_SSL_CONTEXT_TYPES = (
+    (ssl.SSLContext, ssl._SSLContext) if hasattr(ssl, "_SSLContext") else (ssl.SSLContext,)
+)
 _POOL_LOCK = threading.Lock()
 _POOL_CONNECTION_CLASS: Any = None
 _IDLE_CONNECTIONS: dict[tuple[Any, ...], list[tuple[Any, float]]] = {}
 
 
+def _is_verifying_ssl_context(value: Any) -> bool:
+    return (
+        isinstance(value, _SSL_CONTEXT_TYPES)
+        and getattr(value, "verify_mode", None) == ssl.CERT_REQUIRED
+        and getattr(value, "check_hostname", False) is True
+    )
+
+
 def _ssl_context() -> ssl.SSLContext:
-    """Build one verifying TLS context per process so a new socket does not reload CA stores.
+    """Build one verifying TLS context per CA-env key so new sockets do not reload CA stores.
 
     Hermes' resolver keeps custom CA bundles and the OS trust store (truststore); without
-    it, or when it returns no verifying context, the platform default is used.
+    it, or when it returns a non-verifying value, the platform default is used.
     """
     global _SSL_CONTEXT
+    env_key = (os.environ.get("SSL_CERT_FILE", ""), os.environ.get("SSL_CERT_DIR", ""))
     with _SSL_LOCK:
-        if _SSL_CONTEXT is None:
-            context = None
-            try:
-                from agent.ssl_verify import resolve_httpx_verify
+        if _SSL_CONTEXT is not None and _SSL_CONTEXT[0] == env_key:
+            return _SSL_CONTEXT[1]
+        context = None
+        try:
+            from agent.ssl_verify import resolve_httpx_verify
 
-                resolved = resolve_httpx_verify()
-                if isinstance(resolved, ssl.SSLContext) and resolved.verify_mode == ssl.CERT_REQUIRED:
-                    context = resolved
-            except Exception:  # noqa: BLE001 -- fall back to the platform default
-                context = None
-            _SSL_CONTEXT = context or ssl.create_default_context()
-        return _SSL_CONTEXT
+            resolved = resolve_httpx_verify()
+            if _is_verifying_ssl_context(resolved):
+                context = resolved
+            elif isinstance(resolved, (str, os.PathLike)):
+                context = ssl.create_default_context(cafile=os.fspath(resolved))
+        except Exception:  # noqa: BLE001 -- fall back to the platform default
+            context = None
+        built = context or ssl.create_default_context()
+        _SSL_CONTEXT = (env_key, built)
+        return built
 
 
 def _close_quietly(connections: list[Any]) -> None:
@@ -491,10 +513,13 @@ def _pool_checkin(key: tuple[Any, ...], connection: Any) -> None:
 
 
 def close_idle_connections() -> None:
-    """Close every idle pooled Jev connection (plugin unload and tests)."""
+    """Close every idle pooled Jev connection and clear the memoized TLS context."""
+    global _SSL_CONTEXT
     with _POOL_LOCK:
         stale = [item for idle in _IDLE_CONNECTIONS.values() for item, _ in idle]
         _IDLE_CONNECTIONS.clear()
+    with _SSL_LOCK:
+        _SSL_CONTEXT = None
     _close_quietly(stale)
 
 
@@ -664,6 +689,7 @@ class DecisionClient:
         )
         # The connection in use by the current request; idle ones live in the pool.
         self._connection: http.client.HTTPSConnection | None = None
+        self._active_pool_key: tuple[Any, ...] | None = None
         # Count of requests replayed after a pooled connection was found closed.
         self.stale_connection_retries = 0
         # Count of requests replayed after HTTP 429 or 529.
@@ -733,6 +759,7 @@ class DecisionClient:
                 self._connection.close()
             finally:
                 self._connection = None
+                self._active_pool_key = None
 
     def _take_retry(self, reason: str) -> bool:
         """Reserve one transport retry from the operation budget and record it."""
@@ -767,8 +794,11 @@ class DecisionClient:
         for attempt in range(2):
             remaining = self._remaining_deadline()
             timeout = self.timeout if remaining is None else min(self.timeout, remaining)
+            ssl_ctx = _ssl_context()
+            pool_key = (*self._pool_key, id(ssl_ctx))
+            self._active_pool_key = pool_key
             if self._connection is None and not attempt:
-                self._connection = _pool_checkout(self._pool_key, self.max_connection_idle_seconds)
+                self._connection = _pool_checkout(pool_key, self.max_connection_idle_seconds)
             reused = self._connection is not None
             if self._connection is None:
                 host = self._url.hostname
@@ -778,7 +808,7 @@ class DecisionClient:
                     host,
                     self._url.port,
                     timeout=timeout,
-                    context=_ssl_context(),
+                    context=ssl_ctx,
                 )
             elif getattr(self._connection, "sock", None) is not None:
                 self._connection.sock.settimeout(timeout)
@@ -887,12 +917,9 @@ class DecisionClient:
                                 retry_after = None
                         # Status and headers suffice. Do not parse an untrusted
                         # error body before a bounded 429/529 retry.
-                        try:
-                            close_response = getattr(response, "close", None)
-                            if callable(close_response):
-                                close_response()
-                        finally:
-                            self._close_connection()
+                        close_response = getattr(response, "close", None)
+                        if callable(close_response):
+                            close_response()
                         return None, status, retry_after, stale_retried
                     envelope = _parse_error_body(self._read_bounded(response, MAX_ERROR_BYTES))
                     raise JevRequestError(
@@ -906,24 +933,24 @@ class DecisionClient:
                 if callable(close_response):
                     close_response()
                 if self._connection is not None:
-                    _pool_checkin(self._pool_key, self._connection)
+                    pool_key = self._active_pool_key or self._pool_key
+                    _pool_checkin(pool_key, self._connection)
                     self._connection = None
+                    self._active_pool_key = None
                 return raw, None, None, stale_retried
             except JevRequestError:
-                self._close_connection()
                 raise
             except RuntimeError as exc:
-                self._close_connection()
                 raise JevRequestError(str(exc), detail="invalid_response") from None
             except TimeoutError:
-                self._close_connection()
                 raise
             except (OSError, http.client.HTTPException) as exc:
-                self._close_connection()
                 detail = "invalid_response" if isinstance(exc, http.client.HTTPException) else "connect_failed"
                 raise JevRequestError(
                     f"Jev connection failed: {type(exc).__name__}", detail=detail
                 ) from None
+            finally:
+                self._close_connection()
 
     def _post(self, payload: dict) -> dict:
         self._remaining_deadline()

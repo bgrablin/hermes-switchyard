@@ -193,6 +193,24 @@ class SharedPoolTests(unittest.TestCase):
         module.close_idle_connections()
         self.assertTrue(first.closed)
 
+    def test_ssl_context_fails_closed_when_host_resolver_disables_verification(self):
+        import ssl
+        import sys
+        from types import ModuleType
+
+        no_host = ssl.create_default_context()
+        no_host.check_hostname = False
+        for resolved in (False, no_host):
+            with self.subTest(resolved=type(resolved).__name__):
+                module.close_idle_connections()
+                fake_mod = ModuleType("agent.ssl_verify")
+                fake_mod.resolve_httpx_verify = lambda _val=resolved: _val
+                with mock.patch.dict(sys.modules, {"agent.ssl_verify": fake_mod}):
+                    ctx = module._ssl_context()
+                self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+                self.assertIs(ctx.check_hostname, True)
+        module.close_idle_connections()
+
 
 if __name__ == "__main__":
     unittest.main()

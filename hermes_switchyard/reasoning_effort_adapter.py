@@ -14,6 +14,7 @@ and Jev is not called. Receipts and history never store the text.
 """
 from __future__ import annotations
 
+import atexit
 import contextvars
 import fnmatch
 import hashlib
@@ -25,6 +26,7 @@ import stat
 import statistics
 import threading
 import time
+import weakref
 from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -928,12 +930,12 @@ EFFORT_HISTORY_FILE_NAME = "effort-history.jsonl"
 EFFORT_HISTORY_LOCK_NAME = "effort-history.lock"
 EFFORT_HISTORY_SCHEMA = 1
 EFFORT_HISTORY_MAX_RECORDS = 2_000
-EFFORT_HISTORY_MAX_BYTES = 1024 * 1024
+EFFORT_HISTORY_MAX_BYTES = 2 * 1024 * 1024
 # Records appended past the cap before one compaction trims back to it; a compaction
 # also leaves an eighth of the byte cap free. Appends in between are one write each.
 EFFORT_HISTORY_COMPACT_SLACK_RECORDS = 250
-# History path -> (device, inode, size, line count) after this process's last write.
-_EFFORT_LINE_COUNTS: dict[str, tuple[int, int, int, int]] = {}
+# Last written history file identity: (path, device, inode, size, line count).
+_LAST_EFFORT_LINE_COUNT: tuple[str, int, int, int, int] | None = None
 _JEV_FAILURE_REASONS = frozenset(
     {
         "kept_requested_on_jev_failure",
@@ -1885,7 +1887,7 @@ class ReasoningEffortController:
                 del self._turn_tasks[scope]
 
     def build_post_llm_call_hook(self) -> Callable[..., None]:
-        """Return a ``post_llm_call`` hook that clears the finished turn's capture."""
+        """Return a ``post_llm_call`` hook that clears the turn's capture and flushes pending records."""
 
         def on_post_llm_call(
             session_id: Any = None,
@@ -1895,6 +1897,10 @@ class ReasoningEffortController:
         ) -> None:
             try:
                 self.discard_user_message(session_id=session_id, task_id=task_id, turn_id=turn_id)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.flush_turn_records(session_id=session_id, turn_id=turn_id)
             except Exception:  # noqa: BLE001
                 pass
             return None
@@ -2220,33 +2226,70 @@ class ReasoningEffortController:
     def _note_request_usage(self, receipt: Mapping[str, Any], api_request_id: Any) -> bool:
         """Remember the effort sent for one foreground request until its usage arrives.
 
-        Returns True when the decision record is held for that usage.
+        Returns True when the decision record is held for that usage. Off-turn requests
+        (``turn_id`` missing) are never deferred; prior still-pending records from the
+        same ``(session, turn)`` (e.g., an errored attempt before retry) flush immediately.
         """
         request_id = _identifier(api_request_id)
         requested, sent = receipt.get("requested_effort"), receipt.get("effort")
         if request_id is None or requested not in ALLOWED_EFFORTS or sent not in ALLOWED_EFFORTS:
             return False
-        defer = self.defer_records_for_usage and self.record_decision is not None
-        evicted: list[dict[str, Any]] = []
+        session = receipt.get("session_id")
+        turn = _turn_key(receipt.get("turn_id"))
+        defer = self.defer_records_for_usage and self.record_decision is not None and turn is not None
+        flushed: list[dict[str, Any]] = []
         with self._turn_receipts_lock:
+            if defer:
+                # If a prior attempt in this turn failed without firing post_api_request,
+                # flush its decision record now so Jev spend/decisions are never stranded.
+                for prior_id, prior in self._request_usage.items():
+                    if (
+                        prior_id != request_id
+                        and "record" in prior
+                        and prior.get("session") == session
+                        and prior.get("turn") == turn
+                    ):
+                        flushed.append(prior.pop("record"))
+            record_copy = None
+            if defer:
+                record_copy = dict(receipt)
+                record_copy["_recorded_at"] = datetime.now(timezone.utc)
             self._request_usage[request_id] = {
-                "session": receipt.get("session_id"),
-                "turn": _turn_key(receipt.get("turn_id")),
+                "session": session,
+                "turn": turn,
                 "model": str(receipt.get("model") or "").strip().lower(),
                 "requested": requested,
                 "sent": sent,
-                **({"record": dict(receipt)} if defer else {}),
+                **({"record": record_copy} if record_copy is not None else {}),
             }
             self._request_usage.move_to_end(request_id)
             while len(self._request_usage) > _REQUEST_USAGE_LIMIT:
-                evicted.append(self._request_usage.popitem(last=False)[1])
-        for item in evicted:
-            if "record" in item:
-                self._write_record(item["record"])
+                evicted = self._request_usage.popitem(last=False)[1]
+                if "record" in evicted:
+                    flushed.append(evicted["record"])
+        for record in flushed:
+            self._write_record(record)
         return defer
 
+    def flush_turn_records(self, *, session_id: Any = None, turn_id: Any = None) -> None:
+        """Flush any deferred decision records for a finished turn."""
+        session = _identifier(session_id)
+        turn = _turn_key(turn_id)
+        if session is None and turn is None:
+            return
+        with self._turn_receipts_lock:
+            pending = [
+                item.pop("record")
+                for item in self._request_usage.values()
+                if "record" in item
+                and (session is None or item.get("session") == session)
+                and (turn is None or item.get("turn") == turn)
+            ]
+        for record in pending:
+            self._write_record(record)
+
     def flush_pending_records(self) -> None:
-        """Write decision records still waiting for usage (plugin unload)."""
+        """Write decision records still waiting for usage (plugin unload / exit)."""
         with self._turn_receipts_lock:
             pending = [item.pop("record") for item in self._request_usage.values() if "record" in item]
         for record in pending:
@@ -3322,7 +3365,7 @@ def build_effort_record(receipt: Mapping[str, Any], *, now: Any = None) -> dict[
     """Return one sanitized, closed-set decision record (no text)."""
     from . import receipt_history, receipt_state
 
-    moment = now or datetime.now(timezone.utc)
+    moment = now or receipt.get("_recorded_at") or datetime.now(timezone.utc)
     record: dict[str, Any] = {
         "schema": EFFORT_HISTORY_SCHEMA,
         "recorded_at": receipt_history.format_timestamp(moment),
@@ -3351,9 +3394,9 @@ def build_effort_record(receipt: Mapping[str, Any], *, now: Any = None) -> dict[
     usage = receipt_state.safe_usage(receipt.get("jev_usage"))
     if usage:
         record["jev_usage"] = usage
-        cost = _finite_or_none(usage.get("cost"))
-        if cost is not None and cost >= 0:
-            record["jev_cost_usd"] = float(usage["cost"])
+        cost = receipt_state.finite_nonnegative(usage.get("cost"), default=-1.0)
+        if cost >= 0:
+            record["jev_cost_usd"] = cost
     for field in _CACHE_USAGE_FIELDS:
         count = _token_count(receipt.get(field))
         if count is not None:
@@ -3385,6 +3428,7 @@ def append_effort_record(
     pass ``max_bytes`` or holds ``max_records + slack_records`` lines.
     """
     try:
+        global _LAST_EFFORT_LINE_COUNT
         from . import receipt_history
 
         path = effort_history_path(data_dir)
@@ -3407,23 +3451,23 @@ def append_effort_record(
             if before is not None and (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1):
                 return False
             key = str(path)
-            cached = _EFFORT_LINE_COUNTS.pop(key, None)
+            cached = _LAST_EFFORT_LINE_COUNT
             if (
                 before is not None
                 and before.st_size + len(encoded) + 1 <= max_bytes
                 and receipt_history._ends_with_newline(path, before.st_size)
                 and (os.name == "nt" or not before.st_mode & 0o077)
             ):
-                identity = (before.st_dev, before.st_ino, before.st_size)
+                identity = (key, before.st_dev, before.st_ino, before.st_size)
                 count = (
-                    cached[3] if cached is not None and cached[:3] == identity
+                    cached[4] if cached is not None and cached[:4] == identity
                     else len(receipt_history._read_lines(path, max_bytes))
                 )
                 if count < max_records + max(0, slack_records):
                     if not receipt_history._append_line(path, encoded, before):
                         return False
                     size = before.st_size + len(encoded) + 1
-                    _EFFORT_LINE_COUNTS[key] = (before.st_dev, before.st_ino, size, count + 1)
+                    _LAST_EFFORT_LINE_COUNT = (key, before.st_dev, before.st_ino, size, count + 1)
                     return True
             lines = receipt_history._read_lines(path, max_bytes) if before is not None else []
             lines.append(encoded)
@@ -3431,7 +3475,7 @@ def append_effort_record(
             if not receipt_history._write_lines(path, kept):
                 return False
             after = path.lstat()
-            _EFFORT_LINE_COUNTS[key] = (after.st_dev, after.st_ino, after.st_size, len(kept))
+            _LAST_EFFORT_LINE_COUNT = (key, after.st_dev, after.st_ino, after.st_size, len(kept))
             return True
     except Exception:  # noqa: BLE001 -- diagnostic only
         return False
@@ -3496,10 +3540,12 @@ def compute_effort_stats(records: Sequence[Mapping[str, Any]], *, truncated: boo
         for item in jev
         if isinstance(item.get("jev_latency_ms"), (int, float)) and not isinstance(item.get("jev_latency_ms"), bool)
     ]
+    from . import receipt_state
+
     costs = [
-        item["jev_cost_usd"]
+        cost
         for item in jev
-        if _finite_or_none(item.get("jev_cost_usd")) is not None and item["jev_cost_usd"] >= 0
+        if (cost := receipt_state.finite_nonnegative(item.get("jev_cost_usd"), default=-1.0)) >= 0
     ]
     stamps = sorted(str(item["recorded_at"]) for item in items if isinstance(item.get("recorded_at"), str))
     return {
@@ -3526,9 +3572,35 @@ def compute_effort_stats(records: Sequence[Mapping[str, Any]], *, truncated: boo
     }
 
 
+def is_effort_window_truncated(
+    retained_count: int,
+    window_count: int,
+    file_size: int | None = None,
+    *,
+    max_records: int | None = None,
+    max_bytes: int | None = None,
+) -> bool:
+    """Return True when retention may have dropped records inside the queried window."""
+    record_cap = EFFORT_HISTORY_MAX_RECORDS if max_records is None else max_records
+    byte_cap = EFFORT_HISTORY_MAX_BYTES if max_bytes is None else max_bytes
+    at_cap = retained_count >= record_cap or (
+        file_size is not None and file_size >= byte_cap - byte_cap // 8
+    )
+    return at_cap and window_count == retained_count
+
+
 def effort_stats(*, since: Any = None, data_dir: Any = None, now: Any = None) -> dict[str, Any]:
     from . import receipt_history
 
+    path = effort_history_path(data_dir)
+    file_size = None
+    if path is not None:
+        try:
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                file_size = info.st_size
+        except OSError:
+            file_size = None
     retained = read_effort_history(data_dir=data_dir)
     records = retained
     if since is not None:
@@ -3537,9 +3609,7 @@ def effort_stats(*, since: Any = None, data_dir: Any = None, now: Any = None) ->
             item for item in retained
             if (stamp := receipt_history.parse_timestamp(item.get("recorded_at"))) is not None and stamp >= cutoff
         ]
-    # At the cap, older records were dropped; they fall inside the window unless a
-    # retained record older than the window shows the window is fully covered.
-    truncated = len(retained) >= EFFORT_HISTORY_MAX_RECORDS and len(records) == len(retained)
+    truncated = is_effort_window_truncated(len(retained), len(records), file_size)
     return compute_effort_stats(records, truncated=truncated)
 
 
@@ -3700,6 +3770,14 @@ def register_reasoning_effort_adapter(
             register_hook("post_api_request", controller.build_post_api_request_hook())
             usage_registered = True
             controller.defer_records_for_usage = True
+            controller_ref = weakref.ref(controller)
+
+            def _flush_on_exit() -> None:
+                live = controller_ref()
+                if live is not None:
+                    live.flush_pending_records()
+
+            atexit.register(_flush_on_exit)
         except Exception:  # noqa: BLE001 -- without usage the saved figure is omitted
             usage_registered = False
 

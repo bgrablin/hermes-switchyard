@@ -1809,16 +1809,19 @@ class ApprovalClient:
 
         A key never goes to the other provider's endpoint.
         """
-        model = model or DEFAULT_MODELS[_auto_endpoint()]
+        model = model or DEFAULT_MODELS[self.base_url or _auto_endpoint()]
         endpoint = endpoint_for_model(model)
         if endpoint is None:
             raise ValueError("unsupported approval model")
         try:
             own = _secret(endpoint)
             other = _secret(TYPESAFE_ENDPOINT if endpoint == DEFAULT_ENDPOINT else DEFAULT_ENDPOINT)
-        except ImportError:
-            return endpoint, model, self.api_key
-        if not own and self.api_key and self.api_key == other:
+        except Exception:  # noqa: BLE001 -- secret store unavailable
+            own = other = ""
+        if not own and (
+            (self.api_key and self.api_key == other)
+            or (self.base_url and self.base_url != endpoint)
+        ):
             raise ValueError("no approval credential for this Jev provider")
         return endpoint, model, own or self.api_key
 

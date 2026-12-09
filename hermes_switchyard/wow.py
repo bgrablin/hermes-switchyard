@@ -9,8 +9,13 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from . import receipt_history
-from .reasoning_effort_adapter import EFFORT_MODES, HERMES_REASONING_EFFORTS, effort_history_path
+from . import receipt_history, receipt_state
+from .reasoning_effort_adapter import (
+    EFFORT_MODES,
+    HERMES_REASONING_EFFORTS,
+    effort_history_path,
+    is_effort_window_truncated,
+)
 
 SCHEMA_VERSION = 1
 COVERAGE = "Only retained plugin receipts; not all Hermes turns or Jev calls. No savings or outcomes measured."
@@ -26,17 +31,8 @@ _OPTIONAL_EFFORT_FIELDS = frozenset({
 })
 
 
-def _finite_nonnegative(value: Any) -> bool:
-    if type(value) not in (int, float):
-        return False
-    try:
-        return math.isfinite(float(value)) and value >= 0
-    except (OverflowError, ValueError):
-        return False
-
-
 def _source_state(path: Path | None, *, max_records: int, max_bytes: int,
-                  retained: list[dict[str, Any]]) -> str:
+                  retained: list[dict[str, Any]], byte_watermark: int | None = None) -> str:
     """Classify a bounded history without treating skipped lines as an empty history."""
     if path is None:
         return "unavailable"
@@ -52,7 +48,8 @@ def _source_state(path: Path | None, *, max_records: int, max_bytes: int,
         return "unavailable"
     if (current.st_ino, current.st_size, current.st_mtime_ns) != (info.st_ino, info.st_size, info.st_mtime_ns):
         return "partial"
-    if (info.st_size >= max_bytes or len(retained) >= max_records
+    limit = max_bytes if byte_watermark is None else byte_watermark
+    if (info.st_size >= limit or len(retained) >= max_records
             or len(lines) != len(retained) or (info.st_size and not lines)):
         return "partial"
     return "available"
@@ -68,7 +65,7 @@ def _valid_effort_record(record: dict[str, Any]) -> bool:
     if "jev_usage" in record and not isinstance(record["jev_usage"], dict):
         return False
     for key in ("jev_cost_usd", "cache_read_input_tokens", "cache_creation_input_tokens"):
-        if key in record and not _finite_nonnegative(record[key]):
+        if key in record and receipt_state.finite_nonnegative(record[key], default=-1.0) < 0:
             return False
     mode = record.get("mode")
     if mode is not None and (type(mode) is not str or mode not in EFFORT_MODES):
@@ -245,8 +242,19 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
     routing_status = _source_state(routing, max_records=receipt_history.DEFAULT_MAX_RECORDS,
                                    max_bytes=receipt_history.DEFAULT_MAX_BYTES, retained=routing_retained)
     from .reasoning_effort_adapter import EFFORT_HISTORY_MAX_BYTES, EFFORT_HISTORY_MAX_RECORDS
-    effort_status = _source_state(effort, max_records=EFFORT_HISTORY_MAX_RECORDS,
-                                  max_bytes=EFFORT_HISTORY_MAX_BYTES, retained=effort_retained)
+    effort_status = _source_state(
+        effort,
+        max_records=EFFORT_HISTORY_MAX_RECORDS,
+        max_bytes=EFFORT_HISTORY_MAX_BYTES,
+        retained=effort_retained,
+        byte_watermark=EFFORT_HISTORY_MAX_BYTES - EFFORT_HISTORY_MAX_BYTES // 8,
+    )
+    effort_file_size = None
+    if effort is not None and effort_status != "unavailable":
+        try:
+            effort_file_size = effort.lstat().st_size
+        except OSError:
+            effort_file_size = None
     if routing_status == "unavailable":
         routing_retained = []
     if effort_status == "unavailable":
@@ -281,14 +289,16 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
     )
 
     effort_stamps = sorted(r["recorded_at"] for r in effort_records)
+    effort_in_window_count = sum(
+        1 for r in effort_retained
+        if (stamp := receipt_history.parse_timestamp(r["recorded_at"])) is not None and stamp >= cutoff
+    )
     effort_source = {
         "state": effort_status,
         "first_recorded_at": effort_stamps[0] if effort_stamps else None,
         "last_recorded_at": effort_stamps[-1] if effort_stamps else None,
-        # At the cap with no retained record older than the window, records in it were dropped.
-        "truncated": len(effort_retained) >= EFFORT_HISTORY_MAX_RECORDS and all(
-            (stamp := receipt_history.parse_timestamp(r["recorded_at"])) is not None and stamp >= cutoff
-            for r in effort_retained
+        "truncated": is_effort_window_truncated(
+            len(effort_retained), effort_in_window_count, effort_file_size
         ),
     }
 

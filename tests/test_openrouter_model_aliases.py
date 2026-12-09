@@ -218,7 +218,7 @@ class OpenRouterModelAliasTests(unittest.TestCase):
         ]
         secrets = {"TYPESAFE_API_KEY": "ts-key", "OPENROUTER_API_KEY": "or-key"}
         approver = approval_review.ApprovalClient(
-            api_key="ts-key", base_url=client.DEFAULT_ENDPOINT, enabled=lambda: True
+            api_key="ts-key", enabled=lambda: True
         )
         with (
             patch("agent.secret_scope.get_secret", side_effect=lambda name: secrets.get(name, "")),
@@ -251,6 +251,18 @@ class OpenRouterModelAliasTests(unittest.TestCase):
                 approver.create(messages=messages, model="typesafe/jev-1.14")
             with self.assertRaisesRegex(ValueError, "unsupported approval model"):
                 approver.create(messages=messages, model="other")
+            # Explicit base_url binds its api_key to that endpoint even when secret_scope is empty.
+            secrets.clear()
+            bound = approval_review.ApprovalClient(
+                api_key="ts-only", base_url=client.TYPESAFE_ENDPOINT, enabled=lambda: True
+            )
+            bound.create(messages=messages, model=None)
+            self.assertEqual(
+                (mock_client.call_args.kwargs["endpoint"], mock_client.call_args.kwargs["api_key"]),
+                (client.TYPESAFE_ENDPOINT, "ts-only"),
+            )
+            with self.assertRaisesRegex(ValueError, "no approval credential"):
+                bound.create(messages=messages, model="typesafe/jev-1.14")
         with self.assertRaisesRegex(ValueError, "unsupported approval endpoint"):
             approval_review.ApprovalClient(base_url="https://example.invalid/v1")
 

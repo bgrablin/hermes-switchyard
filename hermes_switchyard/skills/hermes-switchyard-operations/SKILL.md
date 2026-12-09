@@ -205,6 +205,7 @@ Inspect these `0.6.1+` receipt and history fields when diagnosing skill routing:
 - `consumer_status: load_deferred` means the framed `SKILL.md` exceeded Hermes' `hooks.output_spill.max_chars` limit, so Switchyard sent a short pointer instead of letting Hermes spill it.
 - `consumer_status: already_loaded` appears only with opt-in `automatic_skill_record_skill_view: true` when a later turn selects the same unchanged skill.
 - `hosted_gate` records gate `reasons`, `top_candidate`, and scores when hosted selection ran or abstained (`stats` aggregates `hosted_gate_reasons`); `offered_names` (capped at 32) shows which candidates reached Jev when `local_prefilter_shortlist` trimmed a large catalog.
+- `hosted_error_detail` classifies structured HTTP 403 responses into closed-set subcodes (`http_403_spend_limit`, `http_403_moderation`, `http_403_model_permission`, `http_403_auth`, `http_403_policy`, fallback `http_403`); upstream error text is never stored in receipts or logs.
 - History records add `model_skill_views` (skills the model itself loaded via `skill_view` in that turn) and `skill_refetched` (whether the model re-fetched a pre-loaded skill; summarized in `stats` and `wow` `metrics.skills_refetched`).
 
 `wow` summarizes retained local observations (including provider-reported cost
@@ -301,7 +302,7 @@ All of these settings default **off** and need deliberate enablement:
 | `automatic_skill_recommendation` | Opt-in; adds blocking pre-LLM Jev latency before first token on non-light turns. |
 | `computer_use_enabled` | Opt-in; exposes `jev_computer_use` under `hermes_switchyard` and adds a system-prompt section (requires a fresh session). |
 | `retrieved_screen_enabled` | Bounded instruction/role-spoof indicators; search is shadow-only by default. Not a trust verdict or full injection defense. |
-| `consequential_tool_gate` / `smart_approval_provider` | Separate opt-ins; neither replaces native authorization. `smart_approval_provider` adds blocking OpenRouter calls. Failed host hooks can be ignored by Hermes. |
+| `consequential_tool_gate` / `smart_approval_provider` | Separate opt-ins; neither replaces native authorization. `smart_approval_provider` adds blocking Jev calls (`TYPESAFE_API_KEY` or `OPENROUTER_API_KEY`, routed by model slug with per-provider key isolation). Failed host hooks can be ignored by Hermes. |
 | `repeated_output_compaction` | Consecutive duplicate lines in eligible successful terminal output only (Hermes v1.0+ also compacts repetitive output natively). Leave off for byte-exact evidence. |
 | `cross_tool_stuck_detection` | Bounded advisory check across tool failures; adds up to a 0.8 s blocking Jev call with redacted error excerpts when triggered. Does not force retries or block tools. |
 | `browser_plan_cache` | Memory-only reuse of matching public link decisions; fresh action checks remain. Never caches DONE or certifies success. |

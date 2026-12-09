@@ -33,7 +33,19 @@ NEGATIVE = (
     "thanks " + "C" + ":\\done",
     "ok done.py",
 )
-CONTINUATIONS = ("yes", "yep", "go ahead", "continue", "proceed", "done", "again", "ok go ahead")
+CONTINUATIONS = (
+    "yes",
+    "yep",
+    "go ahead",
+    "continue",
+    "proceed",
+    "done",
+    "again",
+    "ok go ahead",
+    "lgtm",
+    "agreed",
+    "sounds good",
+)
 LOCAL = "local_trivial"
 
 
