@@ -4,6 +4,8 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import py_compile
 import sys
 import tempfile
 import unittest
@@ -125,8 +127,14 @@ class FixtureTests(unittest.TestCase):
                              [("unit", f"{p4.PYTHON_CMD} test_calc.py", sys.executable),
                               ("lint", f"{p4.PYTHON_CMD} check_style.py", sys.executable)])
             calc = ws / "calc.py"
-            calc.write_text(calc.read_text(encoding="utf-8").replace("(len(values) + 1)", "len(values)"),
-                            encoding="utf-8", newline="\n")
+            # Pre-populate a stale bytecode cache with the buggy module, then rewrite calc.py
+            # with the exact same byte length and mtime to prove calc_tests_pass ignores stale .pyc.
+            py_compile.compile(str(calc), doraise=True)
+            stat_before = calc.stat()
+            fixed = calc.read_text(encoding="utf-8").replace("(len(values) + 1)", "(len(values) + 0)")
+            self.assertEqual(len(fixed.encode("utf-8")), stat_before.st_size)
+            calc.write_text(fixed, encoding="utf-8", newline="\n")
+            os.utime(calc, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
             self.assertTrue(p4.calc_tests_pass(ws))
 
     @unittest.skipIf(yaml is None, "PyYAML unavailable")

@@ -244,6 +244,9 @@ def write_speculative_workspace(ws: Path, task: str, sleep_seconds: float) -> No
 
 
 def calc_tests_pass(ws: Path) -> bool:
+    cache_dir = ws / "__pycache__"
+    if cache_dir.is_dir() and not cache_dir.is_symlink():
+        shutil.rmtree(cache_dir, ignore_errors=True)
     env = {"PATH": os.environ.get("PATH", os.defpath), "PHASE4_SKIP_SLEEP": "1",
            **{key: os.environ[key] for key in ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP")
               if key in os.environ}}
