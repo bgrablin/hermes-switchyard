@@ -53,7 +53,11 @@ def use_host_redactor(redactor: Callable[[str], str] | None) -> None:
 # Bounded: 13-19 digits with optional single space/dash separators. Linear time.
 _CARD_RE = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
 # Mirrors Hermes' egress bearer sweep, which ``ctx.redact_text`` does not run.
-_BEARER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(bearer\s{1,8})[A-Za-z0-9._~+/-]{20,}=*")
+_BEARER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(bearer\s+)[A-Za-z0-9._~+/-]{20,}=*")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(authorization[ \t]*[:=][ \t]*(?:(?:bearer|basic|token)[ \t]+)?)"
+    r"(?![<$%{*\[])([^\s\"'`,;()\[\]{}]{1,256})"
+)
 
 
 _PIN_OTP_SUFFIXES: frozenset[str] = frozenset(
@@ -283,8 +287,16 @@ def _mask_card(match: re.Match[str]) -> str:
     return "[card]" if _luhn_ok(digits) else match.group(0)
 
 
+def _mask_auth_header(match: re.Match[str]) -> str:
+    value = match.group(2)
+    if value == "***" or value.lower() in {"true", "false", "none", "null"}:
+        return match.group(0)
+    return match.group(1) + "[redacted]"
+
+
 def mask_personal_data(text: str) -> str:
     """Mask secret assignments and flags Hermes misses, card numbers, and bearer values."""
+    text = _AUTH_HEADER_RE.sub(_mask_auth_header, text)
     text = _BEARER_RE.sub(r"\1[redacted]", text)
     text = _ASSIGN_RE.sub(_mask_value, text)
     text = _FLAG_RE.sub(_mask_value, text)

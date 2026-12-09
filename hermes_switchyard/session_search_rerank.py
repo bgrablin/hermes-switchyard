@@ -50,6 +50,7 @@ DEFAULT_MAX_CARD_CHARS = 360
 MAX_CANDIDATES = 32
 MAX_CARD_CHARS = 720
 MAX_QUERY_CHARS = 1_200
+MAX_QUERY_SCAN_CHARS = 8_192
 MAX_SESSION_ID_CHARS = 128
 MAX_MESSAGE_ID_CHARS = 128
 MAX_MESSAGE_ANCHORS = 8
@@ -463,7 +464,8 @@ def _rerank_session_search(
     _require_public_data_ack(public_or_sanitized_data_ack)
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query must be a non-empty string")
-    query_text = query.strip()[:MAX_QUERY_CHARS]
+    raw_query = query.strip()
+    query_text = raw_query[:MAX_QUERY_CHARS]
     if type(max_card_chars) is not int or not 64 <= max_card_chars <= MAX_CARD_CHARS:
         raise ValueError(f"max_card_chars must be an integer between 64 and {MAX_CARD_CHARS}")
     thresholds = {
@@ -488,7 +490,17 @@ def _rerank_session_search(
             pick_match_message=pick_match_message,
         )
 
-    wire_query, redaction_failure = egress_redaction.redact_for_jev(query_text)
+    if len(raw_query) > MAX_QUERY_SCAN_CHARS:
+        return fail_open_to_fts(
+            candidates=normalized,
+            query=query_text,
+            reason="request_too_large",
+            thresholds=thresholds,
+            max_card_chars=max_card_chars,
+            pick_match_message=pick_match_message,
+        )
+
+    wire_query, redaction_failure = egress_redaction.redact_for_jev(raw_query)
     if wire_query is None:
         return fail_open_to_fts(
             candidates=normalized,
@@ -498,7 +510,7 @@ def _rerank_session_search(
             max_card_chars=max_card_chars,
             pick_match_message=pick_match_message,
         )
-    wire_query = redact_card_text(wire_query)
+    wire_query = redact_card_text(wire_query)[:MAX_QUERY_CHARS]
 
     with request_budget_scope(
         client, MAX_DECISION_REQUESTS, deadline_seconds=deadline_seconds

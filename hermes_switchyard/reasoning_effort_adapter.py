@@ -2411,7 +2411,7 @@ class ReasoningEffortController:
             if self.allow_raise else "never above your level"
         )
         usage = (
-            "Usage: /switchyard wow [--days N] [--json] | effort status | summary | pin | auto | receipt always|auto|off\n"
+            "Usage: /switchyard (or /hermes-switchyard) wow [--days N] [--json] | effort status | summary | pin | auto | receipt always|auto|off\n"
             "  status          show cap, last sent, mode, why, recent decisions, and summary\n"
             "  summary         show the session summary: turns, lowered/kept/raised, cloud, tokens\n"
             "  pin             send your selected /reasoning level unchanged\n"
@@ -2446,7 +2446,7 @@ class ReasoningEffortController:
                 no_append_note = (
                     " Saved for compatibility; Switchyard does not append receipt lines to assistant "
                     "replies (transform_llm_output is not registered). Use /switchyard effort status "
-                    "or /switchyard effort summary to view session decisions."
+                    "or /switchyard effort summary (or /hermes-switchyard) to view session decisions."
                 )
                 if mode == "always":
                     return "Reasoning receipt: always." + no_append_note + persist_note
@@ -3442,7 +3442,10 @@ def _register_report_only_command(ctx: Any, reason: str) -> bool:
                 return handle_slash(str(raw_args))
             except Exception:  # noqa: BLE001 -- a report must not crash Hermes
                 return "Switchyard wow: report unavailable."
-        return f"Adaptive reasoning effort is {reason}. Use /switchyard wow for retained observations."
+        return (
+            f"Adaptive reasoning effort is {reason}. "
+            "Use /switchyard wow (or /hermes-switchyard wow) for retained observations."
+        )
 
     return _register_slash_commands(
         ctx,

@@ -369,7 +369,7 @@ def format_text(report: dict[str, Any]) -> str:
 
 def handle_slash(raw_args: str) -> str:
     """Read-only in-session counterpart of the CLI report."""
-    usage = "Usage: /switchyard wow [--days N] [--json]"
+    usage = "Usage: /switchyard wow [--days N] [--json] (alias: /hermes-switchyard wow)"
     parts = raw_args.strip().split()
     if not parts or parts[0].lower() != "wow":
         return usage

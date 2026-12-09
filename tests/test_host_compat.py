@@ -244,6 +244,13 @@ class HostSeamTests(unittest.TestCase):
             self.assertIs(host_compat.detect_hardline_command("rm -rf /"), True)
             self.assertIs(host_compat.detect_hardline_command("ls"), False)
             self.assertIsNone(host_compat.detect_hardline_command("budget-exhausted"))
+            from hermes_switchyard import approval_review
+
+            self.assertEqual(approval_review.local_command_policy("ls"), (None, None))
+            self.assertEqual(
+                approval_review.local_command_policy("budget-exhausted"),
+                ("ESCALATE", "native_policy_unavailable"),
+            )
         with mock.patch.dict(sys.modules, {"tools.approval": None}):
             self.assertIsNone(host_compat.detect_hardline_command("ls"))
 
@@ -253,12 +260,34 @@ class HostSeamTests(unittest.TestCase):
         for path in [*root.glob("hermes_switchyard/*.py"), *root.glob("scripts/**/*.py")]:
             if path.name == "host_compat.py":
                 continue
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if (isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
-                        and node.module.split(".")[0] in HOST_PACKAGES
-                        and (any(part.startswith("_") for part in node.module.split("."))
-                             or any(alias.name.startswith("_") for alias in node.names))):
-                    offenders.append(f"{path.relative_to(root)}:{node.lineno}")
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            host_bindings: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        parts = alias.name.split(".")
+                        if parts[0] in HOST_PACKAGES:
+                            host_bindings.add(alias.asname or parts[0])
+                            if any(part.startswith("_") for part in parts):
+                                offenders.append(f"{path.relative_to(root)}:{node.lineno}")
+                elif (isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
+                        and node.module.split(".")[0] in HOST_PACKAGES):
+                    for alias in node.names:
+                        host_bindings.add(alias.asname or alias.name)
+                    if (any(part.startswith("_") for part in node.module.split("."))
+                            or any(alias.name.startswith("_") for alias in node.names)):
+                        offenders.append(f"{path.relative_to(root)}:{node.lineno}")
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and node.attr.startswith("_")
+                    and not (node.attr.startswith("__") and node.attr.endswith("__"))
+                ):
+                    base = node.value
+                    while isinstance(base, ast.Attribute):
+                        base = base.value
+                    if isinstance(base, ast.Name) and base.id in host_bindings:
+                        offenders.append(f"{path.relative_to(root)}:{node.lineno}")
         self.assertEqual(offenders, [])
 
 
@@ -277,10 +306,52 @@ class HostRedactorTests(unittest.TestCase):
 
         egress_redaction.use_host_redactor(host_compat.host_redactor(Context()))
         bearer = "Bearer " + "a1B2c3D4" * 4
-        text, reason = egress_redaction.redact_for_jev(f"pw hunter2 header {bearer}")
+        spaced = "Bearer         " + "z9Y8x7W6" * 4
+        text, reason = egress_redaction.redact_for_jev(
+            f"pw hunter2 header {bearer} wide {spaced} Authorization: Bearer short99"
+        )
         self.assertIsNone(reason)
-        self.assertEqual(text, "pw [host] header Bearer [redacted]")
+        self.assertEqual(
+            text,
+            "pw [host] header Bearer [redacted] wide Bearer         [redacted] Authorization: Bearer [redacted]",
+        )
         self.assertTrue(calls and all(calls))
+
+    def test_session_search_rerank_redacts_before_truncation_and_caps_scan_size(self):
+        from hermes_switchyard import session_search_rerank
+
+        egress_redaction._reset_for_tests(lambda text: text, loaded=True)
+        seen_states = []
+
+        class StubClient:
+            def decide(self, state, _questions, **_kwargs):
+                seen_states.append(state)
+                return {
+                    "answers": {
+                        "session": {
+                            "choice": "s1",
+                            "confidence": 0.95,
+                            "probabilities": {"s1": 0.95, "s2": 0.05},
+                        }
+                    }
+                }
+
+        candidates = [{"session_id": "s1", "title": "alpha"}, {"session_id": "s2", "title": "beta"}]
+        opaque = "fixture-" + "a1B2c3D4" * 3
+        straddling = "x" * 1180 + " Bearer " + opaque
+        session_search_rerank.rerank_session_search(
+            query=straddling, candidates=candidates, client=StubClient()
+        )
+        self.assertEqual(len(seen_states), 1)
+        self.assertNotIn(opaque[:8], seen_states[0]["recall_question"])
+        self.assertIn("Bearer [redacted]", seen_states[0]["recall_question"])
+
+        oversized = "x" * (session_search_rerank.MAX_QUERY_SCAN_CHARS + 1)
+        out = session_search_rerank.rerank_session_search(
+            query=oversized, candidates=candidates, client=StubClient()
+        )
+        self.assertEqual(out["fail_open_reason"], "request_too_large")
+        self.assertEqual(len(seen_states), 1)
 
     def test_context_without_usable_redact_text_keeps_fallback(self):
         class OldContext:
@@ -315,6 +386,9 @@ class HostRedactorTests(unittest.TestCase):
         receipt = register_reasoning_effort_adapter(CollidingCtx(), enabled=False)
         self.assertTrue(receipt["command_registered"])
         self.assertIn("hermes-switchyard", registered)
+        reply = registered["hermes-switchyard"]("effort status")
+        self.assertIn("Adaptive reasoning effort is disabled", reply)
+        self.assertIn("/hermes-switchyard wow", reply)
 
 
 if __name__ == "__main__":

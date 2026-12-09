@@ -56,14 +56,10 @@ _IRREVERSIBLE = re.compile(
 
 
 def native_hardline(command):
-    """Use Hermes' public, code-owned floor rather than copying its rules."""
-    try:
-        from tools.approval import detect_hardline_command
+    """Use Hermes' public, code-owned floor via host_compat (failing closed on incomplete scans)."""
+    from . import host_compat
 
-        verdict, _description = detect_hardline_command(command)
-        return verdict if type(verdict) is bool else None
-    except Exception:
-        return None
+    return host_compat.detect_hardline_command(command)
 
 
 def local_command_policy(command: str) -> tuple[str | None, str | None]:
