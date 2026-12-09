@@ -273,12 +273,14 @@ class LocalHighEffortTests(unittest.TestCase):
         for text in ROUTINE_WORK:
             with self.subTest(text=text):
                 self.assertFalse(local_high_effort_request(text))
-        # Pathological 16 KB inputs stay linear-time (no quadratic ReDoS).
+        # Pathological 16 KB inputs stay linear-time (no quadratic ReDoS). The match is pure
+        # in-process CPU work, so this process's CPU time measures it without counting time
+        # the host gives to other processes.
         import time as _time
         for payload in ("a\n" + "\n" * 15_990 + "b", "refactor " * 1_750):
-            started = _time.perf_counter()
+            started = _time.process_time()
             self.assertFalse(local_high_effort_request(payload))
-            self.assertLess(_time.perf_counter() - started, 0.05)
+            self.assertLess(_time.process_time() - started, 0.05)
         controller, jev, _ = make()
         begin(controller, "status ping")
         self.assertEqual(send(controller, "high"), "low")

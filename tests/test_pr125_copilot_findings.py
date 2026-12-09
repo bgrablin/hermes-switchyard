@@ -122,9 +122,10 @@ class ShortSecretMaskTests(unittest.TestCase):
             "--password " * 20_000,
             "token:" + " " * 3 + "x" * 60_000,
         ):
-            started = time.perf_counter()
+            # Pure in-process regex work: CPU time ignores load from other processes.
+            started = time.process_time()
             mask_personal_data(text)
-            self.assertLess(time.perf_counter() - started, 1.0)
+            self.assertLess(time.process_time() - started, 1.0)
 
 
 class ConfidentialBannerTests(HermesHomeTestCase):

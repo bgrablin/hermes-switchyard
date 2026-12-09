@@ -27,6 +27,32 @@ class CiContractTests(unittest.TestCase):
             / "switchyard-compatibility.yml"
         ).read_text(encoding="utf-8")
 
+    def _unit_summary_pattern(self) -> re.Pattern[str]:
+        """Return the exact unit-suite summary regex the upstream-head job runs."""
+        match = re.search(r're\.findall\(r"((?:[^"\\]|\\.)+)",text,re\.M\)', self._workflow_text())
+        self.assertIsNotNone(match, "upstream-head unit summary regex not found")
+        return re.compile(match.group(1), re.M)
+
+    def test_upstream_unit_summary_matches_every_runner_completion_line(self):
+        pattern = self._unit_summary_pattern()
+        lines = ("Ran 2065 tests in 46.800s", "FAILED", "FAILED (failures=1)", "OK", "OK (skipped=2)")
+        for newline in ("\n", "\r\n"):
+            for line in lines:
+                with self.subTest(line=line, newline=repr(newline)):
+                    self.assertEqual(pattern.findall(f"noise{newline}{line}{newline}tail{newline}"), [line])
+
+    def test_upstream_unit_summary_reports_a_final_bare_failure(self):
+        """A bare FAILED from the parallel runner must not fall back to a child's OK."""
+        pattern = self._unit_summary_pattern()
+        for newline in ("\n", "\r\n"):
+            log = newline.join([
+                "Ran 12 tests in 0.400s", "", "OK",
+                "Ran 30 tests in 1.200s", "", "OK (skipped=2)",
+                "child timed out", "Ran 2065 tests in 46.800s", "", "FAILED", "",
+            ])
+            with self.subTest(newline=repr(newline)):
+                self.assertEqual(pattern.findall(log)[-2:], ["Ran 2065 tests in 46.800s", "FAILED"])
+
     def test_compatibility_workflow_avoids_duplicate_feature_push_runs(self):
         workflow = self._workflow_text()
 
@@ -309,7 +335,7 @@ class CiContractTests(unittest.TestCase):
         for check in (
             "check_native_hermes.py",
             "check_native_tool_invocation.py",
-            "-m unittest discover -s tests -v",
+            "scripts/run_tests_parallel.py -v",
             '"$receipts/steps.tsv"',
         ):
             self.assertIn(check, gate["run"])

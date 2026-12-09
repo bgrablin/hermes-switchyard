@@ -113,9 +113,10 @@ class NumericSecretRedactionTests(unittest.TestCase):
             (("passcode" + _EQ + "0042 ") * 20_000, ("passcode" + _EQ + "*** ") * 20_000),
         )
         for text, expected in cases:
-            started = time.perf_counter()
+            # Pure in-process regex work: CPU time ignores load from other processes.
+            started = time.process_time()
             masked = egress_redaction.mask_personal_data(text)
-            self.assertLess(time.perf_counter() - started, 1.0)
+            self.assertLess(time.process_time() - started, 1.0)
             self.assertEqual(masked, expected)
 
 

@@ -25,6 +25,8 @@ concurrency:
 
 env:
   HERMES_UPSTREAM_SHA: 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
+  HERMES_DISABLE_LAZY_INSTALLS: "1"
+  HERMES_SKIP_UPDATE_CHECK: "1"
 
 jobs:
   plan:
@@ -189,7 +191,7 @@ jobs:
           unset OPENROUTER_API_KEY GH_TOKEN GITHUB_TOKEN GITHUB_PAT
           "$HERMES_PYTHON" -m compileall -q hermes_switchyard evaluation tests scripts
           "$HERMES_PYTHON" scripts/check_portability.py
-          "$HERMES_PYTHON" -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/switchyard-receipts/offline-tests.log"
+          "$HERMES_PYTHON" scripts/run_tests_parallel.py -v 2>&1 | tee "$RUNNER_TEMP/switchyard-receipts/offline-tests.log"
           "$HERMES_PYTHON" evaluation/evaluate.py --validate --output "$RUNNER_TEMP/switchyard-receipts/synthetic-results.json"
 
       - name: Write compatibility summary
@@ -344,7 +346,7 @@ jobs:
             run_gate ruff uvx --from ruff==0.11.13 ruff check .
             run_gate compileall "$hermes_python" -m compileall -q hermes_switchyard evaluation tests scripts
             run_gate portability "$hermes_python" scripts/check_portability.py
-            run_gate unit_suite "$hermes_python" -m unittest discover -s tests -v
+            run_gate unit_suite "$hermes_python" scripts/run_tests_parallel.py -v
             run_gate eval_validate "$hermes_python" evaluation/evaluate.py --validate --output "$receipts/synthetic-results.json"
           else
             for gate in validate doctor install_scan native_registration seven_handler_dispatch ruff compileall portability unit_suite eval_validate; do
@@ -374,7 +376,7 @@ jobs:
               echo '| Setup | not-run |'
             fi
             if [ -f "$receipts/unit_suite.log" ]; then
-              python3 -c 'import pathlib,re,sys; text=pathlib.Path(sys.argv[1]).read_text(errors="replace"); counts=re.findall(r"^Ran [0-9]+ tests? in [^\n]+|^FAILED \([^\n]+\)|^OK(?: \([^\n]+\))?$",text,re.M); print("- Unit suite: " + "; ".join(counts or ["no completion line"]))' "$receipts/unit_suite.log"
+              python3 -c 'import pathlib,re,sys; text=pathlib.Path(sys.argv[1]).read_text(errors="replace"); counts=re.findall(r"^Ran [0-9]+ tests? in [^\r\n]+|^FAILED(?: \([^\r\n]+\))?(?=\r?$)|^OK(?: \([^\r\n]+\))?(?=\r?$)",text,re.M); print("- Unit suite: " + "; ".join(counts[-2:] or ["no completion line"]))' "$receipts/unit_suite.log"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
