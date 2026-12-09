@@ -218,7 +218,7 @@ Adaptive effort is **opt-in (default off)** because registering `llm_request` mi
 - **Timing:** Jev gets 0.4 s by default (adjustable from 0.1 to 1.5 s). On timeout or any failure, your level is sent unchanged.
 - **Changing `/reasoning` mid-session** sets a new cap. It does not pin the session.
 - **Excluded models and OpenRouter Claude verbosity:** `adaptive_reasoning_effort_exclude_models` defaults to `["typesafe/jev-router*"]` (set `[]` to include every model). On OpenRouter Chat Completions routes for reasoning-mandatory Claude models (Claude 4.6+, 5, 5.5, Fable/Mythos, and newer), Switchyard reads and rewrites top-level `verbosity` without adding `reasoning` keys (verified offline with synthetic fixtures; no live OpenRouter run yet).
-- **Clean replies, cache trade-off:** Switchyard does not append `Reasoning: …` lines to assistant replies (use `/switchyard effort status` or `summary`). Messages are never rewritten, though changing effort/verbosity parameters can still invalidate warm provider prompt caches.
+- **Clean replies, cache trade-off:** Switchyard does not append `Reasoning: …` lines to assistant replies (use `/switchyard effort status` or `summary`). Normal message text is never rewritten (aside from stripping legacy persisted Switchyard receipt lines from older histories while adaptive-effort middleware is active), though changing effort/verbosity parameters can still invalidate warm provider prompt caches.
 
 Session commands:
 

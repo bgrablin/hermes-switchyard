@@ -3454,9 +3454,11 @@ def register_reasoning_effort_adapter(
 ) -> dict[str, Any]:
     """Register llm_request middleware, turn and tool hooks, and ``/switchyard``.
 
-    Off by default. ``transform_llm_output`` is never registered: Hermes stores that hook's
-    result in the session, so no receipt line is appended to replies. ``strip_receipt_lines``
-    still removes lines that older releases persisted.
+    Off by default (no ``llm_request`` middleware is registered when ``enabled`` is false).
+    ``transform_llm_output`` is never registered: Hermes stores that hook's result in the
+    session, so no receipt line is appended to replies. While adaptive effort is enabled
+    and its ``llm_request`` callback is installed, ``strip_receipt_lines`` removes legacy
+    receipt lines that older releases persisted before replaying history to the model.
     """
     global _LAST_REGISTRATION, _ACTIVE_LLM_REQUEST_CALLBACK
     _ACTIVE_LLM_REQUEST_CALLBACK = None

@@ -100,7 +100,7 @@ When you opt into adaptive reasoning effort (`adaptive_reasoning_effort: true`) 
     high -> high, consequential request, 218 ms
 ```
 
-Your status bar keeps showing your `/reasoning` level, which is the **cap**. `/switchyard effort status` and `summary` show what was actually **sent** on each turn. (An older historical rendering of appended receipt lines is kept in [docs/assets/effort-receipts-recorded.png](docs/assets/effort-receipts-recorded.png); current releases keep assistant replies clean while still stripping legacy persisted receipt lines before replay to the model.)
+Your status bar keeps showing your `/reasoning` level, which is the **cap**. `/switchyard effort status` and `summary` show what was actually **sent** on each turn. (An older historical rendering of appended receipt lines is kept in [docs/assets/effort-receipts-recorded.png](docs/assets/effort-receipts-recorded.png); current releases keep assistant replies clean, and while adaptive-effort middleware is enabled they still strip legacy persisted receipt lines from older histories before replay to the model.)
 
 Useful commands:
 

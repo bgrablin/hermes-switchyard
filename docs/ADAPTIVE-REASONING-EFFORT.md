@@ -10,7 +10,7 @@ The rules:
 - **One decision per turn by default.** Mid-turn step adaptation (`adaptive_reasoning_effort_step_adaptation`) is also off by default.
 - **Easy turns are decided locally.** Greetings and thanks need no Jev call at all.
 - **When in doubt, your level wins.** On a timeout, error, invalid answer, or privacy refusal, your level goes out unchanged.
-- **Opt in when you want it.** Enable with `hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort true` and start a fresh session, or pin a single session with `/switchyard effort pin`.
+- **Opt in when you want it.** Enable with `hermes config set plugins.entries.hermes-switchyard.settings.adaptive_reasoning_effort true` and start a fresh session. Once adaptive effort is enabled, use `/switchyard effort pin` to lock a single session to your `/reasoning` level without disabling the setting globally.
 
 It needs Hermes 0.21.4 or newer. New to these terms? See the [Concepts primer](CONCEPTS.md).
 
@@ -56,7 +56,7 @@ Plain-language reasons reported in `status`:
 - `cloud decision` (Jev picked your level)
 - `shape only (message text not sent)` (metadata-only fallback when Hermes' egress redactor is unavailable)
 
-`/switchyard effort receipt auto|always|off` still saves `adaptive_reasoning_effort_receipt_mode` for compatibility (legacy `work`/`on` map to `auto`), without appending lines to replies. Before each outbound model request, Switchyard still strips legacy persisted `Reasoning: …` and `switchyard: effort …` lines from older session histories so the model never sees them; other text is untouched.
+`/switchyard effort receipt auto|always|off` still saves `adaptive_reasoning_effort_receipt_mode` for compatibility (legacy `work`/`on` map to `auto`), without appending lines to replies. While adaptive-effort middleware is active (`adaptive_reasoning_effort: true`), Switchyard strips legacy persisted `Reasoning: …` and `switchyard: effort …` lines from older session histories before outbound model requests so the model never sees them; other text is untouched. Under the middleware-free default (`adaptive_reasoning_effort: false`), no request middleware runs and resumed older histories are sent unmodified.
 
 ### Session summary
 
@@ -230,7 +230,7 @@ Limits on step asks:
 
 After a write tool, the next request goes back to your level with no Jev call (`kept_requested_after_write`). Set `adaptive_reasoning_effort_step_adaptation` to `false` for one decision per turn.
 
-**Messages are never rewritten, but prompt caches can still miss.** Only request-scoped effort (or OpenRouter Claude `verbosity`) fields change, never the message text — however, providers that include reasoning/effort parameters in their prompt-cache key can invalidate a warm cache when effort shifts between turns or steps.
+**Normal messages are never rewritten, but prompt caches can still miss.** Only request-scoped effort (or OpenRouter Claude `verbosity`) fields change (aside from stripping legacy persisted Switchyard receipt lines from older histories when adaptive-effort middleware is active) — however, providers that include reasoning/effort parameters in their prompt-cache key can invalidate a warm cache when effort shifts between turns or steps.
 
 **Delegated tasks keep their own state.** A subagent or background fork that shares the session ID but runs under a different task ID gets its own level, model, mode, cached choice, and tool outcomes. It never changes the foreground cap or mode, and `/switchyard effort` neither reads nor changes it.
 

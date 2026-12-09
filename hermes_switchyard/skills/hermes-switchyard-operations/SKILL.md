@@ -108,9 +108,10 @@ full command; do not promise nested argument autocomplete. Read native `/status`
 for the session's model/provider and `/reasoning` for its chosen level. The TUI
 status chip is not proof of the level Switchyard sent.
 
-Switchyard does not append `Reasoning: ...` lines to assistant replies (legacy
-persisted receipt lines from older sessions are still stripped before replay to
-the model). Inspect `/switchyard effort status`, `/switchyard effort summary`,
+Switchyard does not append `Reasoning: ...` lines to assistant replies (while
+adaptive-effort middleware is enabled, legacy persisted receipt lines from older
+sessions are still stripped before replay to the model; under the middleware-free
+default they are left untouched). Inspect `/switchyard effort status`, `/switchyard effort summary`,
 or `hermes switchyard stats` for actual sent levels and reasons (`local decision`
 means no Jev call; `shape only` means metadata, not message text, went to Jev;
 `not adapted` means pass-through, not a successful downgrade). On some routes,
