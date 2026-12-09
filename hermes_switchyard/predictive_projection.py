@@ -474,11 +474,19 @@ class PredictiveProjector:
             **counts,
         }
 
-    def capture_intent(self, session_id: Any = "", task_id: Any = None, user_message: Any = "", **_: Any) -> None:
+    def capture_intent(
+        self,
+        session_id: Any = "",
+        task_id: Any = None,
+        user_message: Any = "",
+        turn_id: Any = None,
+        **_: Any,
+    ) -> None:
         scope = self._scope(session_id, task_id)
         session_scope = self._session_scope(session_id, task_id)
         if scope is None or session_scope is None:
             return None
+        turn_key = OutputCompactionGuard._identity(turn_id, max_length=256)
         intent = None
         reject_reason: str | None = None
         try:
@@ -516,6 +524,15 @@ class PredictiveProjector:
             self._intent_reasons.move_to_end(scope)
             while len(self._intent_reasons) > 128:
                 self._intent_reasons.popitem(last=False)
+            if turn_key:
+                existing = self._projected.get(session_scope)
+                if existing is not None and existing[0] != turn_key:
+                    _, current_hashes, _ = existing
+                    if current_hashes:
+                        self._projected[session_scope] = (turn_key, {}, current_hashes)
+                        self._projected.move_to_end(session_scope)
+                    else:
+                        self._projected.pop(session_scope, None)
             remaining = self._eligible_turns.get(session_scope, 0)
             prewarm = intent is not None and remaining > 0
             if prewarm:
@@ -1116,7 +1133,7 @@ def append_projection_record(
             for line in raw_lines:
                 try:
                     parsed = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if validate_projection_record(parsed):
                     valid_lines.append(
@@ -1162,12 +1179,16 @@ def read_projection_history(
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=timezone.utc)
         cutoff = moment - since
-    session_filter = receipt_history.sanitize_session_id(session_id) if session_id is not None else None
+    session_filter = None
+    if session_id is not None:
+        session_filter = receipt_history.sanitize_session_id(session_id)
+        if session_filter is None:
+            return []
     records: list[dict[str, Any]] = []
     for line in receipt_history._read_lines(path, max_bytes):
         try:
             parsed = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not validate_projection_record(parsed):
             continue

@@ -63,7 +63,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["median_latency_ms"], {"value": None, "n": 0, "status": "unknown"})
         self.assert_metric_pairs(report, {
             "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0),
-            "staged_skill_hits": (0, 0), "skills_refetched": (None, 0),
+            "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (0, 0), "light_turn_bypasses": (0, 0),
             "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 0), "median_latency_ms": (None, 0),
@@ -172,7 +172,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["below_cap_turns"]["status"], "unknown")
         self.assert_metric_pairs(report, {
             "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0),
-            "staged_skill_hits": (0, 0), "skills_refetched": (None, 0),
+            "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (None, 0), "light_turn_bypasses": (0, 0),
             "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 0), "median_latency_ms": (None, 0),
@@ -201,7 +201,7 @@ class WowCommandTests(unittest.TestCase):
                          {"count": 500, "n": 500, "status": "partial"})
         self.assert_metric_pairs(report, {
             "observed_turns": (500, 500), "skills_selected": (500, 500),
-            "skills_loaded": (0, 500), "staged_skill_hits": (0, 500),
+            "skills_loaded": (0, 500), "staged_skill_hits": (None, 0),
             "skills_refetched": (None, 0), "below_cap_turns": (None, 0),
             "light_turn_bypasses": (0, 500),
             "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
@@ -342,7 +342,7 @@ class WowCommandTests(unittest.TestCase):
                                              "projection": {"state": "unavailable"}})
         self.assert_metric_pairs(report, {
             "observed_turns": (2, 2), "skills_selected": (1, 2), "skills_loaded": (1, 2),
-            "staged_skill_hits": (0, 2), "skills_refetched": (None, 0),
+            "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (2, 2), "light_turn_bypasses": (1, 2),
             "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 4), "median_latency_ms": (None, 0),
@@ -365,7 +365,7 @@ class WowCommandTests(unittest.TestCase):
                          {"count": 1, "n": 1, "status": "observed"})
         self.assert_metric_pairs(report, {
             "observed_turns": (1, 1), "skills_selected": (1, 1), "skills_loaded": (0, 1),
-            "staged_skill_hits": (0, 1), "skills_refetched": (None, 0),
+            "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (0, 0), "light_turn_bypasses": (0, 1),
             "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 1), "median_latency_ms": (None, 0),

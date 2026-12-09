@@ -439,6 +439,19 @@ class ProjectorTests(unittest.TestCase):
             else:
                 self.assertIsNone(out, turn)
 
+        # Intervening no-tool turns with distinct turn_id also age out repeat bypasses.
+        self.projector.capture_intent(user_message="Which open issues mention login?", turn_id="turn-4", **t1)
+        self.projector.capture_intent(user_message="Which open issues mention login?", turn_id="turn-5", **t2)
+        self.projector.on_tool_start(tool_name="mcp_github_list_issues", args=args, turn_id="turn-5",
+                                     tool_call_id="c5", **t2)
+        self._settle()
+        self.assertIsNotNone(
+            self.projector.transform_tool_result(
+                tool_name="mcp_github_list_issues", args=args, result=raw, turn_id="turn-5",
+                tool_call_id="c5", status="ok", **t2,
+            )
+        )
+
     def test_max_intent_chars_4000_accepts_medium_long_prompt_and_tracks_over_limit(self):
         medium = "Which open issues mention login? " + ("details " * 320)  # ~2,593 chars (< 4,000)
         self.assertGreater(len(medium), 1600)
@@ -579,6 +592,22 @@ class ProjectorTests(unittest.TestCase):
                 self.assertEqual(inactive_payload["cache_locked_compaction"]["host_context_engine"], "compressor")
                 self.assertIs(inactive_payload["cache_locked_compaction"]["active_in_host"], False)
 
+            with mock.patch.dict(
+                hermes_switchyard._RUNTIME_STATUS,
+                {
+                    "cache_locked_compaction": {
+                        "enabled": True,
+                        "registered": False,
+                        "engine_name": "switchyard-cache-locked",
+                    },
+                },
+            ):
+                buf_unreg = io.StringIO()
+                with redirect_stdout(buf_unreg):
+                    code_unreg = hermes_switchyard._cli_handler(parser.parse_args(["status", "--json"]))
+                self.assertEqual(code_unreg, 0)
+                self.assertIs(json.loads(buf_unreg.getvalue())["cache_locked_compaction"]["active_in_host"], False)
+
             buf2 = io.StringIO()
             with redirect_stdout(buf2):
                 code2 = hermes_switchyard._cli_handler(parser.parse_args(["stats", "--json"]))
@@ -638,12 +667,20 @@ class ProjectorTests(unittest.TestCase):
         self.assertFalse(pp.validate_projection_record(bad_schema))
         self.assertFalse(pp.validate_projection_record(bad_outcome))
         (bad_dir / pp.PROJECTION_HISTORY_FILENAME).write_text(
-            "\n".join(json.dumps(item) for item in (bad_schema, bad_outcome, valid_rec)) + "\n",
+            "\n".join(
+                [
+                    "[" * 1200 + "0" + "]" * 1200,
+                    *(json.dumps(item) for item in (bad_schema, bad_outcome, valid_rec)),
+                ]
+            )
+            + "\n",
             encoding="utf-8",
         )
         reloaded = pp.read_projection_history(data_dir=bad_dir)
         self.assertEqual(len(reloaded), 1)
         self.assertEqual(reloaded[0]["outcome"], "projected")
+        # Invalid supplied session_id must return [] rather than dropping the filter.
+        self.assertEqual(pp.read_projection_history(data_dir=bad_dir, session_id="bad session id"), [])
 
 
 if __name__ == "__main__":

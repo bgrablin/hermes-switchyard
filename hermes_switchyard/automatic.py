@@ -2726,7 +2726,12 @@ def build_pre_llm_call_hook(
                     allowed_payload=stage_policy.allowed_payload if stage_from_envelope else None,
                 )
                 last_res_fn = getattr(predictive_stager, "last_resolution", None)
-                resolved = last_res_fn(session_key) if callable(last_res_fn) else None
+                resolved = None
+                if callable(last_res_fn):
+                    try:
+                        resolved = last_res_fn(session_key, turn_id=turn_id)
+                    except TypeError:
+                        resolved = last_res_fn(session_key)
                 if isinstance(resolved, dict):
                     staging_receipt = receipt_state.normalize_staging(resolved)
                 if staging_receipt is None:

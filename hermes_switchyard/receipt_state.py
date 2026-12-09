@@ -905,6 +905,11 @@ def _normalize_offered_names(value: Any) -> list[str] | None:
     return list(value)
 
 
+_FALLBACK_STAGING_REASONS = frozenset(
+    {"no_stage", "stale_stage", "pivot_fallback", "egress_denied", "disabled", "error"}
+)
+
+
 def normalize_staging(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict) or set(value) != STAGING_FIELDS:
         return None
@@ -919,6 +924,12 @@ def normalize_staging(value: Any) -> dict[str, Any] | None:
         or type(narrowed) is not int
         or not 0 <= narrowed <= MAX_STAGING_NARROWED
     ):
+        return None
+    if mode == "zero_rtt" and (reason != "zero_rtt_hit" or narrowed != 1):
+        return None
+    if mode == "shortlist" and (reason != "shortlist_hit" or narrowed < 1):
+        return None
+    if mode == "fallback" and (reason not in _FALLBACK_STAGING_REASONS or narrowed != 0):
         return None
     return {"mode": mode, "reason": reason, "narrowed_count": narrowed}
 

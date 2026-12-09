@@ -141,7 +141,9 @@ def _status_with_retained_history(
         active_engine = _active_host_context_engine()
         engine_name = enriched_cache.get("engine_name") or "switchyard-cache-locked"
         enriched_cache["active_in_host"] = (
-            None if active_engine is None else (active_engine == engine_name)
+            False
+            if enriched_cache.get("registered") is not True
+            else (None if active_engine is None else (active_engine == engine_name))
         )
         enriched_cache["host_context_engine"] = active_engine
         cache_status = enriched_cache

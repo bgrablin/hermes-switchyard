@@ -443,8 +443,12 @@ class StagingResolutionTests(StagerTestCase):
         )
         self.assertEqual(pivot, ("fallback", None, None))
         self.assertEqual(
-            self.stager.last_resolution("s1"),
+            self.stager.last_resolution("s1", turn_id="t3"),
             {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0},
+        )
+        self.assertEqual(
+            self.stager.last_resolution("s1", turn_id="t2"),
+            {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 1},
         )
 
     def test_expired_stage_and_abstaining_jev_fall_back(self):

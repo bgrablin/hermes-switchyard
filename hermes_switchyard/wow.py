@@ -18,7 +18,10 @@ from .reasoning_effort_adapter import (
 )
 
 SCHEMA_VERSION = 1
-COVERAGE = "Only retained plugin receipts; not all Hermes turns or Jev calls. No savings or outcomes measured."
+COVERAGE = (
+    "Only retained plugin receipts; not all Hermes turns or Jev calls. "
+    "Omitted bytes measure local payload size only; no token, spend, or outcome improvements measured."
+)
 _EFFORT_FIELDS = frozenset({
     "schema", "recorded_at", "session_id", "turn_id", "model", "mode", "requested",
     "sent", "cap", "reason_code", "jev_called", "jev_latency_ms", "confidence",
@@ -296,6 +299,8 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
     receipts = [record["receipt"] for record in routing_records]
     # Only turns with an observed skill_view record can show a re-fetch.
     refetch_eligible = [receipt for receipt in receipts if "skill_refetched" in receipt]
+    # Only turns with a persisted staging block were observed by predictive staging.
+    staging_observed = [receipt for receipt in receipts if isinstance(receipt.get("staging"), dict)]
     comparable: dict[tuple[str, str], bool] = {}
     levels = {name: index for index, name in enumerate(HERMES_REASONING_EFFORTS)}
     for record in effort_records:
@@ -353,10 +358,10 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
             "skills_loaded": count(sum(r.get("consumer_status") == "loaded" and r.get("skill_load_verified") is True for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
             "staged_skill_hits": count(
                 sum(
-                    isinstance(r.get("staging"), dict) and r["staging"].get("mode") in {"zero_rtt", "shortlist"}
-                    for r in receipts
-                ) if routing_status != "unavailable" else None,
-                routing_n, routing_status,
+                    r["staging"].get("mode") in {"zero_rtt", "shortlist"}
+                    for r in staging_observed
+                ) if routing_status != "unavailable" and staging_observed else None,
+                len(staging_observed), routing_status,
             ),
             "below_cap_turns": count(sum(comparable.values()) if effort_status != "unavailable" and
                                      (comparable or not effort_n and effort_status == "available") else None,

@@ -271,6 +271,11 @@ class HistoryStorageTests(_Isolated):
             {"mode": "unknown_mode", "reason": "shortlist_hit", "narrowed_count": 1},
             {"mode": "shortlist", "reason": "free text secret", "narrowed_count": 1},
             {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": -1},
+            {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 0},
+            {"mode": "zero_rtt", "reason": "pivot_fallback", "narrowed_count": 0},
+            {"mode": "zero_rtt", "reason": "zero_rtt_hit", "narrowed_count": 2},
+            {"mode": "fallback", "reason": "zero_rtt_hit", "narrowed_count": 0},
+            {"mode": "fallback", "reason": "no_stage", "narrowed_count": 1},
             {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 1, "extra": "nope"},
             "shortlist",
         ):
