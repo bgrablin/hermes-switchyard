@@ -1817,7 +1817,8 @@ def register(ctx):
                 pass
         # Load mode only: tell the model a pre-loaded SKILL.md needs no skill_view.
         if (
-            ctx_get_config(ctx, "automatic_skill_consumer_mode", default=DEFAULT_CONSUMER_MODE) == "load"
+            configured_routing_mode != "off"
+            and ctx_get_config(ctx, "automatic_skill_consumer_mode", default=DEFAULT_CONSUMER_MODE) == "load"
             and hasattr(ctx, "register_system_prompt_section")
         ):
             from .automatic import PRELOADED_SKILLS_PROMPT, PRELOADED_SKILLS_PROMPT_SECTION

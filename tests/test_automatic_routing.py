@@ -153,11 +153,14 @@ class SecondSkillTests(HermesHomeTestCase):
 
     def test_extra_skill_is_dropped_when_the_context_would_spill_or_conflicts(self):
         primary = format_preloaded_skill(SKILL, BODIES[SKILL])
-        for kwargs in ({"limit": len(primary) + 10}, {"mandatory": (SKILL,)}):
+        for kwargs in ({"limit": len(primary) + 350}, {"mandatory": (SKILL,)}):
             with self.subTest(**kwargs):
                 response = self._run([EXTRA], **kwargs)
                 self.assertEqual(response["context"], primary)
                 self.assertNotIn("also_loaded", response["metadata"]["skill_recommendation"])
+        duplicate = self._run([SKILL])
+        self.assertEqual(duplicate["context"], primary)
+        self.assertNotIn("also_loaded", duplicate["metadata"]["skill_recommendation"])
 
 
 if __name__ == "__main__":

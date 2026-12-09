@@ -342,6 +342,9 @@ SKILL_ARM_KINDS = {
     "stock": {},
     "switchyard-names": {"switchyard": True, "automatic_skill": True, "hosted_detail": "names"},
     "switchyard-descriptions": {"switchyard": True, "automatic_skill": True, "hosted_detail": "descriptions"},
+    "switchyard-compact-descriptions": {
+        "switchyard": True, "automatic_skill": True, "hosted_detail": "compact_descriptions",
+    },
     "switchyard-excerpt": {"switchyard": True, "automatic_skill": True, "hosted_detail": "excerpt"},
 }
 # switchyard-excerpt is opt-in: pass it to --arms. The default matrix compares

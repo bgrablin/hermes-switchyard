@@ -706,7 +706,7 @@ def plan_hosted_prefilter(
     - ``full_partition_fan_out`` with ``None``: host the complete catalog.
 
     Catalogs that fit inside a single hosted Choice request (both option-count
-    limit ``single_request_limit``—255 for names-only or 200 when detail
+    limit ``single_request_limit``—255 for names-only or 254 when detail
     exceeds names—and the provider request-size bound when checked) always pass
     through in full because shortlisting saves zero requests. On larger
     catalogs, the shortlist path enforces a minimum floor padded by local rank
@@ -829,9 +829,8 @@ class AutomaticSkillRecommender:
         self.prefilter_no_skill_threshold = max(0.0, min(float(prefilter_no_skill_threshold), 1.0))
         self.prefilter_min_score = max(0.0, min(float(prefilter_min_score), 1.0))
         self.prefilter_cutoff_margin = max(0.0, min(float(prefilter_cutoff_margin), 1.0))
-        # When true, honor local_no_skill_gate even under hosted_mode=always.
-        # Default false preserves always-mode full fan-out on near-zero overlap
-        # (short opaque tasks such as ``fix ci``). Opt in to cut needless tax.
+        # When true, honor local_no_skill_gate even under hosted_mode=always
+        # (plugin default: true; direct library callers default to false).
         self.honor_no_skill_gate = honor_no_skill_gate is True
         self.light_turn_bypass = light_turn_bypass is True
         self._cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
@@ -1176,7 +1175,14 @@ class AutomaticSkillRecommender:
             )
             if len(hosted_candidates) <= self.prefilter_shortlist_size:
                 single_request_fits: bool | None = True
-            elif self.adoption_capable is False or (evaluation is not None and not evaluation.allowed):
+            elif (
+                self.adoption_capable is False
+                or (evaluation is not None and not evaluation.allowed)
+                or (
+                    (not ranked or ranked[0][0] < self.prefilter_no_skill_threshold)
+                    and (self.hosted_mode != "always" or self.honor_no_skill_gate)
+                )
+            ):
                 single_request_fits = None
             else:
                 fit_task = (
@@ -2649,7 +2655,11 @@ def build_pre_llm_call_hook(
             also_loaded: list[dict[str, str]] = []
             extras = result.get("also_selected") if status in {"loaded", "already_loaded"} else None
             for extra in extras if isinstance(extras, list) else ():
-                if not isinstance(extra, str) or _mandatory_skill_conflict(extra, mandatory_skills):
+                if (
+                    not isinstance(extra, str)
+                    or extra == selected
+                    or _mandatory_skill_conflict(extra, mandatory_skills)
+                ):
                     continue
                 try:
                     extra_body = active_skill_loader(extra, task_id=view_task_id)
@@ -2657,7 +2667,10 @@ def build_pre_llm_call_hook(
                         continue
                     extra_status, extra_context = deliver(extra, extra_body, prefix=loaded_context or "")
                     combined = f"{loaded_context}\n\n{extra_context}"
-                    if _fits_hook_context(combined, limit_source):
+                    if (
+                        extra_status in {"loaded", "already_loaded"}
+                        and _fits_hook_context(combined, limit_source)
+                    ):
                         loaded_context = combined
                         also_loaded.append({"name": extra, "status": extra_status})
                 except Exception:  # noqa: BLE001 -- the extra skill is optional

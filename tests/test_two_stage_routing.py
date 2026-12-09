@@ -752,6 +752,25 @@ class EarlyStopLocalGuardTests(unittest.TestCase):
                 self.assertTrue(result["early_stop_local_guard"])
                 self.assertEqual(len(sink), 2)
 
+    def test_local_guard_promotes_nominee_even_when_top_k_is_full_or_one(self):
+        # 1/6 token overlap (~0.167): passes >=0.15 guard, below 0.20 regular promote.
+        rows = [
+            {"name": "alpha-a", "description": "unrelated helper one"},
+            {"name": "alpha-b", "description": "unrelated helper two"},
+            {"name": "himalaya", "description": "Check IMAP messages quickly from cli shell."},
+        ]
+        for top_k in (1, 2):
+            with self.subTest(top_k=top_k):
+                sink: list[dict] = []
+                transport = _scripted({"alpha-a": 0.4, "alpha-b": 0.3}, needs1=0.05, stage2_pick="himalaya", sink=sink)
+                result = run_two_stage(
+                    task="check imap", candidates=rows, client=client_for(transport),
+                    config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_DESCRIPTIONS, recheck_top_k=top_k),
+                )
+                self.assertTrue(result["early_stop_local_guard"])
+                self.assertEqual(result["selected"], "himalaya")
+                self.assertIn("himalaya", sink[-1]["questions"]["skill"]["criteria"])
+
     def test_no_local_nominee_still_stops_early(self):
         result, sink = self._run("Tell me a joke about penguins", HOSTED_DETAIL_DESCRIPTIONS)
         self.assertTrue(result["early_stop"])
@@ -784,6 +803,27 @@ class MultiSkillTests(unittest.TestCase):
         result, sink = self._run(max_skills=1, fit={"filler-skill-300": 0.99})
         self.assertEqual(result["also_selected"], [])
         self.assertFalse(any(key.startswith("fit_") for key in sink[-1]["questions"]))
+
+    def test_single_partition_compact_supports_two_skills_and_stays_one_call_for_one_contender(self):
+        egress_redaction._reset_for_tests(lambda text: text, loaded=True)
+        self.addCleanup(egress_redaction._reset_for_tests)
+        small = catalog(10, at=5)
+        # 2 contenders -> runs stage 2 with fit_* and selects both
+        sink2: list[dict] = []
+        t2 = _scripted({"filler-skill-001": 0.6, "filler-skill-002": 0.3}, stage2_pick="filler-skill-001",
+                       fit={"filler-skill-001": 0.95, "filler-skill-002": 0.9}, sink=sink2)
+        r2 = run_two_stage(task=TASK, candidates=small, client=client_for(t2),
+                           config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_COMPACT_DESCRIPTIONS, max_preloaded_skills=2))
+        self.assertEqual((r2["selected"], r2["also_selected"], len(sink2)), ("filler-skill-001", ["filler-skill-002"], 2))
+        # 1 clear contender -> skips stage 2 and stays at 1 request
+        sink1: list[dict] = []
+        t1 = _scripted({"filler-skill-001": 0.96}, sink=sink1)
+        r1 = run_two_stage(task=TASK, candidates=small, client=client_for(t1),
+                           config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_COMPACT_DESCRIPTIONS, max_preloaded_skills=2))
+        self.assertEqual((r1["selected"], r1["also_selected"], len(sink1)), ("filler-skill-001", [], 1))
+        # Direct names-only path also includes also_selected: []
+        rd = run_two_stage(task=TASK, candidates=small, client=client_for(responder()), config=TwoStageConfig())
+        self.assertEqual(rd["also_selected"], [])
 
 
 class OfflineBenchmarkTests(unittest.TestCase):

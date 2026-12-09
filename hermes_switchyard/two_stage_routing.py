@@ -428,6 +428,21 @@ def _partition_names(
     partitions: list[tuple[str, ...]] = []
     current: list[str] = []
     total = len(names)
+    if names and total <= _SKILL_PARTITION_SIZE:
+        state, questions = _partition_parts(
+            names,
+            task=task,
+            total_count=total,
+            partition=0,
+            include_needs_skill=True,
+            single_partition=True,
+            snippets=snippets,
+        )
+        criteria_bytes = len(
+            json.dumps(questions["skill_chunk_0"]["criteria"], ensure_ascii=False).encode("utf-8")
+        )
+        if criteria_bytes <= _PARTITION_CRITERIA_BYTES and _request_size(state, questions) <= _REQUEST_LIMIT_BYTES:
+            return (tuple(names),)
     for name in names:
         while True:
             index = len(partitions)
@@ -475,6 +490,7 @@ def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig)
     names = _names_only(candidates)
     if (
         config.hosted_detail == HOSTED_DETAIL_NAMES
+        and (config.max_preloaded_skills == 1 or len(names) <= 1)
         and len(names) <= _CHOICE_MAX_OPTIONS
         and _skill_direct_request_fits(task, names)
     ):
@@ -491,8 +507,10 @@ def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig)
     if config.hosted_detail == HOSTED_DETAIL_COMPACT_DESCRIPTIONS:
         snippets, withheld = compact_snippets(candidates)
     partitions = _partition_names([item["name"] for item in names], task, snippets)
-    stage2 = len(partitions) > 1 or config.hosted_detail not in (
-        HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS
+    stage2 = (
+        len(partitions) > 1
+        or config.hosted_detail not in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
+        or (config.max_preloaded_skills > 1 and len(names) > 1)
     )
     total = len(partitions) + (1 if stage2 else 0)
     if total > MAX_PLANNED_REQUESTS:
@@ -568,7 +586,7 @@ def compact_snippets(candidates: Sequence[Any]) -> tuple[dict[str, str], int]:
             redacted = _bounded_detail(redacted, MAX_COMPACT_DESCRIPTION_CHARS)
         if redacted is None:
             withheld += 1
-        else:
+        elif redacted != name:
             snippets[name] = redacted
     return snippets, withheld
 
@@ -747,7 +765,7 @@ def local_nominee_guards_early_stop(
     A low partition-0 ``needs_skill`` score then must not stop routing before
     stage 2 checks that nominee; the stage-2 gate still decides selection.
     """
-    if hosted_detail == HOSTED_DETAIL_NAMES:
+    if hosted_detail in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS):
         return False
     ranked = _rank_local_descriptions(task, candidates_by_name)
     return bool(ranked) and ranked[0][0] >= local_min_score
@@ -777,7 +795,7 @@ def select_stage2_finalists(
     finalists = rank_stage1(
         partition_answers, top_k=top_k, min_probability=min_probability
     )
-    if hosted_detail == HOSTED_DETAIL_NAMES or top_k < 1:
+    if hosted_detail in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS) or top_k < 1:
         return finalists, 0
     local_ranked = _rank_local_descriptions(task, candidates_by_name)
     if not local_ranked:
@@ -796,7 +814,12 @@ def select_stage2_finalists(
                 added += 1
         return finalists, added
     top_score, _position, top_name = local_ranked[0]
-    if top_k >= 2 and top_name not in seen and top_score >= local_promote_score:
+    if (
+        (top_k >= 2 or local_promote_score <= local_min_score)
+        and finalists
+        and top_name not in seen
+        and top_score >= local_promote_score
+    ):
         finalists[-1] = top_name
         added = 1
     return finalists, added
@@ -1071,6 +1094,7 @@ def run_two_stage(
                 )
         result.update(
             {
+                "also_selected": [],
                 "shortlist_policy": SHORTLIST_POLICY_TWO_STAGE_SINGLE,
                 "hosted_detail": plan.hosted_detail,
                 "stage1_request_count": 1,
@@ -1213,7 +1237,28 @@ def _run_planned(
                 hosted_detail=plan.hosted_detail,
                 top_k=plan.recheck_top_k,
                 min_probability=config.stage1_min_probability,
+                local_promote_score=(
+                    DEFAULT_STAGE2_LOCAL_MIN_SCORE if local_guard else DEFAULT_STAGE2_LOCAL_PROMOTE_SCORE
+                ),
             )
+            if (
+                len(plan.partitions) == 1
+                and plan.hosted_detail in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
+                and len(finalists) < 2
+            ):
+                # Single partition with fewer than 2 stage-1 contenders: no second
+                # skill could qualify in stage 2, so gate directly at 1 request.
+                names = plan.partitions[0]
+                selected, reasons = _gate(
+                    first.choice, first.confidence, first.probabilities, needs_stage1, thresholds
+                )
+                return _finish(
+                    base, calls, started, rounds,
+                    selected=selected, reasons=reasons, needs=needs_stage1,
+                    policy=SHORTLIST_POLICY_TWO_STAGE_SINGLE,
+                    probabilities={name: first.probabilities[name] for name in names},
+                    confidence=first.confidence,
+                )
             if not finalists:
                 return _finish(
                     base, calls, started, rounds,
