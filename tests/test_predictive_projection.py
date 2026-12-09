@@ -88,13 +88,23 @@ class ToolEligibilityAndPolicyTests(unittest.TestCase):
                      "mcp__slack__list_and_send_messages", "mcp__fs__read_file",
                      "mcp__search_service__purge_index", "mcp__query_engine__execute_sql",
                      "mcp__list_manager__trigger_webhook", "mcp__db__execute_query",
-                     "mcp__search__upload_file"):
+                     "mcp__search__upload_file", "mcp__firecrawl__delete_crawl",
+                     "mcp__notion__update_page", "mcp__docs__fetch_and_save",
+                     "mcp__custom__create_extract", "mcp__git__fetch",
+                     "mcp__vault__fetch_secret", "mcp__db__fetch_rows"):
             self.assertIsNone(pp.schema_for_tool(name), name)
         self.assertEqual(pp.schema_for_tool("mcp__github__list_issues"), "github_items_v1")
         self.assertEqual(pp.schema_for_tool("mcp__github__get_pull_request"), "github_items_v1")
         self.assertEqual(pp.schema_for_tool("mcp__linear__list_issues"), "search_results_v1")
         self.assertEqual(pp.schema_for_tool("mcp__notion__search_pages"), "search_results_v1")
-        self.assertEqual(pp.schema_for_tool("web_extract"), "search_results_v1")
+        self.assertEqual(pp.schema_for_tool("mcp__docs__lookup_reference"), "search_results_v1")
+        self.assertEqual(pp.schema_for_tool("web_extract"), "web_extract_v1")
+        self.assertEqual(pp.schema_for_tool("fetch_url"), "web_extract_v1")
+        self.assertEqual(pp.schema_for_tool("mcp__fetch__fetch"), "web_extract_v1")
+        self.assertEqual(pp.schema_for_tool("mcp__context7__get_library_docs"), "web_extract_v1")
+        self.assertEqual(pp.schema_for_tool("mcp__firecrawl__scrape"), "web_extract_v1")
+        self.assertEqual(pp.schema_for_tool("mcp__exa__get_contents"), "web_extract_v1")
+        self.assertEqual(pp.schema_for_tool("mcp__notion__fetch_page"), "web_extract_v1")
         self.assertEqual(pp.schema_for_tool("mcp_github_list_issues"), "github_items_v1")
         self.assertEqual(pp.schema_for_tool("github_get_pull_request"), "github_items_v1")
         self.assertEqual(pp.schema_for_tool("web_search"), "search_results_v1")
@@ -229,10 +239,82 @@ class ProjectorTests(unittest.TestCase):
         self.assertIsNone(self._run(raw, tool="web_search", call_id="keep", message="Quote every page in full"))
 
     def test_native_web_extract_results_project(self):
-        results = [{"url": f"https://example.com/{n}", "title": f"T{n}", "content": "c" * 800} for n in range(6)]
-        self.client.omit = ("snippets_and_content",)
-        out = json.loads(self._run(json.dumps({"results": results}), tool="web_extract"))
-        self.assertEqual([set(r) for r in out["results"]], [{"url", "title"}] * 6)
+        nav_block = "\n".join(
+            [
+                "[Home](https://example.com/)",
+                "[Docs](https://example.com/docs)",
+                "[Pricing](https://example.com/pricing)",
+                "[Blog](https://example.com/blog)",
+                "[Status](https://example.com/status)",
+                "Home | Docs | API | Pricing | Blog | Sign in",
+                "We use cookies to personalize content and ads. Accept all cookies or manage cookie preferences.",
+                "[IMAGE: decorative hero banner]",
+            ]
+        )
+        shared_banner = "Enterprise banner text repeated verbatim across every single extracted documentation page."
+        code_sample = "```python\n# Accept all cookies inside a code block must stay verbatim!\nprint('keep me')\n```"
+        prose = (
+            "# Installation Guide\n\n"
+            "```inline``` does not start a fenced code block.\n\n"
+            "Run the installer and verify the SHA256 digest before enabling the service.\n"
+            + ("Detailed deployment instruction paragraph. " * 15)
+        )
+        footer = "Copyright 2026 Example Corp. All rights reserved.\nSubscribe to our newsletter for product updates."
+        page_md = f"{nav_block}\n\n\n\n{shared_banner}\n\n{prose}\n\n{code_sample}\n\n{footer}"
+        results = [
+            {
+                "url": f"https://example.com/p/{n}",
+                "title": f"Guide {n}",
+                "content": page_md,
+                "markdown": page_md,
+                "raw_content": "<html><body>" + ("<div>raw markup</div>" * 120) + "</body></html>",
+                "metadata": {"headers": {"x-trace": "t" * 200}},
+            }
+            for n in range(2)
+        ]
+        raw = json.dumps({"results": results})
+        self.client.omit = ("raw_and_html", "page_chrome", "metadata")
+        out = json.loads(self._run(raw, message="Summarize the installation steps", tool="web_extract"))
+        self.assertEqual(out[pp.ANNOTATION]["schema"], "web_extract_v1")
+        self.assertGreaterEqual(out[pp.ANNOTATION]["saved_bytes"], pp.MIN_SAVED_BYTES)
+        self.assertEqual(Path(out[pp.ANNOTATION]["archive_path"]).read_text(encoding="utf-8"), raw)
+        for index, rec in enumerate(out["results"]):
+            self.assertNotIn("raw_content", rec)
+            self.assertNotIn("metadata", rec)
+            # Same-record readable fields must not dedup lines against each other.
+            self.assertEqual(rec["content"], rec["markdown"])
+            text = rec["content"]
+            self.assertIn("# Installation Guide", text)
+            self.assertIn("```inline``` does not start a fenced code block.", text)
+            self.assertIn("Accept all cookies inside a code block must stay verbatim!", text)
+            self.assertIn("print('keep me')", text)
+            self.assertNotIn("We use cookies to personalize", text)
+            self.assertNotIn("Home | Docs | API | Pricing", text)
+            self.assertNotIn("[Pricing](https://example.com/pricing)", text)
+            self.assertNotIn("All rights reserved", text)
+            self.assertNotIn("[IMAGE: decorative hero banner]", text)
+            if index == 0:
+                self.assertIn(shared_banner, text)
+            else:
+                self.assertNotIn(shared_banner, text)
+
+        # Single-page MCP doc fetch (sole raw_content preserved and omitted_groups stays truthful).
+        sole_raw = json.dumps(
+            {
+                "url": "https://docs.example.com/api",
+                "title": "API",
+                "raw_content": "Sole readable body " * 250,
+                "metadata": {"trace": "x" * 2000},
+            }
+        )
+        single_out = json.loads(
+            self._run(sole_raw, message="Check the API signature", tool="mcp__context7__get_library_docs", call_id="c_doc")
+        )
+        self.assertIn("raw_content", single_out)
+        self.assertNotIn("metadata", single_out)
+        self.assertEqual(single_out[pp.ANNOTATION]["schema"], "web_extract_v1")
+        self.assertNotIn("raw_and_html", single_out[pp.ANNOTATION]["omitted_groups"])
+        self.assertIn("metadata", single_out[pp.ANNOTATION]["omitted_groups"])
 
     def test_insufficient_savings_leaves_no_archive(self):
         self.client.omit = ("links_and_media",)
@@ -339,8 +421,8 @@ class ProjectorTests(unittest.TestCase):
         state, questions = self.client.calls[1]
         self.assertEqual(state["schema_version"], pp.PREWARM)
         self.assertEqual(set(questions), set(state["field_groups"]))
-        self.assertEqual(len(questions), 11)
-        self.assertTrue(all(name.startswith(("g_", "s_")) for name in questions))
+        self.assertEqual(len(questions), 15)
+        self.assertTrue(all(name.startswith(("g_", "s_", "w_")) for name in questions))
         out = self._run(_issues(), call_id="c2", turn_id="turn-2", capture=False)
         self.assertEqual(json.loads(out)[pp.ANNOTATION]["omitted_groups"], ["body", "reactions_and_meta"])
         self.assertEqual(len(self.client.calls), 2)
