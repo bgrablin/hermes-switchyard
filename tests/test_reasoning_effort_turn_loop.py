@@ -3,11 +3,9 @@
 A fake Jev decides only from the outbound ``current_request`` text. With the user's level at
 ``high``, a greeting and a thanks go out at ``low`` on the Anthropic (``output_config.effort``)
 and Codex Responses (``reasoning.effort``) wire shapes, and a consequential request keeps
-``high``. The receipt line is on by default: it reaches the final response through the Hermes
-``transform_llm_output`` seam for the lowered and the kept turn. Newer Hermes stores that
-result in the session, so the next request replays it; the plugin's ``llm_request``
-middleware removes the line again, so the model never gets it back on either wire shape.
-``/switchyard effort receipt off`` removes it. A Jev slower than the
+``high``. ``transform_llm_output`` is not registered, so assistant replies stay untouched; the
+``llm_request`` middleware still strips legacy persisted receipt lines when replaying session
+history, so the model never gets them back on either wire shape. A Jev slower than the
 default 0.4 s budget keeps the cap on both wire shapes, and its late answer is discarded.
 
 All values are synthetic. The provider call is replaced at ``_interruptible_api_call``, so
@@ -142,13 +140,19 @@ def _child(plugin_dir: Path) -> None:
                 "replayed": json.dumps(replayed, ensure_ascii=False)}
 
     rows = [run(route, text) for route in ROUTES for text in (*ROUTINE, CONSEQUENTIAL)]
-    # Replay: the second turn gets the first turn's stored messages, as the CLI, TUI and
-    # gateway do. The outbound request must not carry the receipt line back to the model.
+    # Replay: seed a legacy persisted receipt line in the stored assistant message, as an older
+    # session history could carry. The outbound request must strip it before sending to the model.
     replay_rows = []
     for route in ROUTES:
         replay_agent = make_agent(route)
         first = run(route, "hi", agent=replay_agent)
-        second = run(route, CONSEQUENTIAL, agent=replay_agent, history=first["messages"])
+        seeded_history = [
+            {**msg, "content": f"{msg.get('content', '')}\n\nReasoning: high→low · local decision"}
+            if isinstance(msg, dict) and msg.get("role") == "assistant"
+            else msg
+            for msg in first["messages"]
+        ]
+        second = run(route, CONSEQUENTIAL, agent=replay_agent, history=seeded_history)
         replay_rows.append({"route": route, "first_final": first["final"],
                             "stored": first["history"], "second_replayed": second["replayed"],
                             "second_sent": second["sent"]})
@@ -270,7 +274,8 @@ class HermesTurnLoopEffortTests(unittest.TestCase):
                 shutil.copyfile(root / relative, target)
             (home / "config.yaml").write_text(
                 "plugins:\n  enabled: [hermes-switchyard]\n  entries:\n    hermes-switchyard:\n"
-                "      settings:\n        automatic_skill_recommendation: false\n"
+                "      settings:\n        adaptive_reasoning_effort: true\n"
+                "        automatic_skill_recommendation: false\n"
                 "        jev_provider: openrouter\n", encoding="utf-8",
             )
             bundled = workspace / "bundled"
@@ -294,23 +299,21 @@ class HermesTurnLoopEffortTests(unittest.TestCase):
             for text in ROUTINE:
                 row = by_case[(route, text)]
                 self.assertEqual(row["sent"], "low", (route, text))
-                self.assertEqual(row["final"], "Synthetic answer.\n\nReasoning: high→low · local decision")
+                self.assertEqual(row["final"], "Synthetic answer.")
             kept = by_case[(route, CONSEQUENTIAL)]
             self.assertEqual(kept["sent"], "high", route)
-            self.assertRegex(
-                kept["final"], r"^Synthetic answer\.\n\nReasoning: kept at high — consequential request · \d+ ms$"
-            )
-        # The default-on line reaches every foreground reply.
+            self.assertEqual(kept["final"], "Synthetic answer.")
+        # transform_llm_output is not registered, so foreground replies stay untouched.
         for row in by_case.values():
-            self.assertTrue(row["transformed"], row)
+            self.assertFalse(row["transformed"], row)
             self.assertEqual(len(row["history"]), 1, row)
-            self.assertTrue(str(row["history"][0]).startswith("Synthetic answer."), row)
-        # The model never gets the line back: the next turn's outbound request replays the
-        # earlier answer without it, on both wire shapes, whether or not Hermes stored it.
+            self.assertEqual(row["history"][0], "Synthetic answer.", row)
+        # Legacy persisted receipt lines are still stripped before replay to the model on both wire shapes.
         self.assertEqual(sorted(row["route"] for row in proof["replay"]), sorted(ROUTES))
         for row in proof["replay"]:
-            self.assertTrue(row["first_final"].endswith("Reasoning: high→low · local decision"), row)
+            self.assertEqual(row["first_final"], "Synthetic answer.", row)
             self.assertIn("Synthetic answer.", row["second_replayed"], row)
+            self.assertNotIn("Reasoning:", row["second_replayed"], "legacy receipt line reached the model")
             self.assertNotIn("switchyard:", row["second_replayed"], "receipt line reached the model")
             self.assertEqual(row["second_sent"], "high", row)
         # Jev saw only the consequential request text (greetings stayed local), and only
@@ -322,10 +325,10 @@ class HermesTurnLoopEffortTests(unittest.TestCase):
         for row in proof["bypass"]:
             if row["text"] in TRIVIAL:
                 self.assertEqual((row["sent"], row["jev_calls"]), ("low", 0), (row["route"], row["text"]))
-                self.assertTrue(row["final"].endswith("Reasoning: high→low · local decision"), row)
+                self.assertEqual(row["final"], "Synthetic answer.", row)
             else:
                 self.assertEqual(row["jev_calls"], 1, (row["route"], row["text"]))
-                self.assertNotIn("local (no Jev call)", row["final"], row)
+                self.assertEqual(row["final"], "Synthetic answer.", row)
         self.assertEqual(len(proof["bypass"]), 2 * (len(TRIVIAL) + len(NOT_TRIVIAL)))
         for row in proof["pinned"]:
             self.assertIn("pinned", row["pin_reply"])
@@ -347,16 +350,10 @@ class HermesTurnLoopEffortTests(unittest.TestCase):
         self.assertRegex(proof["measured_summary"], r"cloud decisions: 3, p50 \d+ ms, p95 \d+ ms")
         measured = proof["measured"]
         self.assertEqual([row["sent"] for row in measured], ["high", "high", "high", "low"])
-        self.assertRegex(
-            measured[-1]["final"],
-            r"^Synthetic answer\.\n\nReasoning: high→low · local decision · ~500 output tokens saved \(est\.\)$",
-        )
+        self.assertEqual(measured[-1]["final"], "Synthetic answer.")
         self.assertIn("estimated tokens saved: ~500 output (est., 1 of 1 lowered requests measured)",
                       proof["measured_summary"])
         print("E2E measured summary sample:\n" + proof["measured_summary"])
-        print("\nE2E measured receipt sample:", measured[-1]["final"].splitlines()[-1])
-        print("E2E receipt samples:", by_case[("anthropic", "hi")]["final"].splitlines()[-1], "|",
-              by_case[("codex", CONSEQUENTIAL)]["final"].splitlines()[-1])
         print("E2E summary sample:\n" + summary)
 
         # Both real wire paths proceed after the bounded wait while Jev is blocked.
@@ -366,7 +363,7 @@ class HermesTurnLoopEffortTests(unittest.TestCase):
             self.assertEqual(row["wait_budgets"], [0.4], row)
             self.assertTrue(row["jev_pending_at_dispatch"], row)
             self.assertEqual(row["late_effort"], "low", row)
-            self.assertEqual(row["final"], "Synthetic answer.\n\nReasoning: kept at high — cloud over 400 ms budget")
+            self.assertEqual(row["final"], "Synthetic answer.")
             self.assertEqual((row["after_sent"], row["after_jev_calls"]), ("high", 1), row)
         self.assertIn("cloud over budget", proof["slow_status"])  # humanized; raw code stays in --json / receipts
         self.assertIn("deadline: 0.4 seconds", proof["slow_status"])

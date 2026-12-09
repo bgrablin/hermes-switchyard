@@ -875,7 +875,12 @@ def _tool_exposure_report(requested_toolsets: Any = None, *, seams: SimpleNamesp
             tool["callable"] = name in catalog
             if tool["registered"] is True and tool["callable"] is False:
                 tool["reason"] = _exposure_failure_reason(seams, entry, selection, name)
-                if name == "jev_computer_use" and _computer_use_opted_out():
+                if (
+                    name == "jev_computer_use"
+                    and tool["reason"] == "availability_check_failed"
+                    and _computer_use_opted_out()
+                    and sys.platform in {"win32", "darwin", "linux"}
+                ):
                     tool["reason"] = "opt_in_disabled"
     return report
 
@@ -1113,7 +1118,7 @@ def _cli_handler(args):
         print(
             "Toolset composition: full surface needs "
             + " + ".join(composition["required_for_full_surface"])
-            + "; jev_computer_use alone needs computer_use."
+            + "; jev_computer_use also requires computer_use_enabled: true."
         )
         print(composition["plugin_doctor"])
         if status != "credential_required" and credential_missing:

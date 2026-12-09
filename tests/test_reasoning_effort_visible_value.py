@@ -350,25 +350,23 @@ class ReceiptModeAndPlainLanguageTests(unittest.TestCase):
         self.assertIn("Saved in plugin settings", reply)
         self.assertEqual(controller.receipt_mode, "always")
 
-    def test_receipt_command_help_and_confirmations_include_route_only_turns(self):
+    def test_receipt_command_help_and_confirmations_note_no_reply_append(self):
         controller, _, _ = make()
         for command in ("", "effort receipt", "effort receipt invalid"):
             with self.subTest(command=command):
-                self.assertIn("receipt auto    show decisions and route-side not-adapted receipts",
-                              controller.handle_command(command))
+                self.assertIn(
+                    "receipt auto    save receipt preference (no reply lines appended; use status/summary)",
+                    controller.handle_command(command),
+                )
         with patch("hermes_switchyard.reasoning_effort_adapter.persist_plugin_receipt_mode", return_value=True):
             for mode in ("auto", "always", "work", "on", "changes"):
                 with self.subTest(mode=mode):
                     reply = controller.handle_command("effort receipt " + mode)
-                    self.assertIn("every request passed through", reply)
-                    self.assertIn("host sent no effort", reply)
-                    self.assertIn("level cannot be adapted on the route", reply)
-                    self.assertIn("'not adapted' line with 'no Jev call'", reply)
-                    self.assertNotIn("No line when the host", reply)
-                    if mode == "always":
-                        self.assertIn("Unsupported routes remain quiet", reply)
-                        self.assertIn("pinned", reply)
-            self.assertNotIn("not adapted", controller.handle_command("effort receipt off"))
+                    self.assertIn("does not append receipt lines", reply)
+                    self.assertIn("/switchyard effort status", reply)
+                    self.assertIn("/switchyard effort summary", reply)
+                    self.assertNotIn("ends with one line", reply)
+            self.assertNotIn("does not append", controller.handle_command("effort receipt off"))
 
     def test_status_leading_line_is_plain_language(self):
         controller, _, _ = make()

@@ -2416,9 +2416,9 @@ class ReasoningEffortController:
             "  summary         show the session summary: turns, lowered/kept/raised, cloud, tokens\n"
             "  pin             send your selected /reasoning level unchanged\n"
             "  auto            let Switchyard lower effort for routine steps (" + auto_limit + ")\n"
-            "  receipt auto    show decisions and route-side not-adapted receipts (default)\n"
-            "  receipt always  also when pinned / pass-through with a known wire level\n"
-            "  receipt off     show no receipt line\n"
+            "  receipt auto    save receipt preference (no reply lines appended; use status/summary)\n"
+            "  receipt always  save receipt preference (no reply lines appended; use status/summary)\n"
+            "  receipt off     save receipt preference off\n"
             "  (legacy: receipt work|on → auto)"
         )
         try:
@@ -2443,22 +2443,14 @@ class ReasoningEffortController:
                 )
                 if mode == "off":
                     return "Reasoning receipt: off." + persist_note
-                route_note = (
-                    " A foreground turn where every request passed through because the host "
-                    "sent no effort or the level cannot be adapted on the route gets one "
-                    "'not adapted' line with 'no Jev call'."
+                no_append_note = (
+                    " Saved for compatibility; Switchyard does not append receipt lines to assistant "
+                    "replies (transform_llm_output is not registered). Use /switchyard effort status "
+                    "or /switchyard effort summary to view session decisions."
                 )
                 if mode == "always":
-                    return (
-                        "Reasoning receipt: always." + route_note + " Also shows the last sent level when "
-                        "pinned or other pass-through with a known wire level (for example "
-                        "'Reasoning: high · pinned'). Unsupported routes remain quiet." + persist_note
-                    )
-                return (
-                    "Reasoning receipt: auto. A reply where Switchyard changed effort or "
-                    "made/reused a decision ends with one line, for example "
-                    "'Reasoning: high→low · 180 ms'." + route_note + legacy_note + persist_note
-                )
+                    return "Reasoning receipt: always." + no_append_note + persist_note
+                return "Reasoning receipt: auto." + no_append_note + legacy_note + persist_note
             if len(parts) > 2 or action not in {"status", "summary", "pin", "auto"}:
                 return usage
             if action == "status":

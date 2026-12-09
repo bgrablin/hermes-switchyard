@@ -12,9 +12,10 @@ metadata:
 
 # Hermes Switchyard Operations
 
-Switchyard adds automatic skill loading and adaptive reasoning effort to Hermes,
-plus explicit Jev decision tools. Use this guide to operate those features, not
-to grant execution, data-sharing, model-switching, or spending authority.
+Switchyard provides explicit Jev decision tools by default, plus opt-in automatic
+skill loading, adaptive reasoning effort, and computer use. Use this guide to
+operate those features, not to grant execution, data-sharing, model-switching, or
+spending authority.
 
 ## When to use
 
@@ -33,16 +34,18 @@ discovery/import/registration, not tool availability in a particular session.
 ```python
 terminal(command="hermes switchyard status --json")
 terminal(command="hermes switchyard status --check")
-terminal(command="hermes switchyard status --toolsets computer_use,hermes_switchyard --json")
+terminal(command="hermes switchyard status --toolsets hermes_switchyard --json")
 terminal(command="hermes switchyard guide")
 ```
 
 Compare `plugin_version`, `plugin_loaded`, `effective_provider`, credential-presence
 booleans, and `tool_exposure`. If another installed plugin claims `hermes switchyard`,
 use the secondary alias `hermes hermes-switchyard <subcommand>` (available in `0.6.1+`).
-The decision tools require `hermes_switchyard`;
-`jev_computer_use` requires `computer_use`. A registered tool can still be hidden
-by session toolset selection or disabled toolsets. Do not silently change them.
+All seven Switchyard tools live on the `hermes_switchyard` toolset; `jev_computer_use`
+also requires `computer_use_enabled: true` (and a fresh session), otherwise it reports
+`opt_in_disabled` while the six decision tools stay `ready`. A registered tool can
+still be hidden by session toolset selection or disabled toolsets. Do not silently
+change them.
 These commands make no Jev request. `status --browser` is different: it launches
 a diagnostic browser, so do not add it to a read-only check without that scope.
 
@@ -58,10 +61,11 @@ Treat exit code 1 as "read the JSON", not as an error to retry.
 
 | Surface | Default and boundary |
 | --- | --- |
-| Automatic skill routing | Enabled, `hosted_sanitized`, `load`. On eligible turns, may load one exact identifier through Hermes' normal loader. Explicit skill instructions, mandatory-skill conflicts, abstention, and loader rejection prevent an inappropriate load. |
-| Adaptive effort | Enabled, `auto`, when the host exposes the required request middleware. May lower the host-requested effort; it does not select another model/provider. |
-| Decision and computer tools | Run only when called. A selection or route recommendation does not apply itself. Computer-use calls can perform actions. |
-| Extra screening, approval, compaction, and cache features | Opt-in; do not assume they are active because their code is installed. |
+| Explicit decision tools | Callable when `hermes_switchyard` is selected. Run only when called; a selection or route recommendation does not apply itself. |
+| Automatic skill routing | **Opt-in (default off).** When `automatic_skill_recommendation: true`, uses `hosted_sanitized` + `load` (adds pre-LLM latency on non-light turns). Explicit skill instructions, mandatory-skill conflicts, abstention, and loader rejection prevent an inappropriate load. Note: `status --json` reflects the configured `routing_mode` / `hosted_construction_allowed` values once opted in. |
+| Adaptive effort | **Opt-in (default off).** When `adaptive_reasoning_effort: true` (Hermes 0.21.4+), starts in `auto` with one decision per turn (`adaptive_reasoning_effort_step_adaptation` is also off by default). Changing effort can invalidate warm provider prompt caches; never selects another model/provider. |
+| Computer use (`jev_computer_use`) | **Opt-in (default off).** Hidden with no system-prompt text until `computer_use_enabled: true` (fresh session). Lives under `hermes_switchyard` and can perform GUI/browser actions when called. |
+| Extra screening, approval, compaction, and cache features | Opt-in (default off); do not assume they are active because their code is installed. |
 
 Automatic routing does not rewrite the cached system prompt or replace mandatory
 skills. By default, some light turns, such as a thank-you or a greeting-only
@@ -95,23 +99,26 @@ acceptance. To resume adaptation, use `/switchyard effort auto`.
 | `/switchyard effort summary` | In-memory session counters, with no Jev request. |
 | `/switchyard effort pin` | Session-only pin, including before the first message. |
 | `/switchyard effort auto` | Session-only auto mode using the current level as cap. |
-| `/switchyard effort receipt auto` | Show decision/route-side receipts; the default. **Saves a persistent plugin setting.** |
-| `/switchyard effort receipt always` | Also show pinned/pass-through receipts when a sent level is known; persistent. |
-| `/switchyard effort receipt off` | Hide the line; persistent, and not a privacy opt-out. |
+| `/switchyard effort receipt auto` | Saves `auto` for compatibility; Switchyard does **not** append receipt lines to replies (`transform_llm_output` is not registered). Use `status` or `summary` instead. |
+| `/switchyard effort receipt always` | Saves `always` for compatibility; no reply line is appended. |
+| `/switchyard effort receipt off` | Saves `off` persistently; not a privacy opt-out. |
 
 These are slash commands, not `hermes switchyard effort` CLI subcommands. Type the
 full command; do not promise nested argument autocomplete. Read native `/status`
 for the session's model/provider and `/reasoning` for its chosen level. The TUI
 status chip is not proof of the level Switchyard sent.
 
-`Reasoning: high→low` reports an adjustment. `local decision` means no Jev call;
-`shape only` means metadata, not message text, went to Jev. `not adapted` means
-pass-through, not a successful downgrade. On some routes, Switchyard maps a level
-that the route rejects to one it accepts, for example `minimal` to `low`. This
-keeps the request valid. It is not an adaptive raise. If the host already supplied
-`low`, do not blame Switchyard without a cap-to-sent receipt. Missing evidence
-stays unknown. Token savings are estimates from measured baselines, not
-guaranteed savings or evidence of equal answer quality.
+Switchyard does not append `Reasoning: ...` lines to assistant replies (legacy
+persisted receipt lines from older sessions are still stripped before replay to
+the model). Inspect `/switchyard effort status`, `/switchyard effort summary`,
+or `hermes switchyard stats` for actual sent levels and reasons (`local decision`
+means no Jev call; `shape only` means metadata, not message text, went to Jev;
+`not adapted` means pass-through, not a successful downgrade). On some routes,
+Switchyard maps a level that the route rejects to one it accepts, for example
+`minimal` to `low`. This keeps the request valid. It is not an adaptive raise. If
+the host already supplied `low`, do not blame Switchyard without a cap-to-sent
+record. Missing evidence stays unknown. Token savings are estimates from measured
+baselines, not guaranteed savings or evidence of equal answer quality.
 
 On timeout, invalid output, missing acknowledgment, an excluded model, or an
 unsupported route, effort stays at the host-requested value. By default,
@@ -288,13 +295,17 @@ All of these settings default **off** and need deliberate enablement:
 
 | Setting | Limit |
 | --- | --- |
+| `adaptive_reasoning_effort` | Opt-in; registers `llm_request` middleware and can invalidate warm provider prompt caches when effort changes across turns. |
+| `adaptive_reasoning_effort_step_adaptation` | Opt-in; adds mid-turn Jev checks and effort shifts that can invalidate warm caches. Leave off for one decision per turn. |
+| `automatic_skill_recommendation` | Opt-in; adds blocking pre-LLM Jev latency before first token on non-light turns. |
+| `computer_use_enabled` | Opt-in; exposes `jev_computer_use` under `hermes_switchyard` and adds a system-prompt section (requires a fresh session). |
 | `retrieved_screen_enabled` | Bounded instruction/role-spoof indicators; search is shadow-only by default. Not a trust verdict or full injection defense. |
-| `consequential_tool_gate` / `smart_approval_provider` | Separate opt-ins; neither replaces native authorization. Failed host hooks can be ignored by Hermes. |
-| `repeated_output_compaction` | Consecutive duplicate lines in eligible successful terminal output only. Recognized full-output/verbatim requests preserve output. Leave off for byte-exact evidence. |
-| `cross_tool_stuck_detection` | Bounded advisory check across tool failures; may send redacted error excerpts to Jev. Does not force retries or block tools. |
+| `consequential_tool_gate` / `smart_approval_provider` | Separate opt-ins; neither replaces native authorization. `smart_approval_provider` adds blocking OpenRouter calls. Failed host hooks can be ignored by Hermes. |
+| `repeated_output_compaction` | Consecutive duplicate lines in eligible successful terminal output only (Hermes v1.0+ also compacts repetitive output natively). Leave off for byte-exact evidence. |
+| `cross_tool_stuck_detection` | Bounded advisory check across tool failures; adds up to a 0.8 s blocking Jev call with redacted error excerpts when triggered. Does not force retries or block tools. |
 | `browser_plan_cache` | Memory-only reuse of matching public link decisions; fresh action checks remain. Never caches DONE or certifies success. |
-| `evidence_finder_enabled` | Source-prefetch pilot for a simple request that names one or more files; needs an approved root. Not a callable search tool. An uncertain lookup returns the whole request to normal tools. |
-| `defer_switchyard_tool_schemas` | Experimental reduction of decision-tool schemas; does not turn off automatic features. |
+| `evidence_finder_enabled` | Source-prefetch pilot for a simple request that names one or more files; needs an approved root. Adds pre-LLM latency on matching requests. Not a callable search tool. |
+| `defer_switchyard_tool_schemas` | Experimental; registers `llm_request` middleware and toggling schemas mid-session can invalidate prompt caches. |
 | `automatic_skill_record_skill_view` | Experimental repeat-view dedup recording for pre-loaded skills (`already_loaded` / `unchanged` stub). Stays off because Hermes keeps that record across retried or undone turns. |
 
 Local review commands are explicit, not auto-install or approval actions:

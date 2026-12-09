@@ -2,7 +2,7 @@
 
 **In short:** in a historical pre-0.5.5 source-install check against a clean, disposable Hermes profile, installing, enabling, and checking Switchyard took about **9 seconds** of measured time, with no key and no billed calls. Catalog installs, typing in a key, and getting a first live answer were not timed. So "working in under two minutes" is plausible, but not proven end to end. The details follow.
 
-This historical baseline used a clean, disposable Hermes home and the pinned Python 3.11 Hermes CLI. The source was the public GitHub repository at pre-v0.5.5 commit [`fffcf03`](https://github.com/bgrablin/hermes-switchyard/commit/fffcf03f03bcb9ab3b8bb512907b472c59831019), whose manifest version was `0.5.4` (later releases moved to catalog-first installation and added a seventh default hook registration in `0.6.1`). The installer completed its normal security scan without `--force`. No provider key was added and no billed request was made. The recorded times include process startup.
+This historical baseline used a clean, disposable Hermes home and the pinned Python 3.11 Hermes CLI. The source was the public GitHub repository at pre-v0.5.5 commit [`fffcf03`](https://github.com/bgrablin/hermes-switchyard/commit/fffcf03f03bcb9ab3b8bb512907b472c59831019), whose manifest version was `0.5.4` (later releases moved to catalog-first installation and made background hooks opt-in, so a clean default install registers zero hooks). The installer completed its normal security scan without `--force`. No provider key was added and no billed request was made. The recorded times include process startup.
 
 | Step | Time | Type | Result |
 | --- | ---: | --- | --- |

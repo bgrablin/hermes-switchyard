@@ -554,8 +554,9 @@ class StatusCommandTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("Hermes Switchyard: ready", output)
         for name in TOOL_TOOLSETS:
-            reason = "opt_in_disabled" if name == "jev_computer_use" else "toolset_not_selected"
-            self.assertRegex(output, rf"{name}: registered but NOT in the session's callable catalog \({reason}\)")
+            self.assertRegex(
+                output, rf"{name}: registered but NOT in the session's callable catalog \(toolset_not_selected\)"
+            )
         self.assertIn("computer_use_enabled", output)
         self.assertIn(PLUGIN_TOOLSET, output)
 
@@ -917,7 +918,6 @@ class RealHermesExposureTests(unittest.TestCase):
     def test_explicit_toolset_pins_match_hermes_own_catalog(self):
         pins = (
             "terminal",
-            COMPUTER_USE_TOOLSET,
             PLUGIN_TOOLSET,
             f"{COMPUTER_USE_TOOLSET},terminal",
             f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}",
@@ -1015,7 +1015,7 @@ class RealHermesExposureTests(unittest.TestCase):
 
 
     def test_a_globally_disabled_toolset_is_not_reported_callable_even_when_pinned(self):
-        pin = f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}"
+        pin = f"terminal,{PLUGIN_TOOLSET}"
         extra = f"agent:\n  disabled_toolsets: [{PLUGIN_TOOLSET}]\n"
         outcome = self.run_hermes(pin=pin, catalog_pins=(pin,), credential=True, extra_config=extra)
         self.assertEqual(outcome.disabled, [PLUGIN_TOOLSET], "Hermes did not read the configured suppression list")
