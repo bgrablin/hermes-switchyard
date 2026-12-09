@@ -119,7 +119,7 @@ class PluginManifestSchemaTests(unittest.TestCase):
         )
         self.assertEqual(
             schema["automatic_skill_hosted_detail"]["choices"],
-            ["names", "descriptions", "excerpt"],
+            ["names", "descriptions", "excerpt", "compact_descriptions"],
         )
         self.assertEqual(
             set(schema["adaptive_reasoning_effort_mode"]["choices"]),

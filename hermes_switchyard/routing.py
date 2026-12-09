@@ -41,7 +41,7 @@ _MODEL_REQUIREMENT_KEYS = frozenset({
 })
 
 _CHOICE_MAX_OPTIONS = 255  # Jev's per-Choice contract; large catalogs are reduced hierarchically.
-_SKILL_PARTITION_SIZE = 200  # Leave room for an explicit no-match option.
+_SKILL_PARTITION_SIZE = _CHOICE_MAX_OPTIONS - 1  # 254 skills plus the explicit no-match option.
 _PARTITION_CRITERIA_BYTES = 72_000
 _SKILL_NONE = "__jev_none_of_these__"
 _MULTI_SKILL_PREFIX = "skill_"

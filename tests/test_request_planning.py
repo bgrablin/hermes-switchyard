@@ -74,7 +74,7 @@ def transport(payload):
 class RequestPlanningTests(unittest.TestCase):
     def test_chunk_plans_match_complete_serialization(self):
         rng = random.Random(73108)
-        for count in (1, 25, 199, 200, 201, 255, 256, 600, 2201):
+        for count in (1, 25, 199, 200, 201, 253, 254, 255, 256, 600, 2201):
             candidates = [{"name": f'skill-{i}-"é😀', "description": rng.choice([
                 "", "line\nback\\slash\t", "日本語" * 12, "x" * 700,
             ]), "extra": {"values": [i, None, True]}} for i in range(count)]
@@ -157,6 +157,14 @@ class RequestPlanningTests(unittest.TestCase):
             for planner in (routing._skill_chunks, routing._multi_skill_batches):
                 with self.subTest(bad=bad["name"], planner=planner.__name__), self.assertRaises(ValueError):
                     planner([{"name": "good"}, bad], task="task")
+
+    def test_partition_holds_254_skills_plus_the_none_option(self):
+        self.assertEqual(routing._SKILL_PARTITION_SIZE + 1, routing._CHOICE_MAX_OPTIONS)
+        for count, sizes in ((254, [254]), (255, [254, 1])):
+            chunks = routing._skill_chunks([{"name": f"s{i}"} for i in range(count)], task="task")
+            self.assertEqual([len(chunk) for chunk in chunks], sizes)
+            _, questions = routing._skill_request_parts(chunks[0], task="task", total_count=count, partition=0, include_needs_skill=True)
+            self.assertEqual(len(questions["skill_chunk_0"]["criteria"]), min(count, 254) + 1)
 
     def test_duplicate_and_reserved_candidates_still_rejected(self):
         for candidates in ([{"name": "same"}, {"name": "same"}], [{"name": routing._SKILL_NONE}]):

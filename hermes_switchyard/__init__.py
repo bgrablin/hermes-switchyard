@@ -1784,7 +1784,7 @@ def register(ctx):
         mandatory_skills=discover_mandatory_skills(
             ctx_get_config(ctx, "automatic_skill_mandatory_skills", default=[])
         ),
-        honor_no_skill_gate=setting_bool("automatic_skill_honor_no_skill_gate", False),
+        honor_no_skill_gate=setting_bool("automatic_skill_honor_no_skill_gate", True),
         light_turn_bypass=setting_bool("automatic_skill_light_turn_bypass", True),
         early_light_bypass_before_discover=setting_bool(
             "automatic_skill_early_light_bypass_before_discover", True
@@ -1815,6 +1815,19 @@ def register(ctx):
                 ctx.register_hook("post_tool_call", skill_view_observer)
             except Exception:  # noqa: BLE001 -- observation is optional
                 pass
+        # Load mode only: tell the model a pre-loaded SKILL.md needs no skill_view.
+        if (
+            ctx_get_config(ctx, "automatic_skill_consumer_mode", default=DEFAULT_CONSUMER_MODE) == "load"
+            and hasattr(ctx, "register_system_prompt_section")
+        ):
+            from .automatic import PRELOADED_SKILLS_PROMPT, PRELOADED_SKILLS_PROMPT_SECTION
+
+            ctx.register_system_prompt_section(
+                PRELOADED_SKILLS_PROMPT_SECTION,
+                PRELOADED_SKILLS_PROMPT,
+                position="after_memory",
+                max_chars=len(PRELOADED_SKILLS_PROMPT),
+            )
 
 
     # Hermes 0.19 has no model-selection apply seam. Register a safe no-op (or

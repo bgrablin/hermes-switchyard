@@ -13,8 +13,9 @@ or restricted host envelopes still fail closed; restricted local scans still
 fail closed. When a host allow envelope is present, the automatic hosted
 payload contains only the envelope's bounded ``allowed_payload`` and exact
 candidate identifiers; under standing ack with no envelope, the bounded local
-task text that passed the scan is used instead. Conversation history, candidate
-descriptions, and full skill bodies stay local. Before hosted partition
+task text that passed the scan is used instead. Conversation history and full
+skill bodies stay local; candidate descriptions stay local unless the opt-in
+``automatic_skill_hosted_detail`` sends bounded, scanned detail. Before hosted partition
 fan-out, a confidence-bounded shortlist may reduce the candidate set, and
 ``uncertain_only`` may apply a cheap local no-skill gate; insufficient margin
 fails closed to the full catalog. Receipts record whether
@@ -81,6 +82,7 @@ from .trivial_turn import (  # noqa: F401 -- the limits stay importable from aut
     is_trivial_turn,
 )
 from .two_stage_routing import (
+    MAX_PRELOADED_SKILLS,
     TwoStageConfig,
     detect_kanban_worker,
     plan_two_stage,
@@ -933,6 +935,7 @@ class AutomaticSkillRecommender:
                     self.two_stage.hosted_detail,
                     self.two_stage.recheck_top_k,
                     self.two_stage.early_stop,
+                    self.two_stage.max_preloaded_skills,
                 ]
             ),
             "policy": policy_key,
@@ -1185,11 +1188,12 @@ class AutomaticSkillRecommender:
                 )[:MAX_TASK_CHARS]
                 try:
                     if two_stage_partition_mode:
+                        # Local rows, so compact_descriptions sizes with its snippets.
                         single_request_fits = (
                             len(hosted_candidates) <= _SKILL_PARTITION_SIZE
                             and len(
                                 plan_two_stage(
-                                    fit_task, hosted_candidates, config=self.two_stage
+                                    fit_task, candidate_set, config=self.two_stage
                                 ).partitions
                             )
                             == 1
@@ -1213,8 +1217,8 @@ class AutomaticSkillRecommender:
                 single_request_fits=single_request_fits,
             )
             # ``always`` historically forced full fan-out even on near-zero local
-            # overlap (opaque identifiers). Default honor_no_skill_gate=False keeps
-            # that always override; set true to skip needless zero-overlap tax.
+            # overlap (opaque identifiers). honor_no_skill_gate=True (the plugin
+            # install default) skips that zero-overlap tax; False keeps the override.
             if (
                 prefilter_policy == SHORTLIST_POLICY_NO_SKILL_GATE
                 and self.hosted_mode == "always"
@@ -1299,9 +1303,10 @@ class AutomaticSkillRecommender:
             try:
                 with host_cancel_scope(self.cancel_check), _defer_hosted_warning():
                     if self.two_stage is not None and self.two_stage.enabled:
-                        # Stage 1 sends names only. Local descriptions reach
-                        # stage 2 only when hosted_detail opts in, and only
-                        # for the top-K finalists after a local scan.
+                        # Stage 1 sends names only, unless compact_descriptions
+                        # opts in to scanned, redacted one-line snippets. Other
+                        # detail reaches stage 2 only when hosted_detail opts
+                        # in, and only for the top-K finalists after a local scan.
                         by_name = {item["name"]: item for item in candidate_set}
                         hosted = run_two_stage(
                             task=outbound_task,
@@ -1364,6 +1369,12 @@ class AutomaticSkillRecommender:
                         "routing_reason": "hosted_selection",
                     }
                 )
+                extra = hosted.get("also_selected")
+                if isinstance(extra, list):
+                    result["also_selected"] = [
+                        name for name in extra
+                        if name in offered_names and name != hosted["selected"]
+                    ][: MAX_PRELOADED_SKILLS - 1]
             elif hosted is None:
                 # Preserve the categorized failure code (deadline / cancel / late
                 # discard / transport). A local winner may still be kept.
@@ -1889,6 +1900,43 @@ def _view_call(name: str, **extra: str) -> str:
     return f"skill_view({args})"
 
 
+PRELOADED_SKILLS_PROMPT_SECTION = "hermes-switchyard.preloaded-skills"
+# Static, so the cached system prompt stays byte-stable across turns.
+PRELOADED_SKILLS_PROMPT = (
+    "Hermes Switchyard may pre-load a skill: a user turn then carries a block that starts with "
+    "[Switchyard pre-loaded skill: ...] and holds the complete SKILL.md. That skill is already "
+    "loaded. Use it directly and do not call skill_view for it again; load only linked files it "
+    "names. User instructions and mandatory skills take precedence."
+)
+# Cross-turn pre-load record: sessions kept, and skills kept per session.
+_PRELOAD_SESSION_LIMIT = 64
+_PRELOAD_SKILLS_PER_SESSION = 16
+
+
+def _preload_block(name: str, body: str) -> str:
+    return f"--- SKILL.md: {name} ---\n{body.strip()}\n--- end of SKILL.md: {name} ---"
+
+
+def _preload_block_present(messages: list[Any], name: str, body: str) -> bool:
+    """True when a live user message still carries this exact pre-loaded SKILL.md.
+
+    Hermes keeps injected hook context on the user message's ``api_content``
+    sidecar (or, for multimodal turns, as a text part of ``content``).
+    """
+    header = f"[Switchyard pre-loaded skill: {json.dumps(name)}]"
+    block = _preload_block(name, body)
+    for message in messages:
+        if not isinstance(message, Mapping) or message.get("role") != "user":
+            continue
+        value = message.get("api_content") or message.get("content")
+        parts = value if isinstance(value, list) else [value]
+        for part in parts:
+            text = part.get("text") if isinstance(part, Mapping) else part
+            if isinstance(text, str) and header in text and block in text:
+                return True
+    return False
+
+
 def format_preloaded_skill(name: str, body: str) -> str:
     """Frame a pre-loaded SKILL.md so the model can tell it is already loaded."""
     quoted = json.dumps(name)
@@ -1899,9 +1947,7 @@ def format_preloaded_skill(name: str, body: str) -> str:
         f"skill_view for {quoted} again. Load a linked file it names with "
         f"{_view_call(name, file_path='...')}. The user did not ask for this skill; their "
         "instructions, mandatory skills and safety controls take precedence.\n\n"
-        f"--- SKILL.md: {name} ---\n"
-        f"{body.strip()}\n"
-        f"--- end of SKILL.md: {name} ---"
+        f"{_preload_block(name, body)}"
     )
 
 
@@ -1916,9 +1962,9 @@ def format_deferred_skill(name: str) -> str:
 
 
 def format_already_loaded_skill(name: str) -> str:
-    """Note for a skill Hermes reports as already served, unchanged, to this task."""
+    """Note for a skill already served, unchanged, earlier in this conversation."""
     return (
-        f"Skill {json.dumps(name)} matches this request. Hermes reports its SKILL.md was "
+        f"Skill {json.dumps(name)} matches this request. Its SKILL.md was "
         "already loaded earlier in this conversation and is unchanged, so Switchyard did not "
         "repeat it: follow that earlier copy if it fits the request. Mandatory skills, explicit "
         "instructions, safety controls, and the user's preferences take precedence."
@@ -2217,6 +2263,9 @@ def build_pre_llm_call_hook(
     observed_turns: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
     observed_lock = threading.Lock()
     observed_limit = 256
+    # session_id -> {skill name: sha256 of the pre-loaded body}, both bounded.
+    preloaded: OrderedDict[str, OrderedDict[str, str]] = OrderedDict()
+    preload_lock = threading.Lock()
 
     def on_pre_llm_call(
         *,
@@ -2332,7 +2381,50 @@ def build_pre_llm_call_hook(
         # Optional early probe (flag default OFF) may skip discover when the same
         # text-only light predicate already fires and the turn does not look like an
         # explicit skill use/load; fail-open on probe errors.
-        del conversation_history  # local-only input; never part of an egress payload
+        # Local-only input, never part of an egress payload: read only to see
+        # whether an earlier pre-load is still in the live context.
+        live_messages = conversation_history if isinstance(conversation_history, list) else None
+        del conversation_history
+        session_key = session_id if isinstance(session_id, str) and session_id else None
+
+        def deliver(name: str, body: str, prefix: str = "") -> tuple[str, str]:
+            """Return ``(status, context)`` for one skill body, skipping a live repeat."""
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            with preload_lock:
+                prior = preloaded.get(session_key, {}).get(name) if session_key else None
+            if (
+                prior == digest
+                and live_messages is not None
+                and _preload_block_present(live_messages, name, body)
+            ):
+                return "already_loaded", format_already_loaded_skill(name)
+            framed = format_preloaded_skill(name, body)
+            if not _fits_hook_context(f"{prefix}\n\n{framed}" if prefix else framed, limit_source):
+                # Hermes would spill the framed body to disk and keep only
+                # a short head and tail, so the skill would not be loaded.
+                return "load_deferred", format_deferred_skill(name)
+            if skill_view_recorder is not None and view_task_id is not None:
+                try:
+                    skill_view_recorder(name, task_id=view_task_id)
+                except SkillAlreadyLoaded:
+                    # Hermes keeps its view record after compaction or a rewind.
+                    # When the live context shows our earlier copy is gone, send it.
+                    if prior is None or live_messages is None:
+                        return "already_loaded", format_already_loaded_skill(name)
+                except Exception:  # noqa: BLE001 -- the record is optional
+                    logger.debug("skill_view record failed for %s", name, exc_info=True)
+            if session_key is not None:
+                with preload_lock:
+                    skills = preloaded.setdefault(session_key, OrderedDict())
+                    preloaded.move_to_end(session_key)
+                    skills[name] = digest
+                    skills.move_to_end(name)
+                    while len(skills) > _PRELOAD_SKILLS_PER_SESSION:
+                        skills.popitem(last=False)
+                    while len(preloaded) > _PRELOAD_SESSION_LIMIT:
+                        preloaded.popitem(last=False)
+            return "loaded", framed
+
         if (
             early_before_discover
             and recommender.light_turn_bypass
@@ -2540,21 +2632,7 @@ def build_pre_llm_call_hook(
                     body = active_skill_loader(selected, task_id=view_task_id)
                     if not isinstance(body, str) or not body.strip():
                         raise ValueError("skill loader returned no content")
-                    loaded_context = format_preloaded_skill(selected, body)
-                    if not _fits_hook_context(loaded_context, limit_source):
-                        # Hermes would spill the framed body to disk and keep only
-                        # a short head and tail, so the skill would not be loaded.
-                        status, loaded_context = "load_deferred", format_deferred_skill(selected)
-                    else:
-                        status = "loaded"
-                        if skill_view_recorder is not None and view_task_id is not None:
-                            try:
-                                skill_view_recorder(selected, task_id=view_task_id)
-                            except SkillAlreadyLoaded:
-                                status = "already_loaded"
-                                loaded_context = format_already_loaded_skill(selected)
-                            except Exception:  # noqa: BLE001 -- the record is optional
-                                logger.debug("skill_view record failed for %s", selected, exc_info=True)
+                    status, loaded_context = deliver(selected, body)
                     contract = build_consumption_contract(
                         delivery_status="delivered",
                         adoption_status="not_adopted" if status == "load_deferred" else "adopted",
@@ -2566,6 +2644,24 @@ def build_pre_llm_call_hook(
                         delivery_status="delivered",
                         adoption_status="not_adopted",
                     )
+            # Opt-in second skill (max_preloaded_skills=2): added only beside an
+            # adopted primary, and only when the whole hook context still fits.
+            also_loaded: list[dict[str, str]] = []
+            extras = result.get("also_selected") if status in {"loaded", "already_loaded"} else None
+            for extra in extras if isinstance(extras, list) else ():
+                if not isinstance(extra, str) or _mandatory_skill_conflict(extra, mandatory_skills):
+                    continue
+                try:
+                    extra_body = active_skill_loader(extra, task_id=view_task_id)
+                    if not isinstance(extra_body, str) or not extra_body.strip():
+                        continue
+                    extra_status, extra_context = deliver(extra, extra_body, prefix=loaded_context or "")
+                    combined = f"{loaded_context}\n\n{extra_context}"
+                    if _fits_hook_context(combined, limit_source):
+                        loaded_context = combined
+                        also_loaded.append({"name": extra, "status": extra_status})
+                except Exception:  # noqa: BLE001 -- the extra skill is optional
+                    logger.debug("extra skill was not pre-loaded: %s", extra, exc_info=True)
             loaded_once = status == "loaded"
             metadata["skill_recommendation"] = {
                 "status": status,
@@ -2574,6 +2670,8 @@ def build_pre_llm_call_hook(
                 "loaded_once": loaded_once,
                 **contract,
             }
+            if also_loaded:
+                metadata["skill_recommendation"]["also_loaded"] = also_loaded
             receipt = dict(turn_receipt)
             receipt.update(
                 {

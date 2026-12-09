@@ -141,7 +141,7 @@ class PrefilterSingleRequestAndFloorTests(HermesHomeTestCase):
         self.assertEqual(rec.last_receipt["excluded_count"], 0)
         self.assertNotIn("offered_names", rec.last_receipt)
 
-    def test_255_names_fits_single_request_while_201_descriptions_shortlists(self):
+    def test_255_names_fits_single_request_while_255_descriptions_shortlists(self):
         names_catalog = _catalog(
             255,
             extras={200: {"name": "docker-management", "description": "Manage Docker containers."}},
@@ -152,7 +152,7 @@ class PrefilterSingleRequestAndFloorTests(HermesHomeTestCase):
         self.assertIsNone(subset_255)
 
         desc_catalog = _catalog(
-            201,
+            255,
             extras={150: {"name": "docker-management", "description": "Manage Docker containers."}},
         )
         payloads, transport = _make_transport(choice_name="docker-management", confidence=0.96, needs_skill=0.96)
@@ -171,7 +171,7 @@ class PrefilterSingleRequestAndFloorTests(HermesHomeTestCase):
         self.assertEqual(result["shortlist_policy"], SHORTLIST_POLICY_PREFILTER)
         assert rec.last_receipt is not None
         self.assertEqual(rec.last_receipt["offered_count"], DEFAULT_PREFILTER_MIN_SHORTLIST_SIZE)
-        self.assertEqual(rec.last_receipt["excluded_count"], 201 - DEFAULT_PREFILTER_MIN_SHORTLIST_SIZE)
+        self.assertEqual(rec.last_receipt["excluded_count"], 255 - DEFAULT_PREFILTER_MIN_SHORTLIST_SIZE)
         self.assertEqual(len(rec.last_receipt["offered_names"]), DEFAULT_PREFILTER_MIN_SHORTLIST_SIZE)
         self.assertIn("docker-management", rec.last_receipt["offered_names"])
         self.assertTrue(payloads)
