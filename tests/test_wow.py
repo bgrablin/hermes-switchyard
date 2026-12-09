@@ -339,7 +339,8 @@ class WowCommandTests(unittest.TestCase):
                                                         "first_recorded_at": "2026-09-22T17:00:00Z",
                                                         "last_recorded_at": "2026-09-29T17:00:00Z",
                                                         "truncated": False},
-                                             "projection": {"state": "unavailable"}})
+                                             "projection": {"state": "unavailable"},
+                                             "tools": {"state": "unavailable"}})
         self.assert_metric_pairs(report, {
             "observed_turns": (2, 2), "skills_selected": (1, 2), "skills_loaded": (1, 2),
             "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
@@ -453,6 +454,10 @@ class WowCommandTests(unittest.TestCase):
                 "uncosted_effort_jev_calls_status": "observed",
                 "effort_jev_cost": 0.0,
                 "costed_effort_jev_calls": 0,
+                "explicit_tool_jev_cost": None,
+                "costed_explicit_tool_calls": None,
+                "uncosted_explicit_tool_calls": None,
+                "uncosted_explicit_tool_calls_status": "unknown",
                 "scope": "automatic_skill_routing_receipts",
                 "unit": "provider_reported",
             },
@@ -534,6 +539,10 @@ class WowCommandTests(unittest.TestCase):
                 "uncosted_effort_jev_calls_status": "observed",
                 "effort_jev_cost": None,
                 "costed_effort_jev_calls": 0,
+                "explicit_tool_jev_cost": None,
+                "costed_explicit_tool_calls": None,
+                "uncosted_explicit_tool_calls": None,
+                "uncosted_explicit_tool_calls_status": "unknown",
                 "scope": "automatic_skill_routing_receipts",
                 "unit": "provider_reported",
             },
@@ -881,10 +890,44 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["projection_hits"], {"count": 1, "n": 2, "status": "observed"})
         self.assertEqual(report["metrics"]["projection_omitted_bytes"], {"count": 4200, "n": 2, "status": "observed"})
         text = wow.format_text(report)
-        self.assertIn("Sources: routing available; effort available; projection available", text)
+        self.assertIn("Sources: routing available; effort available; projection available; tools unavailable", text)
         self.assertIn("Staged skill hits: 2 (n=3, 7d, observed)", text)
         self.assertIn("Field projection hits: 1 (n=2, 7d, observed)", text)
         self.assertIn("Field projection bytes omitted: 4200 (n=2, 7d, observed)", text)
+        self.assert_cost_lines_have_no_unmeasured_claims(text)
+
+    def test_wow_reports_explicit_tool_jev_cost_and_uncosted_counts(self):
+        from hermes_switchyard import tool_history
+
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        (self.data / "receipt-history.jsonl").write_text("", encoding="utf-8")
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        for rec in (
+            tool_history.build_tool_record(
+                tool_name="jev_assess", provider="openrouter", status="ok",
+                request_count=1, latency_ms=198.0, cost=0.000017, total_tokens=112, now=clock,
+            ),
+            tool_history.build_tool_record(
+                tool_name="jev_skill_select", provider="openrouter", status="ok",
+                request_count=1, latency_ms=169.0, cost=0.000026, total_tokens=140, now=clock,
+            ),
+            tool_history.build_tool_record(
+                tool_name="jev_recommend_model", provider="typesafe", status="ok",
+                request_count=1, latency_ms=150.0, cost=None, total_tokens=90, now=clock,
+            ),
+        ):
+            self.assertTrue(tool_history.append_tool_record(rec, data_dir=self.data))
+
+        report = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(report["sources"]["tools"]["state"], "available")
+        rc = report["recorded_cost"]
+        self.assertAlmostEqual(rc["explicit_tool_jev_cost"], 0.000043, places=9)
+        self.assertEqual(rc["costed_explicit_tool_calls"], 2)
+        self.assertEqual(rc["uncosted_explicit_tool_calls"], 1)
+        self.assertEqual(rc["uncosted_explicit_tool_calls_status"], "observed")
+        text = wow.format_text(report)
+        self.assertIn("Recorded explicit-tool Jev cost (provider-reported): 0.000043 (2 calls costed)", text)
+        self.assertIn("1 uncosted explicit Jev tool calls", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)
 
 

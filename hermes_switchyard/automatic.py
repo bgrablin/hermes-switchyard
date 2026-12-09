@@ -1040,8 +1040,9 @@ class AutomaticSkillRecommender:
         turn_egress_policy: Any = None,
         egress_policy: Any = None,
         restrict_to: Any = None,
+        exclude_names: Any = None,
     ) -> dict[str, Any]:
-        """Recommend one skill. ``restrict_to`` narrows the pool to those exact names."""
+        """Recommend one skill. ``restrict_to`` narrows the pool; ``exclude_names`` skips already-loaded skills."""
         del candidates_from_prompt  # retained for callback compatibility
         if self.routing_mode == "off":
             result = self._empty_result(
@@ -1090,12 +1091,34 @@ class AutomaticSkillRecommender:
         if restrict_to is not None:
             allowed = _candidate_names(restrict_to)
             candidate_set = tuple(item for item in candidate_set if item["name"] in allowed)
+        excluded_set = frozenset(
+            name for name in (exclude_names or ()) if isinstance(name, str) and name
+        )
+        total_before_session_exclude = len(candidate_set)
+        session_excluded = 0
+        if excluded_set and candidate_set:
+            remaining = tuple(
+                item
+                for item in candidate_set
+                if not any(
+                    receipt_state.skill_names_match(item["name"], loaded)
+                    for loaded in excluded_set
+                )
+            )
+            session_excluded = total_before_session_exclude - len(remaining)
+            candidate_set = remaining
         if not candidate_set:
+            reason = "all_candidates_loaded" if session_excluded > 0 else "no_candidates"
             result = self._empty_result(
                 routing_mode=self.routing_mode,
-                reason="no_candidates",
-                routing_status="local_abstention",
+                reason=reason,
+                routing_status="hosted_skipped" if session_excluded > 0 else "local_abstention",
             )
+            if session_excluded > 0:
+                result["candidate_count"] = total_before_session_exclude
+                result["offered_count"] = 0
+                result["excluded_count"] = session_excluded
+                result["request_count"] = 0
             self._record_receipt(result)
             return result
 
@@ -1162,7 +1185,9 @@ class AutomaticSkillRecommender:
                         version=1,
                     )
 
-        policy_key = evaluation.cache_key if evaluation is not None else None
+        policy_key: Any = evaluation.cache_key if evaluation is not None else None
+        if session_excluded > 0:
+            policy_key = [policy_key, session_excluded]
         key = self._cache_key(task_text, candidate_set, policy_key)
         cached = self._cached(key)
         if cached is not None:
@@ -1447,6 +1472,11 @@ class AutomaticSkillRecommender:
 
         if result["selected"] is not None:
             result["status"] = "selected"
+        if session_excluded > 0:
+            result["candidate_count"] = total_before_session_exclude
+            result["excluded_count"] = int(result.get("excluded_count") or 0) + session_excluded
+            if "jev_excluded_count" in result:
+                result["jev_excluded_count"] = int(result["jev_excluded_count"] or 0) + session_excluded
         self._store(key, result)
         self._record_receipt(result)
         return result
@@ -1976,6 +2006,109 @@ def _preload_block_present(messages: list[Any], name: str, body: str) -> bool:
                 if isinstance(text, str) and header in text and block in text:
                     return True
     return False
+
+
+_PRELOAD_MARKER_PREFIX = "[Switchyard pre-loaded skill: "
+_SLASH_SKILL_PREFIX = '[IMPORTANT: The user has invoked the "'
+_SLASH_SKILL_SUFFIX = '" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]'
+
+
+def _extract_marker_names(text: str) -> set[str]:
+    """Extract intact Switchyard preload or Hermes slash-invoked skill names in O(n) time."""
+    names: set[str] = set()
+    pos = 0
+    while True:
+        start = text.find(_PRELOAD_MARKER_PREFIX, pos)
+        if start < 0:
+            break
+        val_start = start + len(_PRELOAD_MARKER_PREFIX)
+        end = text.find("]", val_start, val_start + 160)
+        if end < 0:
+            pos = val_start
+            continue
+        try:
+            parsed = json.loads(text[val_start:end])
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, str) and parsed and f"--- SKILL.md: {parsed} ---" in text:
+            safe = receipt_state.safe_identifier(parsed)
+            if safe:
+                names.add(safe)
+        pos = end + 1
+    pos = 0
+    while True:
+        start = text.find(_SLASH_SKILL_PREFIX, pos)
+        if start < 0:
+            break
+        val_start = start + len(_SLASH_SKILL_PREFIX)
+        end = text.find(_SLASH_SKILL_SUFFIX, val_start, val_start + 160)
+        if end < 0:
+            pos = val_start
+            continue
+        safe = receipt_state.safe_identifier(text[val_start:end])
+        if safe:
+            names.add(safe)
+        pos = end + len(_SLASH_SKILL_SUFFIX)
+    return names
+
+
+def _extract_tool_skill_view_name(content: Any) -> str | None:
+    """Return the skill name when ``content`` is an intact ``skill_view`` SKILL.md JSON payload."""
+    if not isinstance(content, str) or '"success"' not in content or '"content"' not in content:
+        return None
+    start = content.find("{")
+    end = content.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        payload = json.loads(content[start : end + 1])
+    except ValueError:
+        return None
+    if (
+        not isinstance(payload, Mapping)
+        or payload.get("success") is not True
+        or payload.get("file_path")
+        or not isinstance(payload.get("content"), str)
+        or not payload["content"].strip()
+    ):
+        return None
+    return receipt_state.safe_identifier(payload.get("name"))
+
+
+def _live_session_loaded_skills(messages: list[Any] | None) -> frozenset[str]:
+    """Return skill names whose SKILL.md body is currently intact in ``messages``.
+
+    Read-only local inspection of conversation history so already-loaded skills
+    (Switchyard preloads, model ``skill_view`` loads, and Hermes ``/skill``
+    invocations) do not steal softmax mass or trigger redundant hosted routing
+    until compaction or rewind removes them from context.
+    """
+    if not messages:
+        return frozenset()
+    loaded: set[str] = set()
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        role = message.get("role")
+        if role == "user":
+            for value in (message.get("api_content"), message.get("content")):
+                if not value:
+                    continue
+                parts = value if isinstance(value, list) else [value]
+                for part in parts:
+                    text = part.get("text") if isinstance(part, Mapping) else part
+                    if isinstance(text, str) and (
+                        _PRELOAD_MARKER_PREFIX in text or _SLASH_SKILL_PREFIX in text
+                    ):
+                        loaded |= _extract_marker_names(text)
+        elif role == "tool":
+            tool_name = message.get("name") or message.get("tool_name")
+            if tool_name is not None and tool_name != "skill_view":
+                continue
+            name = _extract_tool_skill_view_name(message.get("content"))
+            if name:
+                loaded.add(name)
+    return frozenset(loaded)
 
 
 def format_preloaded_skill(name: str, body: str) -> str:
@@ -2683,16 +2816,42 @@ def build_pre_llm_call_hook(
                     consumed_turns.popitem(last=False)
             return response
 
+        # Exclude skills whose SKILL.md is already live in conversation_history
+        # during hosted load-mode routing so loaded skills cannot steal softmax
+        # probability mass or trigger redundant hosted selection.
+        session_loaded = (
+            _live_session_loaded_skills(live_messages)
+            if consumer_mode == "load"
+            and recommender.routing_mode == "hosted_sanitized"
+            and live_messages is not None
+            else frozenset()
+        )
+        unloaded_candidates = (
+            tuple(
+                item
+                for item in candidates
+                if not (
+                    isinstance(item, Mapping)
+                    and isinstance(item.get("name"), str)
+                    and any(
+                        receipt_state.skill_names_match(item["name"], loaded)
+                        for loaded in session_loaded
+                    )
+                )
+            )
+            if session_loaded
+            else candidates
+        )
         # In load mode, authorize hosted work only when at least one routing
         # candidate remains adoptable under mandatory-skill policy. Otherwise
         # hosted would pay before the later mandatory_conflict suppress path.
         if consumer_mode == "load":
             recommender.adoption_capable = _any_candidate_adoptable(
-                candidates, mandatory_skills
+                unloaded_candidates, mandatory_skills
             )
         # Opt-in predictive stage from the previous turn: runs after platform,
         # light-turn, explicit-override, and mandatory-skill gates.
-        filtered_candidates = routing_candidate_pool(user_message, candidates)
+        filtered_candidates = routing_candidate_pool(user_message, unloaded_candidates)
         stage_mode, stage_skill, stage_pool = "fallback", None, None
         staging_receipt: dict[str, Any] | None = None
         if (
@@ -2714,7 +2873,7 @@ def build_pre_llm_call_hook(
                 stage_mode, stage_skill, stage_pool = predictive_stager.resolve_for_turn(
                     session_key,
                     user_message,
-                    candidates,
+                    unloaded_candidates,
                     turn_id=turn_id,
                     egress_allowed=bool(
                         route_turn
@@ -2760,6 +2919,8 @@ def build_pre_llm_call_hook(
         ):
             # The staged skill was chosen off-path after the previous turn; this
             # turn makes no Jev request. The receipt records a local selection.
+            full_pool_count = len(routing_candidate_pool(user_message, candidates))
+            session_excluded_count = max(0, full_pool_count - len(filtered_candidates))
             result = {
                 "status": "selected",
                 "selected": stage_skill,
@@ -2769,7 +2930,8 @@ def build_pre_llm_call_hook(
                 "routing_status": "local_selection",
                 "routing_reason": "predictive_stage_hit",
                 "hosted_attempted": False,
-                "candidate_count": len(filtered_candidates),
+                "candidate_count": full_pool_count,
+                "excluded_count": session_excluded_count,
                 "candidates_considered": [stage_skill],
                 "cache_hit": False,
                 "request_count": 0,
@@ -2786,6 +2948,7 @@ def build_pre_llm_call_hook(
                 turn_egress_policy=turn_egress_policy,
                 egress_policy=egress_policy,
                 restrict_to=stage_pool if stage_mode == "shortlist" else None,
+                exclude_names=session_loaded,
             )
         turn_receipt = build_routing_receipt(result)
         if staging_receipt is not None:

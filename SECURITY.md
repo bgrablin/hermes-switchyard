@@ -11,6 +11,8 @@ A good report includes the plugin version, a minimal reproduction, and sanitized
 
 ## Security boundaries to know about
 
+For the full trust-boundary, asset, threat-surface, and mitigation analysis, see [THREAT-MODEL.md](THREAT-MODEL.md).
+
 Switchyard handles model-facing state and can drive a browser or Hermes `computer_use`. These are its main boundaries:
 
 - **The data acknowledgement is a promise, not a filter.** `public_or_sanitized_data_ack` records the caller's attestation. It is not DLP or authorization. Don't send private, employer, regulated, credential, payment, or verification data.
