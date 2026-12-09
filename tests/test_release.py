@@ -24,6 +24,8 @@ from scripts.build_release import (
     MAX_ARCHIVE_UNCOMPRESSED_BYTES,
     MAX_MEMBER_UNCOMPRESSED_BYTES,
     _has_register_binding,
+    _read_blobs,
+    _source_files_from_git,
     build_release,
     verify_archive,
 )
@@ -119,6 +121,40 @@ class ReleaseArchiveTests(unittest.TestCase):
         self.assertTrue(_has_register_binding(ast.parse("def register(ctx):\n    return None\n")))
         self.assertFalse(_has_register_binding(ast.parse("# register\nvalue = 'register'\n")))
         self.assertFalse(_has_register_binding(ast.parse("register = object()\n")))
+
+    def test_batched_blob_read_matches_single_blob_reads_and_fails_closed(self):
+        repo, sha = self._shared_repo, self._shared_source_sha
+        contents = _source_files_from_git(repo, sha)
+        self.assertEqual(list(contents), sorted(RELEASE_FILES))
+        for relative in sorted(RELEASE_FILES)[:3]:
+            single = subprocess.run(
+                ["git", "-C", str(repo), "cat-file", "blob", f"{sha}:{relative}"],
+                check=True, capture_output=True,
+            ).stdout
+            self.assertEqual(contents[relative], single)
+        blob = _git(repo, "rev-parse", f"{sha}:plugin.yaml").stdout.strip()
+        other = _git(repo, "rev-parse", f"{sha}:__init__.py").stdout.strip()
+        tree = _git(repo, "rev-parse", f"{sha}^{{tree}}").stdout.strip()
+        absent = "0" * 39 + "1"
+        self.assertEqual(_read_blobs([blob, other, blob], repo), [contents["plugin.yaml"], contents["__init__.py"], contents["plugin.yaml"]])
+        for object_id, message in ((tree, "unexpected record"), (absent, "missing")):
+            with self.assertRaisesRegex(ReleaseError, message):
+                _read_blobs([blob, object_id], repo)
+        payload = contents["plugin.yaml"]
+        header = f"{blob} blob {len(payload)}\n".encode()
+        record = header + payload + b"\n"
+        tampered = {
+            "wrong id": f"{other} blob {len(payload)}\n".encode() + payload + b"\n",
+            "short body": header + payload[:-1] + b"\n",
+            "no terminator": header + payload + b"X",
+            "no terminator at end": header + payload,
+            "trailing bytes": record + b"extra",
+            "empty": b"",
+        }
+        for label, stream in tampered.items():
+            with self.subTest(label), mock.patch("scripts.build_release._git_output", return_value=stream):
+                with self.assertRaises(ReleaseError):
+                    _read_blobs([blob], repo)
 
     def test_archive_member_size_limit_is_checked_before_read(self):
         class FakeInfo:

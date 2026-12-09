@@ -755,8 +755,68 @@ class RealHermesExposureTests(unittest.TestCase):
 
     runner: tuple[str, dict[str, str]]
 
+    # Read-only ``status`` commands that run against the unmodified default profile (opt-in
+    # computer use only, no extra configuration, no shadows, no catalog fault) share one cold
+    # Hermes process per credential value. Each tuple is one ``hermes switchyard`` command;
+    # ``_default_command`` builds the exact argument list, so a test finds its answer by the
+    # arguments it would otherwise have launched with.
+    _DEFAULT_PIN = f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}"
+    _DEFAULT_PROBES = {
+        False: {
+            "pins": ("terminal", PLUGIN_TOOLSET, f"{COMPUTER_USE_TOOLSET},terminal", _DEFAULT_PIN, "computer-use"),
+            "checked_pins": (_DEFAULT_PIN,),
+            "unpinned": True,
+            "default_catalog": False,
+        },
+        True: {
+            "pins": ("terminal", _DEFAULT_PIN),
+            "checked_pins": ("terminal", _DEFAULT_PIN),
+            "unpinned": True,
+            "default_catalog": True,
+        },
+    }
+    _default_probes: dict
+
+    @staticmethod
+    def _default_command(pin=None, *, check=False):
+        return ("status", "--json", *(("--check",) if check else ()), *(("--toolsets", pin) if pin else ()))
+
+    @classmethod
+    def _default_commands(cls, credential):
+        spec = cls._DEFAULT_PROBES[credential]
+        commands = [cls._default_command()] if spec["unpinned"] else []
+        commands += [cls._default_command(pin) for pin in spec["pins"]]
+        commands += [cls._default_command(pin, check=True) for pin in spec["checked_pins"]]
+        return list(dict.fromkeys(commands))
+
+    @classmethod
+    def _shared_default_probe(cls, *, credential):
+        """Launch each default-profile probe once per class run and reuse its answers.
+
+        One cold Hermes process runs every read-only status command and builds every catalog
+        that the default profile with this ``credential`` value needs. Stateful scenarios
+        (``ensure-toolsets``), custom configuration, shadows, settings, a disabled computer
+        use opt-in, and the injected catalog fault never come through here.
+        """
+        if credential not in cls._default_probes:
+            spec = cls._DEFAULT_PROBES[credential]
+            commands = cls._default_commands(credential)
+            launch = cls._launch_hermes(
+                credential=credential, catalog_pins=spec["pins"], catalog_default=spec["default_catalog"],
+                commands=[list(command) for command in commands],
+            )
+            cls._default_probes[credential] = (launch, commands)
+        return cls._default_probes[credential]
+
+    def run_default_hermes(self, pin=None, *, credential=False, check=False, expect_exit=0):
+        """Answer one read-only default-profile status command from the shared probe."""
+        launch, commands = self._shared_default_probe(credential=credential)
+        index = commands.index(self._default_command(pin, check=check))
+        return self._finish_hermes(launch, expect_exit=expect_exit, index=index)
+
     @classmethod
     def setUpClass(cls):
+        cls._default_probes = {}
         outcome = _hermes_runner()
         if isinstance(outcome, str):
             message = f"Hermes runtime is not importable, so the real-loader exposure checks did not run: {outcome}"
@@ -764,6 +824,10 @@ class RealHermesExposureTests(unittest.TestCase):
                 raise AssertionError(message)
             raise unittest.SkipTest(message)
         cls.runner = outcome
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._default_probes.clear()
 
     def run_hermes(self, *, expect_exit=0, parse_status=True, **launch):
         """Run a hermes switchyard command for real and return plugin/Hermes answers.
@@ -817,7 +881,8 @@ class RealHermesExposureTests(unittest.TestCase):
             self.addCleanup(launch.retained.cleanup)
             launch.retained = None
 
-    def _launch_hermes(self, *, pin=None, catalog_pins=(), catalog_default=False, credential=False,
+    @classmethod
+    def _launch_hermes(cls, *, pin=None, catalog_pins=(), catalog_default=False, credential=False,
                        settings=None, extra_config="", shadows=(), command=None, home=None,
                        retain_home=False, catalog_error=False, computer_use=True, commands=None):
         """Run the probe in a disposable Hermes home and return its raw answer without asserting.
@@ -828,7 +893,7 @@ class RealHermesExposureTests(unittest.TestCase):
         This is safe to call from a worker thread: it touches no test state, and a retained
         home is handed back for ``_finish_hermes`` to register for cleanup.
         """
-        python, extra_environment = self.runner
+        python, extra_environment = cls.runner
         owns_temp = home is None
         scratch_ctx = tempfile.TemporaryDirectory(prefix="switchyard-exposure-", ignore_cleanup_errors=True) if owns_temp else None
         retained = None
@@ -949,7 +1014,7 @@ class RealHermesExposureTests(unittest.TestCase):
             self.assertIs(state["callable"], name in catalog_tools, f"{name}: status disagrees with Hermes' catalog")
 
     def test_the_real_loader_registers_every_declared_tool_under_its_documented_toolset(self):
-        outcome = self.run_hermes()
+        outcome = self.run_default_hermes()
         self.assertEqual(outcome.status["plugin_version"], _manifest_version())
         self.assertIs(outcome.status["plugin_loaded"], True)
         for name, toolset in TOOL_TOOLSETS.items():
@@ -980,21 +1045,27 @@ class RealHermesExposureTests(unittest.TestCase):
             (pin, True, True, "exposure_unverified", 1),
         )
         checks = (False, True)
-        # Each case is one cold Hermes process that runs the read-only status command without
-        # and then with --check; the cases start together, and every assertion stays on the
-        # test thread in the original case and check order.
-        launches = self.run_hermes_concurrently([
-            {
-                "credential": credential, "catalog_error": catalog_error,
-                "commands": [["status", "--json", *(["--check"] if check else []), "--toolsets", selected]
-                             for check in checks],
-            }
+        # The cases on the unmodified default profile read their answers from the shared
+        # default probes; only the injected catalog fault needs its own cold Hermes process,
+        # which runs the status command without and then with --check. Every assertion stays
+        # on the test thread in the original case and check order.
+        launches = [
+            self._launch_hermes(
+                credential=credential, catalog_error=True,
+                commands=[["status", "--json", *(["--check"] if check else []), "--toolsets", selected]
+                          for check in checks],
+            ) if catalog_error else None
             for selected, credential, catalog_error, _status, _exit in cases
-        ])
-        for (_selected, _credential, _error, expected_status, expected_exit), launch in zip(cases, launches):
+        ]
+        for (selected, credential, _error, expected_status, expected_exit), launch in zip(cases, launches):
             for index, check in enumerate(checks):
                 with self.subTest(status=expected_status, check=check):
-                    outcome = self._finish_hermes(launch, expect_exit=expected_exit if check else 0, index=index)
+                    if launch is None:
+                        outcome = self.run_default_hermes(
+                            selected, credential=credential, check=check,
+                            expect_exit=expected_exit if check else 0)
+                    else:
+                        outcome = self._finish_hermes(launch, expect_exit=expected_exit if check else 0, index=index)
                     self.assertEqual(outcome.status["status"], expected_status)
                     self.assertNotIn(PLACEHOLDER_CREDENTIAL, outcome.stdout)
                     self.assertNotIn("synthetic catalog failure", outcome.stdout)
@@ -1006,14 +1077,10 @@ class RealHermesExposureTests(unittest.TestCase):
             f"{COMPUTER_USE_TOOLSET},terminal",
             f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}",
         )
-        # One cold Hermes process answers every read-only pinned status and every catalog.
-        launch = self._launch_hermes(
-            catalog_pins=pins,
-            commands=[["status", "--json", "--toolsets", pin] for pin in pins],
-        )
-        for index, pin in enumerate(pins):
+        # The shared default probe answers every read-only pinned status and every catalog.
+        for pin in pins:
             with self.subTest(pin=pin):
-                outcome = self._finish_hermes(launch, index=index)
+                outcome = self.run_default_hermes(pin)
                 catalog = set(outcome.catalogs[pin]["tools"])
                 self.assert_status_agrees_with_hermes(outcome.status, catalog)
                 selected = set(pin.split(","))
@@ -1024,7 +1091,7 @@ class RealHermesExposureTests(unittest.TestCase):
                         self.assertEqual(state["reason"], "toolset_not_selected", name)
 
     def test_registered_tools_that_a_pin_leaves_out_are_not_reported_ready(self):
-        outcome = self.run_hermes(pin="terminal", catalog_pins=("terminal",), credential=True)
+        outcome = self.run_default_hermes("terminal", credential=True)
         catalog = set(outcome.catalogs["terminal"]["tools"])
         self.assertFalse(catalog & set(TOOL_TOOLSETS), "the pin was expected to leave every plugin tool out")
         self.assertEqual(set(outcome.registry), set(TOOL_TOOLSETS))
@@ -1033,19 +1100,15 @@ class RealHermesExposureTests(unittest.TestCase):
 
     def test_the_documented_composition_is_ready_with_a_credential_and_needs_one(self):
         pin = f"{COMPUTER_USE_TOOLSET},{PLUGIN_TOOLSET}"
-        ready_launch, keyless_launch = self.run_hermes_concurrently([
-            {"pin": pin, "catalog_pins": (pin,), "credential": True},
-            {"pin": pin, "catalog_pins": (pin,), "credential": False},
-        ])
-        ready = self._finish_hermes(ready_launch)
+        ready = self.run_default_hermes(pin, credential=True)
         self.assertLessEqual(set(TOOL_TOOLSETS), set(ready.catalogs[pin]["tools"]))
         self.assertEqual(ready.status["status"], "ready")
-        keyless = self._finish_hermes(keyless_launch)
+        keyless = self.run_default_hermes(pin, credential=False)
         self.assertEqual(keyless.status["status"], "credential_required")
         self.assert_status_agrees_with_hermes(keyless.status, set(keyless.catalogs[pin]["tools"]))
 
     def test_the_default_selection_matches_hermes_own_catalog(self):
-        outcome = self.run_hermes(catalog_default=True, credential=True)
+        outcome = self.run_default_hermes(credential=True)
         selection = outcome.status["tool_exposure"]["selection"]
         self.assertEqual(selection["source"], "platform_default")
         self.assertEqual(selection["enabled_toolsets"], outcome.catalogs["default"]["toolsets"])
@@ -1100,7 +1163,7 @@ class RealHermesExposureTests(unittest.TestCase):
         self.assertEqual(outcome.status["status"], "tools_not_callable")
 
     def test_a_misspelled_toolset_in_a_pin_is_named(self):
-        outcome = self.run_hermes(pin="computer-use", catalog_pins=("computer-use",))
+        outcome = self.run_default_hermes("computer-use")
         selection = outcome.status["tool_exposure"]["selection"]
         self.assertEqual(selection["unknown_toolsets"], ["computer-use"])
         self.assertTrue(all(not state["callable"] for state in outcome.status["tool_exposure"]["tools"].values()))

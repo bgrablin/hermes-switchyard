@@ -1,6 +1,7 @@
 """Contracts for the parallel offline test runner used by CI."""
 from __future__ import annotations
 
+import ast
 import io
 import os
 import sys
@@ -85,7 +86,7 @@ class ScheduleTests(unittest.TestCase):
             + _refs("test_mod", "Light", "test_x")
             + _refs("test_other", "Other", "test_y")
         )
-        split = {("test_mod", "Heavy"): (2, {"test_slow": 500.0})}
+        split = {("test_mod", "Heavy"): (2, {"test_slow": 500.0}, {})}
         targets = build_targets(refs, split)
         scheduled = [ref for target in targets for ref in target.tests]
         self.assertCountEqual(scheduled, refs)
@@ -109,9 +110,44 @@ class ScheduleTests(unittest.TestCase):
         for module, cls in runner.SPLIT_CLASSES:
             source = (root / f"{module}.py").read_text(encoding="utf-8")
             self.assertIn(f"\nclass {cls}(", source, f"{module}.{cls} no longer exists")
-            _size, known = runner.SPLIT_CLASSES[(module, cls)]
-            for method in known:
+            _size, known, fixed = runner.SPLIT_CLASSES[(module, cls)]
+            named = [*known, *(method for methods in fixed for method in methods)]
+            for method in named:
                 self.assertIn(f"def {method}(", source, f"{module}.{cls}.{method} no longer exists")
+            self.assertEqual(len(named), len(set(named)), f"{module}.{cls} names a method twice")
+
+    def test_fixed_method_groups_run_together_in_one_target(self):
+        refs = _refs("test_mod", "Heavy", "test_a", "test_b", "test_c", "test_d", "test_e")
+        split = {("test_mod", "Heavy"): (2, {"test_e": 90.0}, {("test_a", "test_c"): 40.0, ("test_missing",): 5.0})}
+        targets = build_targets(refs, split)
+        by_methods = {tuple(ref.method for ref in target.tests): target for target in targets}
+        self.assertEqual(set(by_methods), {("test_e",), ("test_b", "test_d"), ("test_a", "test_c")})
+        self.assertEqual(by_methods[("test_a", "test_c")].weight, 40.0)
+        self.assertEqual(by_methods[("test_e",)].weight, 90.0)
+        self.assertCountEqual([ref for target in targets for ref in target.tests], refs)
+
+    def test_real_exposure_class_is_covered_by_three_balanced_groups_with_shared_probes_together(self):
+        root = Path(__file__).resolve().parent
+        tree = ast.parse((root / "test_toolset_exposure.py").read_text(encoding="utf-8"))
+        cls = next(node for node in tree.body
+                   if isinstance(node, ast.ClassDef) and node.name == "RealHermesExposureTests")
+        methods = [node.name for node in cls.body if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")]
+        refs = _refs("test_toolset_exposure", "RealHermesExposureTests", *methods)
+        targets = [target for target in build_targets(refs) if ".RealHermesExposureTests[" in target.name]
+        self.assertEqual(len(targets), 3)
+        self.assertCountEqual([ref for target in targets for ref in target.tests], refs)
+        shared = {
+            "test_the_real_loader_registers_every_declared_tool_under_its_documented_toolset",
+            "test_explicit_toolset_pins_match_hermes_own_catalog",
+            "test_a_misspelled_toolset_in_a_pin_is_named",
+            "test_registered_tools_that_a_pin_leaves_out_are_not_reported_ready",
+            "test_the_default_selection_matches_hermes_own_catalog",
+            "test_the_documented_composition_is_ready_with_a_credential_and_needs_one",
+            "test_check_exit_codes_propagate_through_the_native_cli",
+        }
+        homes = [target for target in targets if shared & {ref.method for ref in target.tests}]
+        self.assertEqual(len(homes), 1)
+        self.assertEqual({ref.method for ref in homes[0].tests}, shared)
 
     def test_default_workers_leave_one_cpu_free_and_cap_at_three(self):
         for cpus, expected in ((1, 1), (2, 1), (3, 2), (4, 3), (16, 3)):
@@ -135,14 +171,12 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(captured["count"], 3)
 
     def test_split_classes_keep_setup_heavy_classes_in_few_groups(self):
+        # Reading the release blobs in one batch makes the archive build cheap enough that each
+        # of these classes stays one item, so it pays its setUpClass archive build once.
         self.assertNotIn(("test_release", "ReleaseArchiveTests"), runner.SPLIT_CLASSES)
-        root = Path(__file__).resolve().parent
-        source = (root / "test_windows_installed_archive.py").read_text(encoding="utf-8")
-        methods = source.split("\nclass WindowsInstalledArchiveTests(", 1)[1].count("\n    def test_")
-        refs = _refs("test_windows_installed_archive", "WindowsInstalledArchiveTests",
-                     *(f"test_{number}" for number in range(methods)))
-        groups = [target for target in build_targets(refs) if ".WindowsInstalledArchiveTests[" in target.name]
-        self.assertLessEqual(len(groups), 2)
+        self.assertNotIn(("test_windows_installed_archive", "WindowsInstalledArchiveTests"), runner.SPLIT_CLASSES)
+        refs = _refs("test_windows_installed_archive", "WindowsInstalledArchiveTests", "test_a", "test_b")
+        self.assertEqual([target.name for target in build_targets(refs)], ["test_windows_installed_archive"])
 
     def test_items_are_packed_longest_first_into_a_bounded_number_of_balanced_shards(self):
         refs = []
@@ -184,7 +218,8 @@ class ScheduleTests(unittest.TestCase):
             skill.write_text("fixture skill", encoding="utf-8")
             (home / "config.yaml").write_text("model: fixture\n", encoding="utf-8")
             for heavy in ("installs/fake-hash/environments/fake-env/venv", "environments/fake-env",
-                          "cache/x", "sessions/x", "logs/x", "skills/devops/__pycache__"):
+                          "cache/x", "sessions/x", "logs/x", "skills/devops/__pycache__",
+                          "runtime/x", "tools/x", "backups/x", "audio_cache/x", "image_cache/x"):
                 (home / heavy).mkdir(parents=True)
                 (home / heavy / "bad.txt").write_text("must not be copied", encoding="utf-8")
             (home / "skills" / "logs").mkdir()
@@ -196,13 +231,26 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual((private / skill.relative_to(home)).read_text(encoding="utf-8"), "fixture skill")
             self.assertTrue((private / "config.yaml").is_file())
             self.assertTrue((private / "skills" / "logs" / "SKILL.md").is_file())
-            for name in ("installs", "environments", "cache", "sessions", "logs"):
+            for name in ("installs", "environments", "cache", "sessions", "logs",
+                         "runtime", "tools", "backups", "audio_cache", "image_cache"):
                 self.assertFalse((private / name).exists(), name)
             self.assertFalse((private / "skills" / "devops" / "__pycache__").exists())
             self.assertEqual(environment["TMPDIR"], str(Path(tmp) / "child"))
 
             missing = runner._child_environment({"HERMES_HOME": str(Path(tmp) / "absent")}, Path(tmp) / "other")
             self.assertTrue(Path(missing["HERMES_HOME"]).is_dir())
+
+    def test_scratch_cleanup_line_reports_time_and_leftovers(self):
+        with tempfile.TemporaryDirectory(prefix="switchyard-parallel-scratch-test-") as tmp:
+            scratch = Path(tmp) / "scratch"
+            (scratch / "a").mkdir(parents=True)
+            (scratch / "a" / "file.txt").write_text("x", encoding="utf-8")
+            self.assertRegex(runner._remove_scratch(scratch), r"^scratch cleanup: \d+\.\ds \(leftover=0\)$")
+            self.assertFalse(scratch.exists())
+            scratch.mkdir()
+            (scratch / "stuck.txt").write_text("x", encoding="utf-8")
+            with mock.patch.object(runner.shutil, "rmtree"):
+                self.assertRegex(runner._remove_scratch(scratch), r"\(leftover=1\)$")
 
     def test_the_runner_is_a_repository_script_not_a_release_file(self):
         self.assertNotIn("scripts/run_tests_parallel.py", RELEASE_FILES)
@@ -282,12 +330,20 @@ class EndToEndTests(unittest.TestCase):
         return refs, planned, outcomes
 
     def test_shards_run_exactly_their_tests_in_isolated_temp_and_home(self):
-        split = {("test_synthetic", "Heavy"): (2, {"test_a": 99.0})}
+        split = {("test_synthetic", "Heavy"): (2, {"test_a": 99.0}, {})}
         refs, shards, outcomes = self.run_all(split, 2)
         self.assertEqual(len(refs), 7)
         self.assertEqual(len(shards), 2)
         for outcome in outcomes:
             self.assertTrue(outcome.ok, (outcome.shard.name, outcome.problems, outcome.stderr))
+            self.assertGreater(outcome.subprocess_seconds, 0.0)
+            self.assertGreaterEqual(outcome.setup_seconds, 0.0)
+            self.assertGreaterEqual(outcome.cleanup_seconds, 0.0)
+            phases = outcome.setup_seconds + outcome.subprocess_seconds + outcome.cleanup_seconds
+            self.assertLessEqual(phases, outcome.seconds + 0.05)
+            self.assertRegex(runner.shard_line(1, 2, outcome),
+                             r"^\[1/2\] \S+: ok \(\d+ tests, ran=\d+ skipped=\d+\) in \d+\.\ds "
+                             r"\(setup=\d+\.\ds subproc=\d+\.\ds rmtree=\d+\.\ds\)$")
         # The heaviest shard holds exactly Heavy.test_a, which must not also select test_a_more.
         self.assertEqual([ref.id for ref in outcomes[0].shard.tests], ["test_synthetic.Heavy.test_a"])
         self.assertEqual(outcomes[0].ran, 1)

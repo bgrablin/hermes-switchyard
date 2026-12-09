@@ -174,10 +174,11 @@ def _plugin_metadata_bytes(data: bytes) -> dict[str, Any]:
     return _plugin_metadata_text(text)
 
 
-def _git_output(root: Path, *args: str, operation: str) -> bytes:
+def _git_output(root: Path, *args: str, operation: str, stdin: bytes | None = None) -> bytes:
     try:
         result = subprocess.run(
             ["git", "-C", str(root), *args],
+            input=stdin,
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -210,7 +211,7 @@ def _source_files_from_git(root: Path, source_sha: str) -> dict[str, bytes]:
         operation="list the source tree",
     )
     expected = set(RELEASE_FILES)
-    entries: dict[str, bytes] = {}
+    object_ids: dict[str, str] = {}
     for record in listing.split(b"\0"):
         if not record:
             continue
@@ -222,24 +223,56 @@ def _source_files_from_git(root: Path, source_sha: str) -> dict[str, bytes]:
             raise ReleaseError("git source tree contains an unreadable entry") from exc
         if path not in expected:
             continue
-        if path in entries:
+        if path in object_ids:
             raise ReleaseError(f"git source tree contains duplicate entry: {path}")
         if entry_type != "blob" or mode not in REGULAR_BLOB_MODES:
             raise ReleaseError(f"release entry is not an ordinary blob: {path}")
         if not re.fullmatch(r"[0-9a-f]{40}", object_id):
             raise ReleaseError(f"git source tree has an invalid blob ID: {path}")
-        entries[path] = _git_output(
-            root,
-            "cat-file",
-            "blob",
-            object_id,
-            operation=f"read the source blob {path}",
-        )
-    missing = expected - entries.keys()
+        object_ids[path] = object_id
+    missing = expected - object_ids.keys()
     if missing:
         missing_list = ", ".join(sorted(missing))
         raise ReleaseError(f"git source commit is missing release files: {missing_list}")
-    return {path: entries[path] for path in sorted(RELEASE_FILES)}
+    paths = sorted(RELEASE_FILES)
+    blobs = _read_blobs([object_ids[path] for path in paths], root)
+    return dict(zip(paths, blobs))
+
+
+def _read_blobs(object_ids: list[str], root: Path) -> list[bytes]:
+    """Read many Git blobs with one ``cat-file --batch`` process, failing closed.
+
+    One process per blob costs far more than the reads on hosts where spawning ``git`` is
+    slow. Every record is checked: the returned ID, the ``blob`` type, the exact length,
+    and the terminating newline; no unrequested bytes may follow the last record.
+    """
+    request = "".join(f"{object_id}\n" for object_id in object_ids).encode("ascii")
+    stream = _git_output(
+        root, "cat-file", "--batch", operation="read the source blobs", stdin=request
+    )
+    blobs: list[bytes] = []
+    offset = 0
+    for object_id in object_ids:
+        end = stream.find(b"\n", offset)
+        if end < 0:
+            raise ReleaseError("git blob stream ended before every release blob was read")
+        fields = stream[offset:end].split(b" ")
+        if len(fields) == 2 and fields[1] == b"missing":
+            raise ReleaseError(f"git source blob is missing: {object_id}")
+        if len(fields) != 3 or fields[0] != object_id.encode("ascii") or fields[1] != b"blob":
+            raise ReleaseError(f"git returned an unexpected record for source blob {object_id}")
+        if not fields[2].isdigit():
+            raise ReleaseError(f"git returned an invalid size for source blob {object_id}")
+        size = int(fields[2])
+        start = end + 1
+        stop = start + size
+        if stream[stop:stop + 1] != b"\n":
+            raise ReleaseError(f"git blob stream is truncated for source blob {object_id}")
+        blobs.append(stream[start:stop])
+        offset = stop + 1
+    if offset != len(stream):
+        raise ReleaseError("git blob stream has unexpected trailing data")
+    return blobs
 
 
 def _sha256(data: bytes) -> str:

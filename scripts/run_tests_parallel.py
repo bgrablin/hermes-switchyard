@@ -4,7 +4,7 @@
 The suite is collected exactly as ``python -m unittest discover -s tests`` collects it.
 Every test module becomes one work item; the few classes that spawn many cold Hermes or
 release-builder processes are split into method groups so a single slow module cannot
-stall the tail. Work items are packed longest-first into balanced shards, one per worker
+stall the tail. Methods that share a lazily cached probe stay together in one item. Work items are packed longest-first into balanced shards, one per worker
 by default, so the run pays one cold Python start per shard rather than one per module.
 The default worker count leaves one CPU free and stays at three or fewer. Each shard runs in one child process with its own
 temporary directory and its own lightweight copy of ``HERMES_HOME``, and loads only the
@@ -35,44 +35,63 @@ SCRIPT = Path(__file__).resolve()
 START_DIR = "tests"
 WORKERS_VARIABLE = "SWITCHYARD_PARALLEL_WORKERS"
 
-# Measured single-threaded seconds on the slowest CI host. Only relative size matters:
-# heavier items are packed first, unknown modules count as light.
+# Estimated single-threaded seconds on the slowest CI host (Windows), after the batched
+# release blob read and the shared exposure probes. Only relative size matters: heavier items
+# are packed first, unknown modules count as light.
 MODULE_WEIGHTS = {
-    "test_toolset_exposure": 625.0,
-    "test_windows_installed_archive": 164.0,
-    "test_release": 106.0,
+    "test_toolset_exposure": 150.0,
     "test_ux_setup_manifest": 61.0,
     "test_two_stage_routing": 40.0,
     "test_two_stage_wiring": 40.0,
     "test_live_effort_replay": 30.0,
     "test_native_ab_harness": 30.0,
     "test_reasoning_effort_task_isolation": 25.0,
-    "test_routing_value_fixtures": 25.0,
+    "test_windows_installed_archive": 25.0,
+    "test_release": 12.0,
 }
 
-# Classes split into method groups: (group size, per-method weights for known-slow tests).
-# A known-slow method always gets an item of its own; the rest are grouped by size,
-# because every group that lands in another shard pays the class's setUpClass again.
+# Classes split into method groups: (group size, per-method weights for known-slow tests,
+# fixed groups). A known-slow method always gets an item of its own; a fixed group is one
+# item whose methods always run in the same child, so the lazy probes they share launch once;
+# the rest are grouped by size, because every group that lands in another shard pays the
+# class's setUpClass again.
 SPLIT_CLASSES = {
-    ("test_toolset_exposure", "RealHermesExposureTests"): (3, {
-        "test_check_exit_codes_propagate_through_the_native_cli": 182.0,
-        "test_a_saved_toolset_list_that_declined_the_plugin_toolset_is_reported": 144.0,
-        "test_ensure_toolsets_cli_seeds_defaults_and_exposes_required_toolsets": 70.0,
-        "test_explicit_toolset_pins_match_hermes_own_catalog": 68.0,
-        "test_the_documented_composition_is_ready_with_a_credential_and_needs_one": 53.0,
-        "test_readiness_follows_the_key_of_the_provider_the_configured_route_uses": 40.0,
-        "test_the_default_selection_matches_hermes_own_catalog": 22.0,
+    ("test_toolset_exposure", "RealHermesExposureTests"): (3, {}, {
+        # Read-only status commands on the unmodified default profile: two shared cold Hermes
+        # probes (without and with a credential) plus the injected catalog-fault launch.
+        (
+            "test_the_real_loader_registers_every_declared_tool_under_its_documented_toolset",
+            "test_explicit_toolset_pins_match_hermes_own_catalog",
+            "test_a_misspelled_toolset_in_a_pin_is_named",
+            "test_registered_tools_that_a_pin_leaves_out_are_not_reported_ready",
+            "test_the_default_selection_matches_hermes_own_catalog",
+            "test_the_documented_composition_is_ready_with_a_credential_and_needs_one",
+            "test_check_exit_codes_propagate_through_the_native_cli",
+        ): 70.0,
+        # Four cold starts: the ensure-toolsets pair and the two readiness launches.
+        (
+            "test_ensure_toolsets_cli_seeds_defaults_and_exposes_required_toolsets",
+            "test_readiness_follows_the_key_of_the_provider_the_configured_route_uses",
+        ): 88.0,
+        # Five cold starts, one per scenario with its own profile.
+        (
+            "test_a_default_install_hides_jev_computer_use_and_is_ready",
+            "test_a_saved_toolset_list_that_declined_the_plugin_toolset_is_reported",
+            "test_a_registration_another_owner_already_holds_is_a_registration_failure",
+            "test_a_failed_availability_check_is_reported_with_its_own_reason",
+            "test_a_globally_disabled_toolset_is_not_reported_callable_even_when_pinned",
+        ): 110.0,
     }),
-    # At most two groups: each group in another shard builds the release archive again.
-    ("test_windows_installed_archive", "WindowsInstalledArchiveTests"): (6, {}),
 }
 DEFAULT_METHOD_WEIGHT = 20.0
 
 # Top-level HERMES_HOME entries a child never gets a copy of. Installed runtimes and
 # virtual environments are large and record absolute paths that break once relocated;
-# caches, sessions, and logs are not profile state the suite relies on.
+# caches, sessions, logs, backups, and the runtime and tool trees that ``hermes plugins
+# validate`` creates are not profile state the suite relies on.
 HOME_COPY_EXCLUDES = frozenset({
     "installs", "environments", "venv", ".venv", "cache", ".cache", "sessions", "logs",
+    "runtime", "tools", "backups", "audio_cache", "image_cache",
 })
 
 TEMP_VARIABLES = ("TMPDIR", "TEMP", "TMP")
@@ -149,6 +168,9 @@ class Outcome:
     failures: int = 0
     errors: int = 0
     not_run: int = 0
+    setup_seconds: float = 0.0
+    subprocess_seconds: float = 0.0
+    cleanup_seconds: float = 0.0
     problems: list[str] = field(default_factory=list)
 
     @property
@@ -200,18 +222,26 @@ def build_targets(refs: list[TestRef], split_classes=None) -> list[Target]:
             targets.append(Target(module, module, tuple(tests), weight=module_weight))
             continue
         for cls in sorted(split):
-            size, known = split_classes[(module, cls)]
+            size, known, fixed = split_classes[(module, cls)]
             members = [ref for ref in tests if ref.cls == cls]
-            solo = [ref for ref in members if ref.method in known]
-            grouped = [ref for ref in members if ref.method not in known]
-            chunks = [[ref] for ref in solo]
-            chunks += [grouped[index:index + max(1, size)] for index in range(0, len(grouped), max(1, size))]
-            for number, chunk in enumerate(chunks, start=1):
+            fixed_chunks = []
+            for methods, weight in fixed.items():
+                chunk = [ref for ref in members if ref.method in methods]
+                if chunk:
+                    fixed_chunks.append((chunk, weight))
+            taken = {ref for chunk, _weight in fixed_chunks for ref in chunk}
+            solo = [ref for ref in members if ref not in taken and ref.method in known]
+            grouped = [ref for ref in members if ref not in taken and ref.method not in known]
+            chunks = [([ref], known[ref.method]) for ref in solo]
+            chunks += [(grouped[index:index + max(1, size)], None) for index in range(0, len(grouped), max(1, size))]
+            chunks += fixed_chunks
+            for number, (chunk, weight) in enumerate(chunks, start=1):
                 targets.append(Target(
                     f"{module}.{cls}[{number}/{len(chunks)}]",
                     module,
                     tuple(chunk),
-                    weight=sum(known.get(ref.method, DEFAULT_METHOD_WEIGHT) for ref in chunk),
+                    weight=weight if weight is not None
+                    else sum(known.get(ref.method, DEFAULT_METHOD_WEIGHT) for ref in chunk),
                 ))
         if rest:
             targets.append(Target(f"{module}[rest]", module, tuple(rest),
@@ -332,12 +362,14 @@ def run_shard_process(shard: Shard, python: str, root: Path, scratch: Path, time
                       workers: int = 1) -> Outcome:
     temp = Path(tempfile.mkdtemp(prefix="shard-", dir=scratch))
     started = time.monotonic()
+    ran_from = ran_until = started
     try:
         manifest = temp / "manifest.json"
         manifest.write_text(json.dumps({"start_dir": START_DIR, "tests": [ref.id for ref in shard.tests]}),
                             encoding="utf-8")
         environment = _child_environment(os.environ, temp / "tmp")
         environment[WORKERS_VARIABLE] = str(workers)
+        ran_from = time.monotonic()
         try:
             completed = subprocess.run(
                 shard.argv(python, manifest), cwd=root, env=environment, capture_output=True,
@@ -348,12 +380,39 @@ def run_shard_process(shard: Shard, python: str, root: Path, scratch: Path, time
             returncode = None
             stdout = _text(exc.stdout)
             stderr = _text(exc.stderr) + f"\n[runner] timed out after {timeout:.0f}s\n"
+        ran_until = time.monotonic()
     finally:
+        cleaning = time.monotonic()
         shutil.rmtree(temp, ignore_errors=True)
-    outcome = account(shard, returncode, stdout, stderr, time.monotonic() - started)
+        finished = time.monotonic()
+    outcome = account(shard, returncode, stdout, stderr, finished - started)
+    outcome.setup_seconds = ran_from - started
+    outcome.subprocess_seconds = max(0.0, ran_until - ran_from)
+    outcome.cleanup_seconds = finished - cleaning
     if returncode is None:
         outcome.problems.insert(0, f"timed out after {timeout:.0f}s")
     return outcome
+
+
+def shard_line(number: int, total: int, outcome: Outcome) -> str:
+    """One progress line per finished shard, with where its wall time went."""
+    state = "ok" if outcome.ok else "FAILED"
+    return (f"[{number}/{total}] {outcome.shard.name}: {state} "
+            f"({len(outcome.shard.tests)} tests, ran={outcome.ran} skipped={outcome.skipped}) "
+            f"in {outcome.seconds:.1f}s (setup={outcome.setup_seconds:.1f}s "
+            f"subproc={outcome.subprocess_seconds:.1f}s rmtree={outcome.cleanup_seconds:.1f}s)")
+
+
+def _remove_scratch(scratch: Path) -> str:
+    """Delete the run's scratch tree and describe how long that took and what is left."""
+    started = time.monotonic()
+    shutil.rmtree(scratch, ignore_errors=True)
+    seconds = time.monotonic() - started
+    try:
+        leftover = sum(1 for _ in scratch.rglob("*")) if scratch.exists() else 0
+    except OSError:
+        leftover = -1
+    return f"scratch cleanup: {seconds:.1f}s (leftover={leftover})"
 
 
 def _flatten(node) -> list[unittest.TestCase]:
@@ -442,16 +501,13 @@ def main(argv: list[str] | None = None) -> int:
             for future in as_completed(futures):
                 outcome = future.result()
                 outcomes.append(outcome)
-                state = "ok" if outcome.ok else "FAILED"
-                print(f"[{len(outcomes)}/{len(shards)}] {outcome.shard.name}: {state} "
-                      f"({len(outcome.shard.tests)} tests, ran={outcome.ran} skipped={outcome.skipped}) "
-                      f"in {outcome.seconds:.1f}s", flush=True)
+                print(shard_line(len(outcomes), len(shards), outcome), flush=True)
                 if args.verbose or not outcome.ok:
                     _print_output(outcome)
                 if not outcome.ok:
                     print(f"[runner] {outcome.shard.name}: " + "; ".join(outcome.problems), flush=True)
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        print(_remove_scratch(scratch), flush=True)
 
     seconds = time.monotonic() - wall
     return summarize(refs, shards, outcomes, seconds, args.top_slow)
