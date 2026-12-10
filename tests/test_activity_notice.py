@@ -2,13 +2,18 @@
 
 import asyncio
 import contextvars
+import json
 import queue
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from hermes_switchyard import register
-from hermes_switchyard.activity_notice import ActivityNoticeTracker
+from hermes_switchyard.activity_notice import (
+    INLINE_CARD_DIRECTIVE,
+    ActivityNoticeTracker,
+)
 from test_support import HermesHomeTestCase
 from test_safe_defaults import DEFAULT_ON_OFF, _CallbackContext
 
@@ -472,6 +477,206 @@ class ActivityNoticeTests(HermesHomeTestCase):
         self.assertEqual(len(posted), 2)
         with tracker.lock:
             self.assertNotIn("local-detach", tracker.session_handles)
+
+    def test_inline_style_accumulates_turn_and_posts_one_card_on_flush(self):
+        cards = []
+        posted_card = threading.Event()
+
+        class _CardContext(_Context):
+            def post_card(self, card):
+                cards.append(card)
+                posted_card.set()
+                return {"ok": True, "card_id": card["id"], "status": "queued"}
+
+        ctx = _CardContext({
+            "activity_notice_enabled": True,
+            "activity_notice_style": "inline",
+            "predictive_field_projection": True,
+            "automatic_skill_recommendation": True,
+            "automatic_skill_routing_mode": "local_only",
+            "automatic_skill_candidates": ["docker-management"],
+        })
+        with patch("hermes_switchyard._load_skill_context", return_value="Synthetic skill body"):
+            register(ctx)
+        for callback in ctx.unload_callbacks:
+            self.addCleanup(callback)
+
+        scope = dict(session_id="local-inline", platform="local", turn_id="turn-1")
+        with patch("hermes_switchyard.activity_notice.redact_for_jev", side_effect=lambda s: (s, None)):
+            for callback in ctx.callbacks["pre_llm_call"]:
+                result = callback(**scope, user_message="Help with docker management", conversation_history=[])
+        self.assertEqual(result["metadata"]["skill_recommendation"]["status"], "loaded")
+        with patch("hermes_switchyard.predictive_projection.PredictiveProjector.transform_tool_result",
+                   return_value="y"):
+            transform, = ctx.callbacks["transform_tool_result"]
+            self.assertEqual(transform(**scope, result="x" * 6301, tool_name="web_extract"), "y")
+
+        # Mid-turn hooks accumulate without firing toasts or premature cards.
+        self.assertEqual(ctx.posted, [])
+        self.assertEqual(cards, [])
+
+        # Turn finalization (`post_llm_call`) posts one deterministic inline card.
+        for callback in ctx.callbacks["post_llm_call"]:
+            callback(**scope)
+        self.assertTrue(posted_card.wait(2))
+        self.assertEqual(len(cards), 1)
+        card = cards[0]
+        self.assertRegex(card["id"], r"^sy-[0-9a-f]{24}$")
+        self.assertRegex(
+            card["text"],
+            r"^Switchyard: preloaded skill · docker-management · \d+ ms · trimmed 6\.3 KB \(1 tool result\) · /switchyard wow$",
+        )
+        directive = card["directive"]
+        self.assertEqual(directive["name"], INLINE_CARD_DIRECTIVE)
+        attrs = directive["attrs"]
+        self.assertEqual(attrs["primary"], "Preloaded docker-management")
+        self.assertRegex(attrs["detail"], r"^\d+ ms · trimmed 6\.3 KB \(1 tool result\)$")
+        self.assertEqual(attrs["hint"], "/switchyard wow")
+        self.assertTrue(all(isinstance(k, str) and isinstance(v, str) for k, v in attrs.items()))
+        self.assertLessEqual(len(json.dumps(attrs, ensure_ascii=False)), 2048)
+
+        # Replaying post_llm_call for the same turn never double-posts.
+        for callback in ctx.callbacks["post_llm_call"]:
+            callback(**scope)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(ctx.posted, [])
+
+    def test_inline_consent_required_falls_back_to_toast_while_uncertain_errors_stay_silent(self):
+        card_responses = iter([
+            {"ok": False, "error": "consent_required"},
+            {"ok": False, "error": "rate_limited"},
+            {"ok": False, "error": "timeout", "certain": False},
+            {"ok": False, "error": "post_failed", "certain": False},
+        ])
+        card_calls = []
+        done = threading.Event()
+
+        class _FallbackContext(_Context):
+            def post_card(self, card):
+                card_calls.append(card)
+                response = next(card_responses)
+                if len(card_calls) == 4:
+                    done.set()
+                return response
+
+        ctx = _FallbackContext({})
+        tracker = ActivityNoticeTracker(ctx, style="inline")
+        self.addCleanup(tracker.close)
+
+        # Turn 1: consent_required falls back cleanly to a single toast.
+        scope1 = {"session_id": "local-fb", "turn_id": "t1", "result": "abcdef"}
+        tracker.projection(scope1, "")
+        tracker.flush_turn(**scope1)
+        self.assertTrue(ctx.sent.wait(2))
+        self.assertEqual(ctx.posted, ["Switchyard: trimmed 6 B · 1 tool result · /switchyard wow"])
+
+        # Turns 2-4: rate_limited / timeout / post_failed stay silent (no fallback toast spam).
+        for idx in (2, 3, 4):
+            scope = {"session_id": "local-fb", "turn_id": f"t{idx}", "result": "abc"}
+            tracker.projection(scope, "")
+            tracker.flush_turn(**scope)
+        self.assertTrue(done.wait(2))
+        self.assertTrue(
+            self._wait_for(
+                lambda: ("local-fb", "t4") in tracker.turns and tracker.turns[("local-fb", "t4")].muted,
+                tracker,
+            )
+        )
+        self.assertEqual(len(card_calls), 4)
+        self.assertEqual(len(ctx.posted), 1)
+        self.assertEqual(ctx.handle.lines, [])
+
+    def test_toast_style_uses_post_message_even_when_post_card_is_available(self):
+        cards = []
+
+        class _BothContext(_Context):
+            def post_card(self, card):
+                cards.append(card)
+                return {"ok": True, "card_id": card["id"], "status": "queued"}
+
+        ctx = _BothContext({})
+        tracker = ActivityNoticeTracker(ctx, style="toast")
+        self.addCleanup(tracker.close)
+
+        scope = {"session_id": "local-toast", "turn_id": "t1", "result": "abc"}
+        tracker.projection(scope, "")
+        self.assertTrue(ctx.sent.wait(2))
+        tracker.flush_turn(**scope)
+        self.assertEqual(cards, [])
+        self.assertEqual(ctx.posted, ["Switchyard: trimmed 3 B · 1 tool result · /switchyard wow"])
+
+    def test_inline_mode_preserves_contextvars_and_guards_event_loop_and_nonlocal(self):
+        marker = contextvars.ContextVar("inline_notice_marker", default="unset")
+        surface = contextvars.ContextVar("inline_surface", default="discord")
+        seen = []
+        sent = threading.Event()
+
+        def post_card(card):
+            seen.append((marker.get(), card["id"]))
+            sent.set()
+            return {"ok": True, "card_id": card["id"], "status": "queued"}
+
+        ctx = SimpleNamespace(post_card=post_card, session_surface=surface.get)
+        tracker = ActivityNoticeTracker(ctx, style="inline")
+        self.addCleanup(tracker.close)
+
+        # Event loop stays silent.
+        async def on_loop():
+            scope = {"session_id": "local-ev", "turn_id": "loop-turn", "result": "abc"}
+            tracker.projection(scope, "")
+            tracker.flush_turn(**scope)
+
+        asyncio.run(on_loop())
+        self.assertEqual(seen, [])
+
+        # Non-local surface veto stays silent.
+        veto_scope = {"session_id": "local-ev", "turn_id": "discord-turn", "result": "abc"}
+        tracker.projection(veto_scope, "")
+        tracker.flush_turn(**veto_scope)
+        self.assertTrue(
+            self._wait_for(
+                lambda: ("local-ev", "discord-turn") in tracker.turns
+                and tracker.turns[("local-ev", "discord-turn")].muted,
+                tracker,
+            )
+        )
+        self.assertEqual(seen, [])
+
+        # Local surface preserves ContextVars across the worker thread.
+        s_tok = surface.set("local")
+        m_tok = marker.set("session-ctx-ok")
+        try:
+            ok_scope = {"session_id": "local-ev", "turn_id": "local-turn", "result": "abcd"}
+            tracker.projection(ok_scope, "")
+            tracker.flush_turn(**ok_scope)
+        finally:
+            marker.reset(m_tok)
+            surface.reset(s_tok)
+        self.assertTrue(sent.wait(2))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], "session-ctx-ok")
+
+    def test_desktop_plugin_guards_against_prose_spoofing(self):
+        plugin_js = Path(__file__).resolve().parent.parent / "desktop" / "plugin.js"
+        self.assertTrue(plugin_js.is_file(), "desktop/plugin.js must exist")
+        source = plugin_js.read_text(encoding="utf-8")
+        self.assertIn(f"'{INLINE_CARD_DIRECTIVE}'", source)
+        self.assertIn("TRANSCRIPT_DIRECTIVE_AREA", source)
+        # Anti-spoof guard: prose `::switchyard-notice{...}` carries non-empty `source`.
+        self.assertRegex(source, r"source\.length\s*>\s*0[\s\S]{0,60}return\s+source")
+        self.assertNotIn("dangerouslySetInnerHTML", source)
+
+    def test_desktop_plugin_passes_hermes_desktop_lint_when_hermes_available(self):
+        plugin_js = Path(__file__).resolve().parent.parent / "desktop" / "plugin.js"
+        source = plugin_js.read_text(encoding="utf-8")
+        try:
+            from hermes_cli.plugin_validate_desktop import desktop_review_findings, desktop_surface_findings
+        except ModuleNotFoundError as exc:
+            if exc.name in {"hermes_cli", "hermes_cli.plugin_validate_desktop"}:
+                self.skipTest(f"Hermes Desktop lint unavailable: {exc}")
+            raise
+        self.assertEqual(desktop_surface_findings(source), [])
+        self.assertEqual(desktop_review_findings(source), [])
 
     @staticmethod
     def _wait_for(predicate, tracker, timeout=2.0):

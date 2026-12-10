@@ -40,6 +40,7 @@ RELEASE_FILES = (
     "THIRD_PARTY.md",
     "__init__.py",
     "after-install.md",
+    "desktop/plugin.js",
     "docs/README.md",
     "docs/CONCEPTS.md",
     "docs/CONFIGURATION.md",
