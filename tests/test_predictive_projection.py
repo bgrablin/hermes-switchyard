@@ -128,7 +128,7 @@ class AsyncDecisionServiceTests(unittest.TestCase):
 
         self.assertTrue(service.submit("boom", lambda: (_ for _ in ()).throw(RuntimeError("UnscopedSecretError"))))
         service._entries["boom"][0].exception(timeout=5)
-        self.assertEqual(service.peek_ready_or_status("boom"), ("error", None, None))
+        self.assertEqual(service.peek_ready_or_status("boom"), ("error", None, {}))
         self.assertEqual(service.peek_ready_or_status("boom"), ("absent", None, None))
 
         short_ttl = AsyncDecisionService(max_pending=2, ttl_seconds=0.05)
@@ -593,9 +593,15 @@ class ProjectorTests(unittest.TestCase):
         self.projector.capture_intent(user_message="List the open issues", **SCOPE)
         with mock.patch.object(self.projector, "_decide", lambda *_: gate.wait(5)):
             self.projector.on_tool_start(tool_name="mcp_github_list_issues", turn_id="t1", tool_call_id="slow", **SCOPE)
-        self.assertIsNone(self.projector.transform_tool_result(
-            tool_name="mcp_github_list_issues", result=_issues(), turn_id="t1", tool_call_id="slow",
-            status="ok", **SCOPE))
+            scope = self.projector._scope(SCOPE["session_id"], SCOPE["task_id"])
+            intent_hash = self.projector._intent(scope)[1]
+            pending_future = self.service._entries[(scope, intent_hash, pp.PREWARM)][0]
+            self.assertFalse(pending_future.done())
+            self.assertIsNone(self.projector.transform_tool_result(
+                tool_name="mcp_github_list_issues", result=_issues(), turn_id="t1", tool_call_id="slow",
+                status="ok", **SCOPE))
+            self.assertFalse(pending_future.done())
+        self.assertEqual(pp.read_projection_history(data_dir=self.tmp)[-1]["outcome"], "miss_not_ready")
         # Different turn_id with reused tool_call_id cannot consume another turn's decision.
         self.projector.capture_intent(user_message="Summarize issue 3", **SCOPE)
         self.projector.on_tool_start(tool_name="mcp_github_list_issues", turn_id="t2", tool_call_id="c9", **SCOPE)
@@ -1054,9 +1060,12 @@ class ProjectorTests(unittest.TestCase):
     def test_client_factory_error_increments_jev_errors_and_logs_miss_error_for_parallel_calls(self):
         fail_state = {"fail": True}
         secret_detail = "private-detail-do-not-log"
+        fail_gate = threading.Event()
+        self.addCleanup(fail_gate.set)
 
         def flaky_factory():
             if fail_state["fail"]:
+                fail_gate.wait(5)
                 raise RuntimeError(f"UnscopedSecretError: {secret_detail}")
             return self.client
 
@@ -1064,6 +1073,7 @@ class ProjectorTests(unittest.TestCase):
         projector.capture_intent(user_message="List the top 5 release titles and URLs", **SCOPE)
         projector.on_tool_start(tool_name="web_search", args={"query": "q1"}, turn_id="t1", tool_call_id="c1", **SCOPE)
         projector.on_tool_start(tool_name="web_search", args={"query": "q2"}, turn_id="t1", tool_call_id="c2", **SCOPE)
+        fail_gate.set()
         self._settle()
 
         payload = json.dumps({
@@ -1135,6 +1145,8 @@ class ProjectorTests(unittest.TestCase):
         extract_body = (
             "# Releases\n\n"
             "Release v1.0.0 adds structured projection and cache-locked compaction.\n\n"
+            "If you see There was an error while loading. [Please reload this page](https://example.com/releases), "
+            "clear the stale session cookie and retry.\n\n"
             "There was an error while loading. [Please reload this page](https://example.com/releases).\n\n"
             + ("Release notes paragraph with verified details. " * 100)
             + "\n\nThere was an error while loading. [Please reload this page](https://example.com/releases).\n\n"
@@ -1188,7 +1200,8 @@ class ProjectorTests(unittest.TestCase):
         self.assertNotIn("You signed in with another tab", cleaned_content)
         self.assertNotIn("{{ message }}", cleaned_content)
         self.assertNotIn("Repository navigation", cleaned_content)
-        self.assertNotIn("Please reload this page", cleaned_content)
+        self.assertNotIn("\nThere was an error while loading. [Please reload this page]", cleaned_content)
+        self.assertIn("clear the stale session cookie and retry.", cleaned_content)
         self.assertNotIn("perform that action at this time", cleaned_content)
         self.assertNotIn("All rights reserved", cleaned_content)
         self.assertIn("# Releases", cleaned_content)

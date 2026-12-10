@@ -520,6 +520,24 @@ def _is_nav_chrome_heading(stripped: str) -> bool:
     return heading_text in _NAV_CHROME_HEADINGS
 
 
+def _is_inline_spa_error_widget(stripped: str) -> bool:
+    """Return True only for a standalone SPA reload-error widget line, never surrounding prose."""
+    if not stripped or len(stripped) > 220:
+        return False
+    low = " ".join(stripped.lower().split())
+    prefix = f"{_INLINE_SPA_ERROR_PHRASE}("
+    if not low.startswith(prefix):
+        return False
+    tail = low[len(prefix) :]
+    if tail.endswith(")."):
+        url_part = tail[:-2]
+    elif tail.endswith(")"):
+        url_part = tail[:-1]
+    else:
+        return False
+    return bool(url_part) and " " not in url_part and ")" not in url_part and "(" not in url_part
+
+
 def _is_chrome_boilerplate_line(stripped: str, *, strip_images: bool = False) -> bool:
     """Detect obvious standalone nav/cookie/session/footer chrome outside code fences in O(n)."""
     if not stripped:
@@ -695,7 +713,7 @@ def _strip_page_chrome(
             if blank_run <= 1 and out:
                 out.append("")
             continue
-        if len(stripped) <= 220 and _INLINE_SPA_ERROR_PHRASE in " ".join(stripped.lower().split()):
+        if _is_inline_spa_error_widget(stripped):
             continue
         blank_run = 0
         out.append(raw_line)
@@ -969,8 +987,8 @@ class PredictiveProjector:
             state = {"intent": intent[0], "schema_version": version, "field_groups": _field_groups(version)}
             self.service.submit(
                 key,
-                functools.partial(self._decide, state, version, decision_key=key, decision_gen=gen),
-                metadata={"schema": version, "intent_hash": intent[1]},
+                functools.partial(self._run_decision, key, gen, state, version),
+                metadata={"schema": version, "intent_hash": intent[1], "gen": gen},
             )
 
     def _intent(self, scope: tuple[str, ...] | None) -> tuple[str, str] | None:
@@ -1016,14 +1034,20 @@ class PredictiveProjector:
             pass
         return None
 
-    def _decide(
+    def _run_decision(
         self,
+        key: tuple[tuple[str, ...], str, str],
+        gen: int,
         state: dict[str, Any],
         version: str,
-        *,
-        decision_key: tuple[tuple[str, ...], str, str] | None = None,
-        decision_gen: int | None = None,
     ) -> list[str] | dict[str, list[str]]:
+        try:
+            return self._decide(state, version)
+        except Exception:
+            self._record_failed_decision(key, gen=gen)
+            raise
+
+    def _decide(self, state: dict[str, Any], version: str) -> list[str] | dict[str, list[str]]:
         if not self.enabled():
             return {} if version == PREWARM else []
         client: Any = None
@@ -1036,8 +1060,6 @@ class PredictiveProjector:
                 response = client.decide(state, QUESTIONS[version], public_or_sanitized_data_ack=True)
         except Exception as exc:
             self._count("jev_errors")
-            if decision_key is not None:
-                self._record_failed_decision(decision_key, gen=decision_gen)
             self._warn_worker_error(exc)
             raise
         finally:
@@ -1061,14 +1083,15 @@ class PredictiveProjector:
             ((scope, intent_hash, version), False),
             ((scope, intent_hash, PREWARM), True),
         ):
-            status, value, _ = self.service.peek_ready_or_status(key)
+            status, value, meta = self.service.peek_ready_or_status(key)
             if status == "ready":
                 policy = value.get(version) if is_prewarm and isinstance(value, dict) else value
                 if isinstance(policy, list):
                     return policy, "ready"
             elif status == "error":
                 saw_error = True
-                self._record_failed_decision(key)
+                gen = meta.get("gen") if isinstance(meta, dict) and type(meta.get("gen")) is int else None
+                self._record_failed_decision(key, gen=gen)
         if saw_error:
             return None, "miss_error"
         with self._lock:

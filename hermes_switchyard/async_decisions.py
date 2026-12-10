@@ -152,7 +152,7 @@ class AsyncDecisionService:
             if future.cancelled() or future.exception() is not None:
                 self._entries.pop(key)
                 self._counts["errors"] += 1
-                return "error", None, None
+                return "error", None, metadata
             if time.monotonic() - at > self._ttl:
                 self._entries.pop(key)
                 self._counts["errors"] += 1
