@@ -128,6 +128,39 @@ MAX_OPERATION_RETRIES = 4
 HOSTED_ERROR_DETAILS = receipt_state.HOSTED_ERROR_DETAILS
 # Closed set of retry reasons recorded in call metadata.
 TRANSPORT_RETRY_REASONS = frozenset({"stale_connection", "http_429", "http_529"})
+# Closed set of local checks behind a ``validation_failure``. A reason names the
+# check that failed, never provider text; it is logged and never written to a receipt.
+VALIDATION_FAILURE_REASONS = frozenset(
+    {
+        "request_budget_bytes",
+        "request_not_json",
+        "response_nonfinite_number",
+        "response_identifier_invalid",
+        "resolved_model_invalid",
+        "resolved_model_mismatch",
+        "answer_keys_mismatch",
+        "answer_type_mismatch",
+        "choice_unexpected_fields",
+        "choice_criteria_invalid",
+        "choice_outside_criteria",
+        "choice_probabilities_invalid",
+        "choice_confidence_invalid",
+        "choice_not_most_probable",
+        "score_unexpected_fields",
+        "score_criteria_invalid",
+        "score_value_invalid",
+        "score_legend_mismatch",
+        "score_probabilities_invalid",
+        "score_weighted_mismatch",
+        "score_confidence_invalid",
+        "noul_unexpected_fields",
+        "noul_value_invalid",
+        "usage_cost_invalid",
+        "latency_invalid",
+    }
+)
+# Response fields a score answer may carry. Only ``score`` is required.
+_SCORE_FIELDS = frozenset({"score", "legend", "probabilities", "confidence"})
 # A default log shows at most one WARNING per failure sub-code per interval.
 HOSTED_FAILURE_WARNING_INTERVAL_SECONDS = 300.0
 _WARNING_LOCK = threading.Lock()
@@ -168,6 +201,33 @@ class JevRequestError(RuntimeError):
     def __init__(self, message: str, *, detail: str) -> None:
         super().__init__(message)
         self.detail = detail if detail in HOSTED_ERROR_DETAILS else "unknown"
+
+
+class _JevValidationError(ValueError):
+    """A local Jev request or response check failed.
+
+    It is still a ``ValueError`` and still maps to ``validation_failure``.
+    ``reason`` is one member of VALIDATION_FAILURE_REASONS, or None, and never
+    carries provider text.
+    """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason if reason in VALIDATION_FAILURE_REASONS else None
+
+
+def _finite_number(value: Any) -> bool:
+    """True for a finite int or float that is not a bool."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an int too large for a float
+        return False
+
+
+def _unit_number(value: Any) -> bool:
+    return _finite_number(value) and 0 <= value <= 1
 
 
 def endpoint_for_model(model: Any) -> str | None:
@@ -259,23 +319,55 @@ def hosted_error_detail(exc: BaseException | None) -> str:
     return "unknown"
 
 
-def _warn_hosted_failure(detail: str) -> None:
-    """Log one WARNING per sub-code per interval; count the suppressed ones."""
+def hosted_error_reason(exc: BaseException | None) -> str | None:
+    """Return the closed-set check behind a ``validation_failure``, or None.
+
+    Like ``hosted_error_detail`` this reads only the typed ``reason`` set by
+    this module, never exception or provider text.
+    """
+    seen = 0
+    while exc is not None and seen < 8:
+        seen += 1
+        if isinstance(exc, PartialAccountingError) and exc.__cause__ is not None:
+            exc = exc.__cause__
+            continue
+        if isinstance(exc, _JevValidationError) and exc.reason in VALIDATION_FAILURE_REASONS:
+            return exc.reason
+        return None
+    return None
+
+
+def _warn_hosted_failure(detail: str, reason: str | None = None) -> None:
+    """Log one WARNING per sub-code (and reason) per interval; count the suppressed ones.
+
+    A ``reason`` is logged only when it is a member of VALIDATION_FAILURE_REASONS,
+    so exception and provider text never reach the log.
+    """
     if detail == "host_cancelled":
         return
+    safe_reason = reason if type(reason) is str and reason in VALIDATION_FAILURE_REASONS else None
+    key = detail if safe_reason is None else f"{detail}:{safe_reason}"
     now = time.monotonic()
     with _WARNING_LOCK:
-        last = _WARNING_LAST.get(detail)
+        last = _WARNING_LAST.get(key)
         if last is not None and now - last < HOSTED_FAILURE_WARNING_INTERVAL_SECONDS:
-            _WARNING_SUPPRESSED[detail] = _WARNING_SUPPRESSED.get(detail, 0) + 1
+            _WARNING_SUPPRESSED[key] = _WARNING_SUPPRESSED.get(key, 0) + 1
             return
-        suppressed = _WARNING_SUPPRESSED.pop(detail, 0)
-        _WARNING_LAST[detail] = now
-    logger.warning(
-        "Jev hosted request failed (%s); %d similar failures suppressed since the last warning.",
-        detail,
-        suppressed,
-    )
+        suppressed = _WARNING_SUPPRESSED.pop(key, 0)
+        _WARNING_LAST[key] = now
+    if safe_reason is None:
+        logger.warning(
+            "Jev hosted request failed (%s); %d similar failures suppressed since the last warning.",
+            detail,
+            suppressed,
+        )
+    else:
+        logger.warning(
+            "Jev hosted request failed (%s:%s); %d similar failures suppressed since the last warning.",
+            detail,
+            safe_reason,
+            suppressed,
+        )
 
 
 def _reset_warning_rate_limit() -> None:
@@ -607,7 +699,9 @@ def _parse_error_body(raw: bytes) -> dict[str, Any] | None:
 
 def _reject_nonfinite_values(value: Any) -> None:
     if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError("non-finite JSON number is not allowed")
+        raise _JevValidationError(
+            "non-finite JSON number is not allowed", reason="response_nonfinite_number"
+        )
     if isinstance(value, dict):
         for key, item in value.items():
             if type(key) is not str:
@@ -630,9 +724,14 @@ def _strip_response_controls(result: dict[str, Any]) -> dict[str, Any]:
     canonical_id = result.get("request_id")
     if wire_id is not None:
         if type(wire_id) is not str or not 0 < len(wire_id) <= 128 or not wire_id.isprintable():
-            raise ValueError("Jev response identifier is not a bounded printable string")
+            raise _JevValidationError(
+                "Jev response identifier is not a bounded printable string",
+                reason="response_identifier_invalid",
+            )
         if canonical_id is not None and canonical_id != wire_id:
-            raise ValueError("Jev response carries contradictory identifiers")
+            raise _JevValidationError(
+                "Jev response carries contradictory identifiers", reason="response_identifier_invalid"
+            )
         canonical_id = wire_id
     stripped = {key: result[key] for key in _RESPONSE_FIELDS if key in result}
     if canonical_id is not None:
@@ -1023,7 +1122,9 @@ class DecisionClient:
         try:
             body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (TypeError, ValueError):
-            raise ValueError("Jev request contains a non-JSON value") from None
+            raise _JevValidationError(
+                "Jev request contains a non-JSON value", reason="request_not_json"
+            ) from None
         path = self._url.path or "/"
         if self._url.query:
             path += f"?{self._url.query}"
@@ -1082,9 +1183,14 @@ class DecisionClient:
 
     def _validate_resolved_model(self, resolved: Any) -> str:
         if not _valid_model_slug(resolved, self.endpoint):
-            raise ValueError("Jev provider resolved a model outside the allowed aliases")
+            raise _JevValidationError(
+                "Jev provider resolved a model outside the allowed aliases",
+                reason="resolved_model_invalid",
+            )
         if resolved not in _RESOLUTIONS[self.endpoint][self.model]:
-            raise ValueError("Jev provider resolved a different allowed alias")
+            raise _JevValidationError(
+                "Jev provider resolved a different allowed alias", reason="resolved_model_mismatch"
+            )
         return resolved
 
     @staticmethod
@@ -1094,7 +1200,7 @@ class DecisionClient:
         if "cost" in usage:
             cost = usage["cost"]
             if type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0:
-                raise ValueError("Invalid Jev usage cost")
+                raise _JevValidationError("Invalid Jev usage cost", reason="usage_cost_invalid")
         return receipt_state.safe_usage(usage)
 
     @staticmethod
@@ -1142,7 +1248,9 @@ class DecisionClient:
         if self.endpoint == DEFAULT_ENDPOINT:
             payload["provider"] = {"allow_fallbacks": False}
         if len(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")) > MAX_REQUEST_BYTES:
-            raise ValueError("Jev request exceeds the bounded serialized request budget")
+            raise _JevValidationError(
+                "Jev request exceeds the bounded serialized request budget", reason="request_budget_bytes"
+            )
         return payload
 
     def _decide_single(self, state: Any, questions: dict[str, dict[str, Any]]) -> dict:
@@ -1160,7 +1268,10 @@ class DecisionClient:
         if not isinstance(answers, dict):
             raise TypeError("Jev response has no answers object")
         if any(type(key) is not str for key in answers) or set(answers) != set(questions):
-            raise ValueError("Jev response answer keys do not exactly match the requested questions")
+            raise _JevValidationError(
+                "Jev response answer keys do not exactly match the requested questions",
+                reason="answer_keys_mismatch",
+            )
         validated_answers: dict[str, dict[str, Any]] = {}
         for name, question in questions.items():
             answer = answers.get(name)
@@ -1170,29 +1281,34 @@ class DecisionClient:
             answer_type = answer.get("type")
             if answer_type is not None:
                 if answer_type != question_type:
-                    raise ValueError(f"Jev answer {name} type does not match the requested question")
+                    raise _JevValidationError(
+                        f"Jev answer {name} type does not match the requested question",
+                        reason="answer_type_mismatch",
+                    )
                 answer = {key: value for key, value in answer.items() if key != "type"}
             if question_type == "choice":
                 if set(answer) != {"choice", "probabilities", "confidence"}:
-                    raise ValueError(f"Jev choice {name} has unexpected response fields")
+                    raise _JevValidationError(
+                        f"Jev choice {name} has unexpected response fields", reason="choice_unexpected_fields"
+                    )
                 self._validate_choice(name, answer, question["criteria"])
                 validated_answers[name] = {
                     key: answer[key] for key in ("choice", "probabilities", "confidence")
                 }
             elif question_type == "score":
-                if set(answer) != {"score", "legend", "probabilities", "confidence"}:
-                    raise ValueError(f"Jev score {name} has unexpected response fields")
-                self._validate_score(name, answer, question["criteria"])
-                validated_answers[name] = {
-                    key: answer[key]
-                    for key in ("score", "legend", "probabilities", "confidence")
-                }
+                if set(answer) - _SCORE_FIELDS:
+                    raise _JevValidationError(
+                        f"Jev score {name} has unexpected response fields", reason="score_unexpected_fields"
+                    )
+                validated_answers[name] = self._validate_score(name, answer, question["criteria"])
             else:
                 if set(answer) != {"noul"}:
-                    raise ValueError(f"Jev noul {name} has unexpected response fields")
+                    raise _JevValidationError(
+                        f"Jev noul {name} has unexpected response fields", reason="noul_unexpected_fields"
+                    )
                 value = answer.get("noul")
-                if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or not 0 <= value <= 1:
-                    raise ValueError(f"Invalid noul answer {name}")
+                if not _unit_number(value):
+                    raise _JevValidationError(f"Invalid noul answer {name}", reason="noul_value_invalid")
                 validated_answers[name] = {"noul": value}
         result["answers"] = validated_answers
         result["usage"] = self._validate_usage(result.get("usage", {}))
@@ -1200,7 +1316,7 @@ class DecisionClient:
         if latency is None:
             latency = round((time.perf_counter() - started) * 1000, 1)
         elif type(latency) not in (int, float) or not math.isfinite(latency) or latency < 0:
-            raise ValueError("Invalid Jev latency")
+            raise _JevValidationError("Invalid Jev latency", reason="latency_invalid")
         result["latency_ms"] = float(latency)
         if call_retries:
             result["transport_retries"] = dict(call_retries)
@@ -1267,7 +1383,7 @@ class DecisionClient:
                 call = self._decide_single(state, batch)
             except Exception as exc:
                 if not _DEFER_HOSTED_WARNING.get():
-                    _warn_hosted_failure(hosted_error_detail(exc))
+                    _warn_hosted_failure(hosted_error_detail(exc), hosted_error_reason(exc))
                 if partial:
                     raise PartialAccountingError(
                         "Jev provider request failed after "
@@ -1322,52 +1438,101 @@ class DecisionClient:
     @staticmethod
     def _validate_choice(name: str, answer: dict, criteria: dict) -> None:
         if not isinstance(criteria, dict) or not criteria:
-            raise ValueError(f"Jev choice {name} has no offered criteria")
+            raise _JevValidationError(
+                f"Jev choice {name} has no offered criteria", reason="choice_criteria_invalid"
+            )
         choice = answer.get("choice")
         probabilities = answer.get("probabilities")
-        confidence = answer.get("confidence")
-        numbers = [] if not isinstance(probabilities, dict) else [*probabilities.values(), confidence]
-        valid = (
-            choice in criteria
-            and isinstance(probabilities, dict)
+        if choice not in criteria:
+            raise _JevValidationError(
+                f"Jev choice {name} is outside the offered criteria", reason="choice_outside_criteria"
+            )
+        if not (
+            isinstance(probabilities, dict)
             and set(probabilities) == set(criteria)
-            and all(type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1 for value in numbers)
+            and all(_unit_number(value) for value in probabilities.values())
             and abs(sum(probabilities.values()) - 1) < 0.02
-            and probabilities[choice] >= max(probabilities.values()) - 1e-6
-        )
-        if not valid:
-            raise ValueError(f"Jev choice {name} is outside the offered criteria")
+        ):
+            raise _JevValidationError(
+                f"Jev choice {name} has an invalid probability distribution",
+                reason="choice_probabilities_invalid",
+            )
+        if not _unit_number(answer.get("confidence")):
+            raise _JevValidationError(
+                f"Invalid Jev choice confidence {name}", reason="choice_confidence_invalid"
+            )
+        if probabilities[choice] < max(probabilities.values()) - 1e-6:
+            raise _JevValidationError(
+                f"Jev choice {name} is not its most probable criterion", reason="choice_not_most_probable"
+            )
 
     @staticmethod
-    def _validate_score(name: str, answer: dict, criteria: list) -> None:
+    def _validate_score(name: str, answer: dict, criteria: list) -> dict[str, Any]:
+        """Validate a score answer and return the fields it carries, in canonical order.
+
+        Only ``score`` is required. ``legend``, ``probabilities`` and ``confidence``
+        are optional in the Decisions API, but each one present must still match
+        the offered criteria, so a relabeled legend or an inconsistent distribution
+        fails. A list legend is normalized to the ``{"0": ..., "1": ...}`` form.
+        Rounding a distribution to two decimals moves each bucket by up to 0.005,
+        so the sum and weighted-score checks allow that error on an N-level scale.
+        """
         if not isinstance(criteria, list) or not 2 <= len(criteria) <= 10:
-            raise ValueError(f"Jev score {name} has invalid ordered criteria")
+            raise _JevValidationError(
+                f"Jev score {name} has invalid ordered criteria", reason="score_criteria_invalid"
+            )
+        levels = len(criteria)
+        expected_keys = {str(index) for index in range(levels)}
         score = answer.get("score")
-        legend = answer.get("legend")
-        probabilities = answer.get("probabilities")
-        confidence = answer.get("confidence")
-        if not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(float(score)):
-            raise ValueError(f"Invalid Jev score answer {name}")
+        if not _finite_number(score):
+            raise _JevValidationError(f"Invalid Jev score answer {name}", reason="score_value_invalid")
         score_value = float(score)
-        if not isinstance(confidence, (int, float)) or isinstance(confidence, bool) or not math.isfinite(float(confidence)):
-            raise ValueError(f"Invalid Jev score confidence {name}")
-        confidence_value = float(confidence)
-        expected_keys = {str(index) for index in range(len(criteria))}
-        if not (
-            0 <= score_value <= len(criteria) - 1
-            and isinstance(legend, dict)
-            and set(legend) == expected_keys
-            and isinstance(probabilities, dict)
-            and set(probabilities) == expected_keys
-            and all(type(value) in (int, float) and math.isfinite(float(value)) and 0 <= float(value) <= 1 for value in probabilities.values())
-            and 0 <= confidence_value <= 1
-            and abs(sum(float(value) for value in probabilities.values()) - 1) < 0.02
-            and all(legend[str(index)] == criterion for index, criterion in enumerate(criteria))
-        ):
-            raise ValueError(f"Jev score {name} is outside the offered criteria")
-        weighted = sum(index * float(probabilities[str(index)]) for index in range(len(criteria)))
-        if abs(score_value - weighted) > 0.02:
-            raise ValueError(f"Jev score {name} is inconsistent with its probability distribution")
+        if not 0 <= score_value <= levels - 1:
+            raise _JevValidationError(
+                f"Jev score {name} is outside the offered criteria", reason="score_value_invalid"
+            )
+        validated: dict[str, Any] = {"score": score}
+        legend = answer.get("legend")
+        if legend is not None:
+            if isinstance(legend, list):
+                legend = {str(index): label for index, label in enumerate(legend)}
+            if not (
+                isinstance(legend, dict)
+                and set(legend) == expected_keys
+                and all(legend[str(index)] == criterion for index, criterion in enumerate(criteria))
+            ):
+                raise _JevValidationError(
+                    f"Jev score {name} legend does not match the offered criteria",
+                    reason="score_legend_mismatch",
+                )
+            validated["legend"] = legend
+        probabilities = answer.get("probabilities")
+        if probabilities is not None:
+            if not (
+                isinstance(probabilities, dict)
+                and set(probabilities) == expected_keys
+                and all(_unit_number(value) for value in probabilities.values())
+                and abs(math.fsum(probabilities.values()) - 1) <= max(0.02, 0.005 * levels + 0.01)
+            ):
+                raise _JevValidationError(
+                    f"Jev score {name} has an invalid probability distribution",
+                    reason="score_probabilities_invalid",
+                )
+            weighted = math.fsum(index * probabilities[str(index)] for index in range(levels))
+            if abs(score_value - weighted) > max(0.02, 0.005 * (levels * (levels - 1) / 2.0) + 0.01):
+                raise _JevValidationError(
+                    f"Jev score {name} is inconsistent with its probability distribution",
+                    reason="score_weighted_mismatch",
+                )
+            validated["probabilities"] = probabilities
+        confidence = answer.get("confidence")
+        if confidence is not None:
+            if not _unit_number(confidence):
+                raise _JevValidationError(
+                    f"Invalid Jev score confidence {name}", reason="score_confidence_invalid"
+                )
+            validated["confidence"] = confidence
+        return validated
 
     def close(self) -> None:
         """Close a connection this client holds; shared idle connections stay pooled."""

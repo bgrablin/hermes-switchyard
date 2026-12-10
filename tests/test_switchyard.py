@@ -524,6 +524,174 @@ class RoutingTests(unittest.TestCase):
                 self.assertIsNone(result["total_usage"].get("cost"))
 
 
+_RETENTION = ["Safe to replace", "Low utility", "Moderate utility", "Critical"]
+_SCORE_QUESTION = {"retention": {
+    "type": "score", "instructions": "How much must the block stay verbatim?", "criteria": list(_RETENTION),
+}}
+
+
+def _score_client(*answers):
+    """A client whose Nth request answers every question with ``answers[N]`` (the last repeats)."""
+    calls = []
+
+    def transport(payload):
+        calls.append(payload)
+        answer = answers[min(len(calls), len(answers)) - 1]
+        return {
+            "model": "typesafe/jev-1.13",
+            "answers": {name: dict(answer) for name in payload["questions"]},
+            "usage": {"cost": 0.001},
+        }
+
+    return DecisionClient(api_key="test-key", transport=transport)
+
+
+class ScoreValidationTests(unittest.TestCase):
+    """A score answer needs only ``score``; any optional field it sends must still match."""
+
+    def setUp(self):
+        warn = mock.patch.object(client_module, "_warn_hosted_failure")
+        self.warn = warn.start()
+        self.addCleanup(warn.stop)
+
+    def decide(self, answer):
+        return _score_client(answer).decide("public", _SCORE_QUESTION)["answers"]["retention"]
+
+    def rejected(self, answer):
+        """Return the closed-set reason a rejected answer was logged with."""
+        with self.assertRaises(ValueError) as caught:
+            _score_client(answer).decide("public", _SCORE_QUESTION)
+        reason = client_module.hosted_error_reason(caught.exception)
+        self.assertEqual(client_module.hosted_error_detail(caught.exception), "validation_failure")
+        self.warn.assert_called_with("validation_failure", reason)
+        return reason
+
+    def test_only_score_is_required_and_only_sent_fields_are_returned(self):
+        self.assertEqual(self.decide({"score": 2}), {"score": 2})
+        self.assertEqual(self.decide({"type": "score", "score": 1.0, "confidence": 0.6}),
+                         {"score": 1.0, "confidence": 0.6})
+        self.assertEqual(self.decide({"score": 0, "legend": None, "probabilities": None, "confidence": None}),
+                         {"score": 0})
+        full = {
+            "score": 1.0,
+            "legend": {str(index): label for index, label in enumerate(_RETENTION)},
+            "probabilities": {"0": 0.1, "1": 0.8, "2": 0.1, "3": 0.0},
+            "confidence": 0.8,
+        }
+        answer = self.decide(dict(full))
+        self.assertEqual(answer, full)  # a complete answer is returned exactly as before
+        self.assertEqual(list(answer), ["score", "legend", "probabilities", "confidence"])
+        self.warn.assert_not_called()
+
+    def test_list_legend_is_normalized_and_relabeling_is_still_rejected(self):
+        self.assertEqual(self.decide({"score": 3, "legend": list(_RETENTION)})["legend"],
+                         {"0": _RETENTION[0], "1": _RETENTION[1], "2": _RETENTION[2], "3": _RETENTION[3]})
+        relabeled = [_RETENTION[0], "Somewhat useful", *_RETENTION[2:]]
+        for legend in (
+            relabeled,
+            list(reversed(_RETENTION)),
+            _RETENTION[:3],
+            {str(index): label for index, label in enumerate(relabeled)},
+            {str(index): label for index, label in enumerate(_RETENTION[:3])},
+            "Critical",
+        ):
+            with self.subTest(legend=legend):
+                self.assertEqual(self.rejected({"score": 3, "legend": legend}), "score_legend_mismatch")
+
+    def test_two_decimal_rounding_on_a_four_level_scale_is_tolerated(self):
+        # The exact distribution 1/8, 3/8, 3/8, 1/8 has weighted score 1.5. Rounded up to two
+        # decimals it reads 0.13, 0.38, 0.38, 0.13: sum 1.02 and weighted score 1.53 (diff 0.03).
+        rounded = {"0": 0.13, "1": 0.38, "2": 0.38, "3": 0.13}
+        answer = self.decide({"score": 1.5, "probabilities": rounded, "confidence": 0.7})
+        self.assertEqual(answer, {"score": 1.5, "probabilities": rounded, "confidence": 0.7})
+        # A score 0.20 away from its own distribution is still inconsistent.
+        self.assertEqual(self.rejected({"score": 1.33, "probabilities": rounded}), "score_weighted_mismatch")
+        self.assertEqual(self.rejected({"score": 0.5, "probabilities": rounded}), "score_weighted_mismatch")
+        # A sum 0.05 off is more than four rounded buckets can explain.
+        off = {"0": 0.15, "1": 0.4, "2": 0.35, "3": 0.15}
+        self.assertEqual(self.rejected({"score": 1.55, "probabilities": off}), "score_probabilities_invalid")
+
+    def test_unknown_fields_and_invalid_values_fail_with_closed_reasons(self):
+        cases = (
+            ({"score": 1, "explanation": "PROVIDER_PRIVATE_MARKER"}, "score_unexpected_fields"),
+            ({"legend": list(_RETENTION)}, "score_value_invalid"),
+            ({"score": True}, "score_value_invalid"),
+            ({"score": "2"}, "score_value_invalid"),
+            ({"score": 3.5}, "score_value_invalid"),
+            ({"score": -0.1}, "score_value_invalid"),
+            ({"score": 10**400}, "score_value_invalid"),
+            ({"score": 1, "confidence": 1.5}, "score_confidence_invalid"),
+            ({"score": 1, "confidence": False}, "score_confidence_invalid"),
+            ({"score": 1, "probabilities": {"0": 1.0}}, "score_probabilities_invalid"),
+            ({"score": 1, "probabilities": [0.25, 0.25, 0.25, 0.25]}, "score_probabilities_invalid"),
+            ({"score": 1, "probabilities": {"0": 0.5, "1": 0.5, "2": -0.0001, "3": 0.0}},
+             "score_probabilities_invalid"),
+        )
+        for answer, reason in cases:
+            with self.subTest(answer=answer):
+                self.assertEqual(self.rejected(answer), reason)
+                self.assertIn(reason, client_module.VALIDATION_FAILURE_REASONS)
+
+    def test_partial_accounting_failure_keeps_the_validation_reason(self):
+        questions = {f"q{index}": dict(_SCORE_QUESTION["retention"]) for index in range(256)}
+        with self.assertRaises(client_module.PartialAccountingError) as caught:
+            _score_client({"score": 1}, {"score": 9}).decide("public", questions)
+        self.assertEqual(len(caught.exception.partial), 1)
+        self.assertEqual(client_module.hosted_error_detail(caught.exception), "validation_failure")
+        self.assertEqual(client_module.hosted_error_reason(caught.exception), "score_value_invalid")
+        self.warn.assert_called_once_with("validation_failure", "score_value_invalid")
+
+
+class ValidationReasonWarningTests(unittest.TestCase):
+    def setUp(self):
+        client_module._reset_warning_rate_limit()
+        self.addCleanup(client_module._reset_warning_rate_limit)
+
+    def test_decide_warning_names_the_check_without_exception_or_provider_text(self):
+        answer = {"score": 1, "explanation": "PROVIDER_PRIVATE_MARKER"}
+        with self.assertLogs(client_module.logger, level="WARNING") as logs:
+            for _ in range(2):
+                with self.assertRaises(ValueError) as caught:
+                    _score_client(answer).decide("public", _SCORE_QUESTION)
+        self.assertEqual([record.getMessage() for record in logs.records], [
+            "Jev hosted request failed (validation_failure:score_unexpected_fields); "
+            "0 similar failures suppressed since the last warning.",
+        ])
+        self.assertIn("retention", str(caught.exception))  # the local message is unchanged...
+        self.assertNotIn("PROVIDER_PRIVATE_MARKER", logs.output[0])  # ...and never logged
+
+    def test_reasons_are_closed_set_rate_limited_and_one_argument_callers_still_work(self):
+        clock = [1_000.0]
+        warn = client_module._warn_hosted_failure
+        with (
+            mock.patch.object(client_module.time, "monotonic", side_effect=lambda: clock[0]),
+            self.assertLogs(client_module.logger, level="WARNING") as logs,
+        ):
+            warn("validation_failure", "score_legend_mismatch")
+            warn("validation_failure", "score_legend_mismatch")
+            warn("validation_failure", "score_weighted_mismatch")
+            warn("validation_failure", "PROVIDER_PRIVATE_MARKER is not a reason")
+            warn("validation_failure")
+            warn("timeout")
+            warn("host_cancelled", "score_value_invalid")
+            clock[0] += client_module.HOSTED_FAILURE_WARNING_INTERVAL_SECONDS + 1
+            warn("validation_failure", "score_legend_mismatch")
+        self.assertEqual([record.getMessage().split(" since ")[0] for record in logs.records], [
+            "Jev hosted request failed (validation_failure:score_legend_mismatch); 0 similar failures suppressed",
+            "Jev hosted request failed (validation_failure:score_weighted_mismatch); 0 similar failures suppressed",
+            "Jev hosted request failed (validation_failure); 0 similar failures suppressed",
+            "Jev hosted request failed (timeout); 0 similar failures suppressed",
+            "Jev hosted request failed (validation_failure:score_legend_mismatch); 1 similar failures suppressed",
+        ])
+        self.assertNotIn("PROVIDER_PRIVATE_MARKER", "\n".join(logs.output))
+
+    def test_other_failures_carry_no_reason(self):
+        self.assertIsNone(client_module.hosted_error_reason(ValueError("Jev score q is outside")))
+        self.assertIsNone(client_module.hosted_error_reason(client_module.JevRequestError("x", detail="http_5xx")))
+        self.assertIsNone(client_module.hosted_error_reason(None))
+        self.assertIsNone(client_module._JevValidationError("x", reason="free text").reason)
+
+
 class ClientTests(unittest.TestCase):
     def test_score_answers_are_supported_and_validated(self):
         question = {

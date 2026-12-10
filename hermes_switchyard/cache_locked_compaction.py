@@ -22,6 +22,10 @@ scored tool results and superseded assistant text with a one-line tombstone, wit
 an auxiliary LLM call, and keeps every message, so tool_call pairing stays valid.
 The inherited LLM summarizer runs only for a forced ``/compress`` or at or above the
 stock threshold; a cold-cache pass below it never calls an LLM.
+
+Each scored batch, deferral, trigger and compaction also appends one closed-set record
+to a bounded local ``compaction-history.jsonl`` (event name, counts, sanitized session id;
+never message text), so a separate ``status`` process can report retained totals.
 """
 
 from __future__ import annotations
@@ -29,18 +33,24 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
+import json
+import os
 import re
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Callable
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
+from . import receipt_history, receipt_state
 from .async_decisions import AsyncDecisionService
 from .client import request_budget_scope
 from .egress_redaction import redact_for_jev
 from .host_compat import context_compressor_base, host_cache_phase
 from .reasoning_effort_adapter import _effort_scan_reason
+from .tool_history import _is_safe_directory, _is_safe_regular_file
 
 ENGINE_NAME = "switchyard-cache-locked"
 # A response that read or wrote at least this many cached tokens leaves a warm cache behind.
@@ -76,6 +86,27 @@ RETENTION_CRITERIA = [
 ]
 _TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _ERROR_LINE_RE = re.compile(r"error|exception|traceback|failed|failure|denied|not found|no such", re.IGNORECASE)
+
+COMPACTION_HISTORY_FILENAME = "compaction-history.jsonl"
+COMPACTION_HISTORY_LOCK = "compaction-history.lock"
+COMPACTION_HISTORY_SCHEMA = 1
+COMPACTION_HISTORY_MAX_RECORDS = 500
+COMPACTION_HISTORY_MAX_BYTES = 256 * 1024
+COMPACTION_HISTORY_COMPACT_SLACK_RECORDS = 64
+COMPACTION_EVENTS = frozenset({
+    "batch_scored", "batch_error", "batch_dropped", "warm_deferral", "cold_proactive_trigger",
+    "extractive_compaction", "fallback_compaction",
+})
+_HISTORY_COUNT_FIELDS = ("blocks_scored", "tombstones_written", "reclaimed_bytes", "jev_calls", "jev_errors")
+_HISTORY_RECORD_FIELDS = frozenset({"schema", "recorded_at", "event", "session_id", *_HISTORY_COUNT_FIELDS})
+# should_compress() decision -> (shared counter, history event).
+_PHASE_EVENTS = {
+    "warm_cache_deferred": ("warm_deferrals", "warm_deferral"),
+    "cold_cache_proactive": ("cold_proactive_triggers", "cold_proactive_trigger"),
+}
+_COMPACTION_EVENT_FOR = {"extractive_compactions": "extractive_compaction",
+                         "fallback_compactions": "fallback_compaction"}
+_LAST_HISTORY_LINE_COUNT: tuple[str, int, int, int, int] | None = None
 
 _ContextEngineBase = context_compressor_base()
 # True when the base is Hermes' ContextCompressor: its compress() is the LLM summarizer.
@@ -202,14 +233,210 @@ def _clue(text: str, kind: str) -> str:
     return clue if len(clue) <= 100 else clue[:99] + "…"
 
 
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+# -- bounded local history ----------------------------------------------------
+def compaction_history_path() -> Path | None:
+    """Profile-owned ``compaction-history.jsonl``, or None when Hermes storage is unavailable."""
+    try:
+        base = receipt_state._plugin_data_dir()
+        return base.expanduser() / COMPACTION_HISTORY_FILENAME if base is not None else None
+    except Exception:  # noqa: BLE001 -- history is diagnostic; an unusable profile path disables it
+        return None
+
+
+def build_compaction_record(
+    event: Any, *, blocks_scored: Any = 0, tombstones_written: Any = 0, reclaimed_bytes: Any = 0,
+    jev_calls: Any = 0, jev_errors: Any = 0, session_id: Any = None, now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """One closed-set record (event, counts, sanitized session id), or None for an unknown event."""
+    if type(event) is not str or event not in COMPACTION_EVENTS:
+        return None
+    counts = {"blocks_scored": blocks_scored, "tombstones_written": tombstones_written,
+              "reclaimed_bytes": reclaimed_bytes, "jev_calls": jev_calls, "jev_errors": jev_errors}
+    return {
+        "schema": COMPACTION_HISTORY_SCHEMA,
+        "recorded_at": receipt_history.format_timestamp(now or datetime.now(timezone.utc)),
+        "event": event,
+        "session_id": receipt_history.sanitize_session_id(session_id),
+        **{key: value if type(value) is int and value >= 0 else 0 for key, value in counts.items()},
+    }
+
+
+def validate_compaction_record(record: Any) -> bool:
+    """True only when ``record`` matches the closed compaction-history schema exactly."""
+    if not isinstance(record, dict) or set(record) != _HISTORY_RECORD_FIELDS:
+        return False
+    if type(record["schema"]) is not int or record["schema"] != COMPACTION_HISTORY_SCHEMA:
+        return False
+    if receipt_history.parse_timestamp(record["recorded_at"]) is None:
+        return False
+    if type(record["event"]) is not str or record["event"] not in COMPACTION_EVENTS:
+        return False
+    session = record["session_id"]
+    if session is not None and receipt_history.sanitize_session_id(session) != session:
+        return False
+    return all(type(record[key]) is int and record[key] >= 0 for key in _HISTORY_COUNT_FIELDS)
+
+
+def _encode_record(record: Mapping[str, Any]) -> str:
+    return json.dumps(record, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def append_compaction_record(
+    record: Mapping[str, Any] | None,
+    *,
+    path: Path | str | None = None,
+    max_records: int = COMPACTION_HISTORY_MAX_RECORDS,
+    max_bytes: int = COMPACTION_HISTORY_MAX_BYTES,
+    slack_records: int = COMPACTION_HISTORY_COMPACT_SLACK_RECORDS,
+) -> bool:
+    """Append one valid record to the bounded history under its lock; never raises.
+
+    The same contract as ``tool-history.jsonl``: a 0700 directory and 0600 file, an O(1)
+    append while within bounds, and an atomic compaction to the newest ``max_records``
+    valid lines once the slack or byte limit is reached or the file needs repair.
+    """
+    try:
+        global _LAST_HISTORY_LINE_COUNT
+        plain = dict(record) if isinstance(record, Mapping) else None
+        if not validate_compaction_record(plain):
+            return False
+        target = Path(path) if path is not None else compaction_history_path()
+        if target is None:
+            return False
+        target = target.expanduser()
+        directory = receipt_state._ensure_private_dir(target.parent)
+        if not _is_safe_directory(directory) or target.is_symlink():
+            return False
+        encoded = _encode_record(plain)
+        if len(encoded) + 1 > max_bytes:
+            return False
+        with receipt_history._HistoryLock(directory / COMPACTION_HISTORY_LOCK) as locked:
+            if not locked:
+                return False
+            try:
+                before = target.lstat()
+            except FileNotFoundError:
+                before = None
+            if before is not None and not _is_safe_regular_file(before):
+                return False
+            key = str(target)
+            cached = _LAST_HISTORY_LINE_COUNT
+            if (
+                before is not None
+                and before.st_size + len(encoded) + 1 <= max_bytes
+                and receipt_history._ends_with_newline(target, before.st_size)
+                and (os.name == "nt" or not before.st_mode & 0o077)
+            ):
+                identity = (key, before.st_dev, before.st_ino, before.st_size)
+                if cached is not None and cached[:4] == identity:
+                    line_count = cached[4]
+                else:
+                    line_count = len(receipt_history._read_lines(target, max_bytes))
+                if line_count + 1 <= max_records + max(0, slack_records):
+                    if not receipt_history._append_line(target, encoded, before):
+                        return False
+                    after = target.lstat()
+                    _LAST_HISTORY_LINE_COUNT = (key, after.st_dev, after.st_ino, after.st_size, line_count + 1)
+                    return True
+            valid_lines: list[str] = []
+            for line in receipt_history._read_lines(target, max_bytes) if before is not None else []:
+                try:
+                    parsed = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if validate_compaction_record(parsed):
+                    valid_lines.append(_encode_record(parsed))
+            valid_lines.append(encoded)
+            trimmed = receipt_history._trim(valid_lines, max_records, max(len(encoded) + 1, max_bytes - max_bytes // 8))
+            if not receipt_history._write_lines(target, trimmed):
+                return False
+            after = target.lstat()
+            _LAST_HISTORY_LINE_COUNT = (key, after.st_dev, after.st_ino, after.st_size, len(trimmed))
+            return True
+    except Exception:  # noqa: BLE001 -- history is diagnostic; it never affects compaction
+        return False
+
+
+def read_compaction_history(
+    path: Path | str | None = None,
+    since: timedelta | None = None,
+    *,
+    now: datetime | None = None,
+    max_bytes: int = COMPACTION_HISTORY_MAX_BYTES,
+) -> list[dict[str, Any]]:
+    """Valid retained records, oldest first; empty when the file is missing or unsafe. Never raises."""
+    try:
+        target = Path(path) if path is not None else compaction_history_path()
+        if target is None:
+            return []
+        target = target.expanduser()
+        if not _is_safe_directory(target.parent) or not _is_safe_regular_file(target.lstat()):
+            return []
+        cutoff = None
+        if since is not None:
+            moment = now or datetime.now(timezone.utc)
+            cutoff = (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)) - since
+        records: list[dict[str, Any]] = []
+        for line in receipt_history._read_lines(target, max_bytes):
+            try:
+                parsed = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not validate_compaction_record(parsed):
+                continue
+            if cutoff is not None and receipt_history.parse_timestamp(parsed["recorded_at"]) < cutoff:
+                continue
+            records.append(parsed)
+        return records
+    except Exception:  # noqa: BLE001 -- a missing or unreadable history reads as empty
+        return []
+
+
+def compaction_stats(
+    path: Path | str | None = None,
+    since: timedelta | None = None,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Totals over the retained history; local file read only, never network.
+
+    ``warm_deferrals`` and ``cold_proactive_triggers`` count recorded decisions: one
+    ``should_compress()`` check repeated for the same prompt size is recorded once.
+    ``reclaimed_bytes`` counts only the UTF-8 bytes extractive tombstones removed.
+    """
+    records = read_compaction_history(path, since, now=now)
+    by_event = Counter(record["event"] for record in records)
+    stamps = sorted(record["recorded_at"] for record in records)
+    return {
+        "records": len(records),
+        "sessions": len({record["session_id"] for record in records if record["session_id"]}),
+        "by_event": dict(sorted(by_event.items())),
+        **{key: sum(record[key] for record in records) for key in _HISTORY_COUNT_FIELDS},
+        "warm_deferrals": by_event["warm_deferral"],
+        "cold_proactive_triggers": by_event["cold_proactive_trigger"],
+        "extractive_compactions": by_event["extractive_compaction"],
+        "fallback_compactions": by_event["fallback_compaction"],
+        "batches_dropped": by_event["batch_dropped"],
+        "first_recorded_at": stamps[0] if stamps else None,
+        "last_recorded_at": stamps[-1] if stamps else None,
+    }
+
+
 class _SharedScorer:
     """Thread-safe state every clone shares: Jev client, worker pool, scores, counters."""
 
     def __init__(self, client_factory: Callable[[], Any], enabled: Callable[[], bool],
-                 service: AsyncDecisionService | None, clock: Callable[[], float]) -> None:
+                 service: AsyncDecisionService | None, clock: Callable[[], float],
+                 history_path: Path | str | None = None) -> None:
         self.client_factory = client_factory
         self.enabled = enabled
         self.clock = clock
+        # None resolves compaction_history_path() at each write, so the active profile is followed.
+        self.history_path = Path(history_path) if history_path is not None else None
         self.service = service or AsyncDecisionService(max_workers=1, max_pending=4, ttl_seconds=3600.0)
         self.lock = threading.Lock()
         # block_id -> (kind, retention), or None for a block that must stay local.
@@ -223,6 +450,15 @@ class _SharedScorer:
     def count(self, key: str, amount: int = 1) -> None:
         with self.lock:
             self.counts[key] += amount
+
+    def record(self, event: str, *, session_id: str | None = None, **counts: int) -> None:
+        """Append one closed-set event to the local history; telemetry never affects compaction."""
+        try:
+            path = self.history_path if self.history_path is not None else compaction_history_path()
+            if path is not None:
+                append_compaction_record(build_compaction_record(event, session_id=session_id, **counts), path=path)
+        except Exception:  # noqa: BLE001
+            pass
 
     def remember(self, block_id: str, value: tuple[str, int] | None) -> None:
         with self.lock:
@@ -247,7 +483,9 @@ class _SharedScorer:
         with self.lock:
             self.in_flight.difference_update(block_ids)
 
-    def score_batch(self, blocks: list[dict[str, Any]], block_ids: list[str]) -> None:
+    def score_batch(self, blocks: list[dict[str, Any]], block_ids: list[str],
+                    session_id: str | None = None) -> None:
+        event: tuple[str, dict[str, int]] | None = None
         try:
             if not self.enabled():
                 return
@@ -265,11 +503,13 @@ class _SharedScorer:
                 "purpose": "Label completed conversation blocks for local context compaction.",
                 "blocks": [{"block": i, **block} for i, block in enumerate(blocks)],
             }
+            called = False
             try:
                 with contextlib.closing(self.client_factory()) as client:
                     if not self.enabled():
                         return
                     self.count("jev_calls")
+                    called = True
                     with request_budget_scope(client, max_requests=1, deadline_seconds=JEV_DEADLINE_SECONDS):
                         response = client.decide(state, questions, public_or_sanitized_data_ack=True)
                 answers = response.get("answers") if isinstance(response, dict) else None
@@ -277,7 +517,9 @@ class _SharedScorer:
                     raise TypeError("Jev response has no answers object")
             except Exception:  # noqa: BLE001 -- timeout, transport, or malformed answers: stay unscored
                 self.count("jev_errors")
+                event = ("batch_error", {"jev_calls": int(called), "jev_errors": 1})
                 return
+            scored = 0
             for i, block_id in enumerate(block_ids):
                 kind = (answers.get(f"b{i}_kind") or {}).get("choice")
                 retention = (answers.get(f"b{i}_retention") or {}).get("score")
@@ -285,8 +527,12 @@ class _SharedScorer:
                         and 0 <= retention <= 3):
                     self.remember(block_id, (kind, int(round(retention))))
                     self.count("blocks_scored")
+                    scored += 1
+            event = ("batch_scored", {"blocks_scored": scored, "jev_calls": 1})
         finally:
             self.release(block_ids)
+            if event is not None:  # after release: a slow history write never holds blocks in flight
+                self.record(event[0], session_id=session_id, **event[1])
 
     def close(self) -> None:
         self.service.shutdown()
@@ -309,12 +555,13 @@ class CacheLockedContextEngine(_ContextEngineBase):
         hard_ceiling_ratio: float = HARD_CEILING_RATIO,
         cold_proactive_ratio: float = COLD_PROACTIVE_RATIO,
         send_excerpts: bool = False,
+        history_path: Path | str | None = None,
         _shared: _SharedScorer | None = None,
     ) -> None:
         if _shared is None:
             if client_factory is None:
                 raise ValueError("client_factory is required")
-            _shared = _SharedScorer(client_factory, enabled, service, clock)
+            _shared = _SharedScorer(client_factory, enabled, service, clock, history_path)
         if _INHERITS_COMPRESSOR:
             # Model and window arrive later through update_model(); quiet keeps construction silent.
             super().__init__(model="", threshold_percent=0.75, protect_first_n=3, protect_last_n=6,
@@ -352,6 +599,10 @@ class CacheLockedContextEngine(_ContextEngineBase):
         # blocks_scored when a cold pass below the stock threshold last ran; retry only on new scores.
         self._cold_pass_scored = -1
         self._session_scope = f"eng-{id(self)}-{self._shared.clock()}"
+        # The Hermes session id for history records; the internal scope above is never recorded.
+        self._history_session_id: str | None = None
+        # (decision, prompt tokens, responses seen) of the last recorded deferral or trigger.
+        self._last_phase_key: tuple[str, Any, int] | None = None
 
     # -- per-agent copies -------------------------------------------------
     def clone_for_agent(self) -> CacheLockedContextEngine:
@@ -485,11 +736,22 @@ class CacheLockedContextEngine(_ContextEngineBase):
 
     def should_compress(self, prompt_tokens: int | None = None) -> bool:
         _, decision = self._decide_compression(prompt_tokens)
-        if decision == "warm_cache_deferred":
-            self._shared.count("warm_deferrals")
-        elif decision == "cold_cache_proactive":
-            self._shared.count("cold_proactive_triggers")
+        phase_event = _PHASE_EVENTS.get(decision)
+        if phase_event is None:
+            self._last_phase_key = None
+        else:
+            counter, event = phase_event
+            self._shared.count(counter)
+            # Hermes re-checks one prompt size within a turn; record that decision once.
+            key = (decision, prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens,
+                   self.responses_seen)
+            if key != self._last_phase_key:
+                self._last_phase_key = key
+                self._record(event)
         return self.should_compress_info(prompt_tokens)[0]
+
+    def _record(self, event: str, **counts: int) -> None:
+        self._shared.record(event, session_id=self._history_session_id, **counts)
 
     def update_model(self, model: str, context_length: int, base_url: str = "", api_key: str = "",
                      provider: str = "", api_mode: str = "", **kwargs: Any) -> None:
@@ -502,6 +764,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
         # Hermes 1.0 passes no clock source here; one is used only when a host or caller attaches it.
         if isinstance(session_id, str) and session_id.strip():
             self._session_scope = session_id.strip()
+            self._history_session_id = receipt_history.sanitize_session_id(self._session_scope)
         source = kwargs.get("prompt_cache_window", kwargs.get("agent"))
         if source is not None:
             self.cache_clock_source = source
@@ -559,9 +822,11 @@ class CacheLockedContextEngine(_ContextEngineBase):
             if not blocks:
                 return None
             key = ("cache_locked_batch", hashlib.sha256("".join(block_ids).encode("ascii")).hexdigest()[:16])
-            if not shared.service.submit(key, functools.partial(shared.score_batch, blocks, block_ids)):
+            job = functools.partial(shared.score_batch, blocks, block_ids, session_id=self._history_session_id)
+            if not shared.service.submit(key, job):
                 shared.release(block_ids)
                 shared.count("batches_dropped")
+                self._record("batch_dropped")
         except Exception:  # noqa: BLE001 -- an observer must never affect the turn
             pass
         return None
@@ -614,7 +879,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
         summarizer_allowed = tokens >= self.threshold_tokens
         out = [dict(message) if isinstance(message, dict) else message for message in messages]
         names = _tool_names(out)
-        tombstones = chars_saved = 0
+        tombstones = chars_saved = bytes_saved = 0
         for index in _middle_indices(out, self.protect_first_n, self.protect_last_n):
             message = out[index]
             role = message.get("role")
@@ -639,26 +904,29 @@ class CacheLockedContextEngine(_ContextEngineBase):
                 message.pop(stale_key, None)
             tombstones += 1
             chars_saved += len(text) - len(tombstone)
+            bytes_saved += max(0, _utf8_len(text) - _utf8_len(tombstone))
         if tombstones:
             self._shared.count("tombstones_written", tombstones)
+        reclaimed = {"tombstones": tombstones, "reclaimed_bytes": bytes_saved}
         if not summarizer_allowed:
             self._cold_pass_scored = self._blocks_scored()
             if tombstones:
-                return self._compacted(out, "extractive_compactions", strip_persistence=True)
+                return self._compacted(out, "extractive_compactions", strip_persistence=True, **reclaimed)
             return messages  # no-op: nothing scored to reclaim, and no LLM below the threshold
         estimated = tokens - chars_saved // 4
         fits = estimated < self.threshold_tokens or (
             tokens > 0 and estimated <= tokens * 0.8 and estimated < self.hard_ceiling())
         if tombstones and fits and not force:
-            return self._compacted(out, "extractive_compactions", strip_persistence=True)
+            return self._compacted(out, "extractive_compactions", strip_persistence=True, **reclaimed)
         result = self._summarize(out, current_tokens=tokens, focus_topic=focus_topic, force=force,
                                  memory_context=memory_context, **kwargs)
         if result is None:
             if tombstones:
-                return self._compacted(out, "extractive_compactions", strip_persistence=True)
+                return self._compacted(out, "extractive_compactions", strip_persistence=True, **reclaimed)
             return out
         # The inherited summarizer already counted its own pass.
-        return self._compacted(result, "fallback_compactions", strip_persistence=True, count_pass=False)
+        return self._compacted(result, "fallback_compactions", strip_persistence=True, count_pass=False,
+                               **reclaimed)
 
     def _summarize(self, messages: list[dict[str, Any]], **kwargs: Any) -> list[dict[str, Any]] | None:
         """The inherited ``ContextCompressor.compress`` LLM summarizer, or None without one."""
@@ -667,7 +935,8 @@ class CacheLockedContextEngine(_ContextEngineBase):
         return super().compress(messages, **kwargs)
 
     def _compacted(self, messages: list[dict[str, Any]], counter: str,
-                   *, strip_persistence: bool = False, count_pass: bool = True) -> list[dict[str, Any]]:
+                   *, strip_persistence: bool = False, count_pass: bool = True,
+                   tombstones: int = 0, reclaimed_bytes: int = 0) -> list[dict[str, Any]]:
         if strip_persistence:
             for item in messages:
                 if isinstance(item, dict):
@@ -676,6 +945,9 @@ class CacheLockedContextEngine(_ContextEngineBase):
         if count_pass:
             self.compression_count += 1
         self.last_prompt_tokens = -1  # Hermes convention: compaction ran, await real usage
+        self._last_phase_key = None
+        # Only the bytes the tombstones removed; an LLM summary's own savings are not measured.
+        self._record(_COMPACTION_EVENT_FOR[counter], tombstones_written=tombstones, reclaimed_bytes=reclaimed_bytes)
         return messages
 
     # -- status and cleanup --------------------------------------------------
