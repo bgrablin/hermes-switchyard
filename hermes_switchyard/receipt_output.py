@@ -49,6 +49,22 @@ def format_routing_receipt(
     lines.append(f"Selected skill: {selected if selected else 'None'}")
     lines.append(f"Decision source: {_humanize_code(canonical['source'])}")
 
+    excluded_count = canonical["excluded_count"]
+    if excluded_count > 0:
+        lines.append(
+            f"Candidates: {canonical['offered_count']} offered of {canonical['candidate_count']}"
+            f" ({excluded_count} excluded)"
+        )
+    staging = canonical.get("staging")
+    if staging is not None:
+        mode = _humanize_code(staging["mode"])
+        reason = _humanize_code(staging["reason"])
+        narrowed_count = staging["narrowed_count"]
+        if narrowed_count:
+            unit = "candidate" if narrowed_count == 1 else "candidates"
+            reason += f", narrowed to {narrowed_count} {unit}"
+        lines.append(f"Staging: {mode} ({reason})")
+
     consumer_status = canonical.get("consumer_status")
     if consumer_status == "loaded":
         source = _humanize_code(canonical["loaded_source"])
@@ -83,10 +99,19 @@ def format_routing_receipt(
         latency = canonical["total_latency_ms"]
         if latency > 0:
             detail += f" in {latency:g} ms"
+        error = canonical.get("hosted_error")
+        metadata = []
+        cost = canonical["total_usage"].get("cost")
+        if cost is not None:
+            amount = "<$0.00000001" if 0 < cost < 0.00000001 else f"${abs(cost):.8f}".rstrip("0").rstrip(".")
+            if error or canonical.get("hosted_succeeded") is False:
+                amount = f"{amount} partial"
+            metadata.append(amount)
         model = canonical.get("jev_model")
         if model:
-            detail += f" ({model})"
-        error = canonical.get("hosted_error")
+            metadata.append(model)
+        if metadata:
+            detail += f" ({'; '.join(metadata)})"
         if error:
             detail += f"; error: {_humanize_code(error)}"
         lines.append(f"Jev: {detail}")

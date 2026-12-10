@@ -65,7 +65,7 @@ class WowCommandTests(unittest.TestCase):
             "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0),
             "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (0, 0), "light_turn_bypasses": (0, 0),
-            "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
+            "projection_hits": (None, 0), "projection_errors": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 0), "median_latency_ms": (None, 0),
             "explicit_tool_median_latency_ms": (None, 0),
             "hosted_failures": (0, 0), "hosted_abstentions": (0, 0),
@@ -124,7 +124,7 @@ class WowCommandTests(unittest.TestCase):
                 self.assertEqual(report["metrics"][name]["count"], count)
                 self.assertEqual(report["metrics"][name]["n"], n)
         self.assertEqual(report["metrics"]["median_latency_ms"],
-                         {"value": 21.0, "n": 4, "status": "observed"})
+                         {"value": 25.5, "n": 4, "status": "observed"})
         self.assertEqual(len(receipt_history.read_history(data_dir=self.data)), 6)
         self.assertEqual(set(report["sources"]["routing"]), {"state"})
         self.assertEqual(set(report["sources"]["effort"]),
@@ -175,7 +175,7 @@ class WowCommandTests(unittest.TestCase):
             "observed_turns": (0, 0), "skills_selected": (0, 0), "skills_loaded": (0, 0),
             "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (None, 0), "light_turn_bypasses": (0, 0),
-            "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
+            "projection_hits": (None, 0), "projection_errors": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 0), "median_latency_ms": (None, 0),
             "explicit_tool_median_latency_ms": (None, 0),
             "hosted_failures": (0, 0), "hosted_abstentions": (0, 0),
@@ -206,7 +206,7 @@ class WowCommandTests(unittest.TestCase):
             "skills_loaded": (0, 500), "staged_skill_hits": (None, 0),
             "skills_refetched": (None, 0), "below_cap_turns": (None, 0),
             "light_turn_bypasses": (0, 500),
-            "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
+            "projection_hits": (None, 0), "projection_errors": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (None, 500),
             "median_latency_ms": (None, 0), "explicit_tool_median_latency_ms": (None, 0),
             "hosted_failures": (0, 500),
@@ -348,7 +348,7 @@ class WowCommandTests(unittest.TestCase):
             "observed_turns": (2, 2), "skills_selected": (1, 2), "skills_loaded": (1, 2),
             "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (2, 2), "light_turn_bypasses": (1, 2),
-            "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
+            "projection_hits": (None, 0), "projection_errors": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 4), "median_latency_ms": (None, 0),
             "explicit_tool_median_latency_ms": (None, 0),
             "hosted_failures": (0, 2), "hosted_abstentions": (0, 2),
@@ -372,7 +372,7 @@ class WowCommandTests(unittest.TestCase):
             "observed_turns": (1, 1), "skills_selected": (1, 1), "skills_loaded": (0, 1),
             "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
             "below_cap_turns": (0, 0), "light_turn_bypasses": (0, 1),
-            "projection_hits": (None, 0), "projection_omitted_bytes": (None, 0),
+            "projection_hits": (None, 0), "projection_errors": (None, 0), "projection_omitted_bytes": (None, 0),
             "jev_calls": (0, 1), "median_latency_ms": (None, 0),
             "explicit_tool_median_latency_ms": (None, 0),
             "hosted_failures": (0, 1), "hosted_abstentions": (0, 1),
@@ -895,6 +895,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["sources"]["projection"]["state"], "available")
         self.assertEqual(report["metrics"]["staged_skill_hits"], {"count": 2, "n": 3, "status": "observed"})
         self.assertEqual(report["metrics"]["projection_hits"], {"count": 1, "n": 2, "status": "observed"})
+        self.assertEqual(report["metrics"]["projection_errors"], {"count": 0, "n": 2, "status": "observed"})
         self.assertEqual(report["metrics"]["projection_omitted_bytes"], {"count": 4200, "n": 2, "status": "observed"})
         text = wow.format_text(report)
         self.assertIn("Sources: routing available; effort available; projection available; tools unavailable", text)
@@ -902,6 +903,27 @@ class WowCommandTests(unittest.TestCase):
         self.assertIn("Field projection hits: 1 (n=2, 7d, observed)", text)
         self.assertIn("Field projection bytes omitted: 4200 (n=2, 7d, observed)", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)
+
+    def test_projection_errors_count_worker_errors_in_the_reporting_window(self):
+        from hermes_switchyard import predictive_projection as pp
+
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        # Simulate a projection writer and reader that accept the new outcome.
+        with mock.patch.object(pp, "PROJECTION_OUTCOMES", pp.PROJECTION_OUTCOMES | {"miss_error"}):
+            for outcome, stamp in (
+                ("miss_error", clock - timedelta(days=8)),
+                ("miss_error", clock),
+                ("miss_not_ready", clock),
+            ):
+                record = pp.build_projection_record(
+                    tool_name="web_search", schema_version="search_results_v1",
+                    outcome=outcome, raw_bytes=8000, now=stamp,
+                )
+                self.assertTrue(pp.append_projection_record(record, data_dir=self.data))
+            report = wow.build_report(days=7, data_dir=self.data, now=clock)
+
+        self.assertEqual(report["metrics"]["projection_errors"], {"count": 1, "n": 2, "status": "observed"})
+        self.assertIn("Field projection errors: 1 (n=2, 7d, observed)", wow.format_text(report))
 
     def test_wow_reports_explicit_tool_jev_cost_and_uncosted_counts(self):
         from hermes_switchyard import tool_history
@@ -912,15 +934,15 @@ class WowCommandTests(unittest.TestCase):
         for rec in (
             tool_history.build_tool_record(
                 tool_name="jev_assess", provider="openrouter", status="ok",
-                request_count=1, latency_ms=198.0, cost=0.000017, total_tokens=112, now=clock,
+                request_count=1, latency_ms=204.6, cost=0.000017, total_tokens=112, now=clock,
             ),
             tool_history.build_tool_record(
                 tool_name="jev_skill_select", provider="openrouter", status="ok",
-                request_count=1, latency_ms=169.0, cost=0.000026, total_tokens=140, now=clock,
+                request_count=1, latency_ms=311.7, cost=0.000026, total_tokens=140, now=clock,
             ),
             tool_history.build_tool_record(
                 tool_name="jev_model_route", provider="typesafe", status="ok",
-                request_count=1, latency_ms=150.0, cost=None, total_tokens=90, now=clock,
+                request_count=2, latency_ms=150.0, cost=None, total_tokens=90, now=clock,
             ),
         ):
             self.assertTrue(tool_history.append_tool_record(rec, data_dir=self.data))
@@ -929,7 +951,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["sources"]["tools"]["state"], "available")
         self.assertEqual(
             report["metrics"]["explicit_tool_median_latency_ms"],
-            {"value": 169.0, "n": 3, "status": "observed"},
+            {"value": 258.15, "n": 2, "status": "observed"},
         )
         rc = report["recorded_cost"]
         self.assertAlmostEqual(rc["explicit_tool_jev_cost"], 0.000043, places=9)
@@ -938,7 +960,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(rc["uncosted_explicit_tool_calls"], 1)
         self.assertEqual(rc["uncosted_explicit_tool_calls_status"], "observed")
         text = wow.format_text(report)
-        self.assertIn("Explicit-tool Jev latency p50 (one-call samples, ms): 169.0 (n=3, 7d, observed)", text)
+        self.assertIn("Explicit-tool Jev latency p50 (one-call samples, ms): 258.15 (n=2, 7d, observed)", text)
         self.assertIn("Recorded explicit-tool Jev cost (provider-reported): 0.000043 (2 calls costed)", text)
         self.assertIn("1 uncosted explicit Jev tool calls", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)

@@ -95,6 +95,17 @@ def _finite_nonneg(value: Any) -> float | None:
     return None
 
 
+def _usage_total_tokens(usage: Mapping[str, Any]) -> float | None:
+    if "total_tokens" in usage:
+        return _finite_nonneg(usage["total_tokens"])
+    for input_key, output_key in (("input_tokens", "output_tokens"), ("prompt_tokens", "completion_tokens")):
+        input_tokens = _finite_nonneg(usage.get(input_key))
+        output_tokens = _finite_nonneg(usage.get(output_key))
+        if input_tokens is not None and output_tokens is not None:
+            return _finite_nonneg(input_tokens + output_tokens)
+    return None
+
+
 def tool_history_path(data_dir: Path | str | None = None) -> Path | None:
     """Return the path to ``tool-history.jsonl``, or None when storage is unavailable."""
     base = Path(data_dir) if data_dir is not None else receipt_state._plugin_data_dir()
@@ -199,7 +210,7 @@ def extract_usage_metrics(
     total_tokens: float | None = None
     if usage is not None:
         cost = None if source.get("cost_known") is False else _finite_nonneg(usage.get("cost"))
-        total_tokens = _finite_nonneg(usage.get("total_tokens"))
+        total_tokens = _usage_total_tokens(usage)
     elif provider_decisions is not None and request_count > 0:
         decision_costs: list[float] = []
         decision_tokens: list[float] = []
@@ -211,15 +222,17 @@ def extract_usage_metrics(
                 all_costed = False
             else:
                 decision_costs.append(item_cost)
-            item_toks = _finite_nonneg(item_usage.get("total_tokens"))
+            item_toks = _usage_total_tokens(item_usage)
             if item_toks is not None:
                 decision_tokens.append(item_toks)
         if all_costed and decision_costs:
             total_c = math.fsum(decision_costs)
             cost = total_c if math.isfinite(total_c) else None
         if decision_tokens:
-            total_t = math.fsum(decision_tokens)
-            total_tokens = total_t if math.isfinite(total_t) else None
+            try:
+                total_tokens = _finite_nonneg(math.fsum(decision_tokens))
+            except OverflowError:
+                total_tokens = None
 
     cost_incomplete = bool(
         incomplete_flag
@@ -475,7 +488,7 @@ def tool_stats(
         "incomplete_cost_calls": incomplete_cost_calls,
         "uncosted_calls": len(hosted_records) - len(complete_costed),
         "total_cost": total_cost,
-        "median_latency_ms": receipt_history._percentile(latencies, 0.5) if latencies else None,
+        "median_latency_ms": receipt_history._median(latencies),
         "by_tool": dict(sorted(by_tool.items())),
         "by_provider": dict(sorted(by_provider.items())),
         "first_recorded_at": stamps[0] if stamps else None,
