@@ -10,7 +10,6 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import wraps
-from typing import Any
 
 from .automatic import _catalog_scan_reason
 from .egress_redaction import redact_for_jev
@@ -75,25 +74,43 @@ class _Turn:
     effort: str | None = None
     tombstones: int = 0
     reclaimed: int = 0
-    handle: Any = None
     muted: bool = False
 
     def line(self):
-        parts = []
+        # Hermes Desktop/Web splits notification.show on the first ` · ` into a bold
+        # primary line and a muted metadata line (splitMeta), while Ink TUI renders one
+        # status line. Keep the primary action compact before the first ` · ` so long
+        # skill names and timings never wrap awkwardly.
+        primary = ""
+        meta = []
         if self.skills:
-            text = "preloaded " + ", ".join(self.skills)
+            primary = "preloaded skill" if len(self.skills) == 1 else f"preloaded {len(self.skills)} skills"
+            meta.append(", ".join(self.skills))
             if self.latency_ms is not None:
-                text += f" ({self.latency_ms} ms)"
-            parts.append(text)
+                meta.append(f"{self.latency_ms} ms")
         if self.calls:
             noun = "tool result" if self.calls == 1 else "tool results"
-            parts.append(f"trimmed {_size(self.projected_bytes)} ({self.calls} {noun})")
+            if not primary:
+                primary = f"trimmed {_size(self.projected_bytes)}"
+                meta.append(f"{self.calls} {noun}")
+            else:
+                meta.append(f"trimmed {_size(self.projected_bytes)} ({self.calls} {noun})")
         if self.effort:
-            parts.append(f"effort {self.effort}")
+            if not primary:
+                primary = f"effort {self.effort}"
+            else:
+                meta.append(f"effort {self.effort}")
         if self.tombstones:
             noun = "tombstone" if self.tombstones == 1 else "tombstones"
-            parts.append(f"compacted {_size(self.reclaimed)} ({self.tombstones} {noun})")
-        return "Switchyard: " + " · ".join(parts)
+            if not primary:
+                primary = f"compacted {_size(self.reclaimed)}"
+                meta.append(f"{self.tombstones} {noun}")
+            else:
+                meta.append(f"compacted {_size(self.reclaimed)} ({self.tombstones} {noun})")
+        if not primary:
+            return ""
+        meta.append("/switchyard wow")
+        return "Switchyard: " + " · ".join([primary, *meta])
 
 
 class ActivityNoticeTracker:
@@ -101,6 +118,7 @@ class ActivityNoticeTracker:
         self.ctx = ctx
         self.lock = threading.Lock()
         self.turns = OrderedDict()
+        self.session_handles = OrderedDict()
         self.pending = OrderedDict()
         self.efforts = OrderedDict()
         self.running = False
@@ -111,6 +129,7 @@ class ActivityNoticeTracker:
             self.closed = True
             self.pending.clear()
             self.turns.clear()
+            self.session_handles.clear()
             self.efforts.clear()
 
     def wrap_skill(self, callback):
@@ -250,8 +269,11 @@ class ActivityNoticeTracker:
             turn.tombstones += tombstones
             turn.reclaimed += reclaimed
             # post_message resolves the destination from the calling ContextVars.
+            line = turn.line()
+            if not line:
+                return
             updates = self.pending.setdefault(key, [])
-            latest = (contextvars.copy_context(), turn.line())
+            latest = (contextvars.copy_context(), line)
             # Preserve the first post. Coalesce edits if the gateway is slow.
             if len(updates) == 2:
                 updates[-1] = latest
@@ -271,9 +293,10 @@ class ActivityNoticeTracker:
                 context, line = updates.pop(0)
                 if updates:
                     self.pending[key] = updates
+                    self.pending.move_to_end(key, last=False)
                 turn = self.turns[key]
             try:
-                context.run(self._deliver, turn, line)
+                context.run(self._deliver, key[0], line)
             except Exception:  # Unavailable, refused and incompatible hosts stay silent.
                 with self.lock:
                     turn.muted = True
@@ -282,18 +305,51 @@ class ActivityNoticeTracker:
             finally:
                 context = None
 
-    def _deliver(self, turn, line):
+    def _post_fresh(self, session_id, line):
+        handle = self.ctx.post_message(line)
+        if getattr(handle, "ok", False) is not True or not callable(getattr(handle, "edit", None)):
+            raise ValueError("post refused")
+        result = getattr(handle, "result", None)
+        if isinstance(result, dict) and result.get("delivered") is False:
+            raise ValueError("undelivered")
+        with self.lock:
+            if not self.closed:
+                self.session_handles[session_id] = handle
+                self.session_handles.move_to_end(session_id)
+                if len(self.session_handles) > _LIMIT:
+                    # Hermes v1.0.0 PluginMessage exposes no clear/dismiss method, so LRU eviction
+                    # drops only Switchyard's cached handle reference; see docs/CONFIGURATION.md.
+                    self.session_handles.popitem(last=False)
+
+    def _deliver(self, session_id, line):
         surface = getattr(self.ctx, "session_surface", None)
         bound = surface() if callable(surface) else None
         delegated = getattr(self.ctx, "in_delegated_child", None)
         if (bound and bound.lower() not in _LOCAL) or (callable(delegated) and delegated()):
             raise ValueError("nonlocal delivery")
-        if turn.handle is None:
-            handle = self.ctx.post_message(line)
-            if getattr(handle, "ok", False) is not True or not callable(getattr(handle, "edit", None)):
-                raise ValueError("post refused")
-            turn.handle = handle
-        else:
-            result = turn.handle.edit(line)
-            if isinstance(result, dict) and result.get("ok") is False:
-                raise ValueError("edit refused")
+        with self.lock:
+            handle = self.session_handles.get(session_id)
+            if handle is not None:
+                self.session_handles.move_to_end(session_id)
+        if handle is None:
+            self._post_fresh(session_id, line)
+            return
+        try:
+            result = handle.edit(line)
+        except Exception:
+            with self.lock:
+                if self.session_handles.get(session_id) is handle:
+                    self.session_handles.pop(session_id, None)
+            raise
+        if isinstance(result, dict) and result.get("ok") is False:
+            with self.lock:
+                if self.session_handles.get(session_id) is handle:
+                    self.session_handles.pop(session_id, None)
+            raise ValueError("edit refused")
+        if isinstance(result, dict) and result.get("delivered") is False:
+            # A retired-and-resumed local session gets a new live event stream, so an older
+            # handle's edit returns ok=True, delivered=False. Re-resolve once via post_message.
+            with self.lock:
+                if self.session_handles.get(session_id) is handle:
+                    self.session_handles.pop(session_id, None)
+            self._post_fresh(session_id, line)
