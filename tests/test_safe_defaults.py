@@ -328,6 +328,7 @@ class DefaultValueTests(unittest.TestCase):
             "automatic_skill_early_light_bypass_before_discover": "true",
             "automatic_skill_honor_no_skill_gate": "true",
             "automatic_skill_max_preloaded_skills": "1",
+            "automatic_skill_single_pass": "false",
             "computer_use_enabled": "false",
             "defer_switchyard_tool_schemas": "false",
             "predictive_field_projection": "true",

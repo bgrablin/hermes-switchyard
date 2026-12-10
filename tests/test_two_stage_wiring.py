@@ -12,8 +12,8 @@ from unittest import mock
 
 from ruamel.yaml import YAML
 
-from hermes_switchyard import receipt_history, receipt_state
-from hermes_switchyard.automatic import build_pre_llm_call_hook
+from hermes_switchyard import egress_redaction, receipt_history, receipt_state
+from hermes_switchyard.automatic import AutomaticSkillRecommender, build_pre_llm_call_hook
 from test_support import HermesHomeTestCase
 from hermes_switchyard.client import EXPECTED_MODEL, DecisionClient
 from hermes_switchyard.two_stage_routing import (
@@ -33,7 +33,8 @@ def catalog():
 
 
 class Transport:
-    def __init__(self):
+    def __init__(self, target="songsee"):
+        self.target = target
         self.payloads = []
         self.lock = threading.Lock()
 
@@ -46,7 +47,7 @@ class Transport:
                 answers[name] = {"noul": 0.95}
                 continue
             keys = list(question["criteria"])
-            pick = "songsee" if "songsee" in keys else NONE
+            pick = self.target if self.target in keys else NONE
             rest = [key for key in keys if key != pick]
             probabilities = {key: 0.02 / len(rest) for key in rest} if rest else {}
             probabilities[pick] = 0.98 if rest else 1.0
@@ -191,6 +192,7 @@ class TwoStageWiringTests(HermesHomeTestCase):
             "automatic_skill_parallel_requests": "int",
             "automatic_skill_stage1_single_round": "bool",
             "automatic_skill_max_preloaded_skills": "int",
+            "automatic_skill_single_pass": "bool",
         }
         self.assertEqual(set(TWO_STAGE_CONFIG_KEYS), set(expected_types))
         for key, expected_type in expected_types.items():
@@ -199,6 +201,94 @@ class TwoStageWiringTests(HermesHomeTestCase):
                 self.assertEqual(schema[key]["type"], expected_type)
         defaults = {key: schema[key]["default"] for key in TWO_STAGE_CONFIG_KEYS}
         self.assertEqual(TwoStageConfig.from_mapping(defaults), TwoStageConfig())
+
+
+SINGLE_PASS_TASK = "Diagnose a Docker container restart loop"
+
+
+def single_pass_catalog(overlapping):
+    """249 skills; ``overlapping`` container helpers share task words, fillers share none."""
+    rows = [{"name": f"filler-skill-{i:03d}", "description": f"{MARKER} filler {i}"} for i in range(249)]
+    for i in range(overlapping):
+        rows[100 + i] = {"name": f"container-tool-{i:02d}", "description": f"{MARKER} Docker container helper {i}"}
+    rows[200] = {"name": "docker-management", "description": f"{MARKER} Diagnose Docker container restart loops"}
+    return rows
+
+
+class SinglePassTests(HermesHomeTestCase):
+    """Opt-in automatic_skill_single_pass on a catalog that fits one stage-1 request."""
+
+    def setUp(self):
+        super().setUp()
+        egress_redaction._reset_for_tests(lambda text: text.replace("hunter2", "[REDACTED]"), loaded=True)
+        self.addCleanup(egress_redaction._reset_for_tests)
+
+    def recommend(self, rows, *, restrict_to=None, **config):
+        transport = Transport(target="docker-management")
+        recommender = AutomaticSkillRecommender(
+            configured_candidates=rows,
+            routing_mode="hosted_sanitized",
+            hosted_mode="always",
+            client_factory=lambda: DecisionClient(api_key="test-key", transport=transport),
+            two_stage=TwoStageConfig(**{"single_pass": True, **config}),
+            adoption_capable=True,
+            cache_seconds=0.0,
+        )
+        result = recommender.recommend(SINGLE_PASS_TASK, restrict_to=restrict_to)
+        return result, recommender.last_receipt, transport.payloads
+
+    def test_clean_local_cut_routes_249_skills_in_one_request(self):
+        rows = single_pass_catalog(20)
+        rows[105] = {"name": "container-tool-05", "description": "Docker container helper; rotate the hunter2 fixture value"}
+        result, receipt, payloads = self.recommend(rows)
+        self.assertEqual(result["selected"], "docker-management")
+        self.assertEqual(len(payloads), 1)
+        # 21 overlapping skills plus the none option; the zero-overlap tail is cut.
+        self.assertEqual(len(payloads[0]["questions"]["skill_chunk_0"]["criteria"]), 22)
+        self.assertNotIn("skills", payloads[0]["state"])
+        blob = json.dumps(payloads)
+        self.assertIn(MARKER, blob)
+        self.assertNotIn("hunter2", blob)
+        self.assertIn("[REDACTED]", blob)
+        self.assertEqual(
+            (receipt["shortlist_policy"], receipt["offered_count"], receipt["excluded_count"], receipt["request_count"]),
+            ("local_prefilter_shortlist", 21, 228, 1),
+        )
+        self.assertNotIn(MARKER, json.dumps(receipt))
+
+    def test_sparse_or_flat_local_signal_keeps_the_full_catalog(self):
+        # 4 overlapping skills: padding to the 16-skill floor would split the zero-overlap tie.
+        # 41 overlapping skills: every cut from 16 to 24 falls inside a near tie.
+        for overlapping in (3, 40):
+            with self.subTest(overlapping=overlapping):
+                result, receipt, payloads = self.recommend(single_pass_catalog(overlapping))
+                self.assertEqual(result["selected"], "docker-management")
+                self.assertEqual(len(payloads), 2)
+                self.assertEqual(len(payloads[0]["questions"]["skill_chunk_0"]["criteria"]), 250)
+                self.assertNotIn(MARKER, json.dumps(payloads[0]))
+                self.assertEqual(
+                    (receipt["shortlist_policy"], receipt["offered_count"], receipt["excluded_count"]),
+                    (SHORTLIST_POLICY_TWO_STAGE, 249, 0),
+                )
+
+    def test_staged_pool_completes_in_one_request_instead_of_two(self):
+        staged = ["docker-management"] + [f"container-tool-{i:02d}" for i in range(7)]
+        for single_pass, requests in ((True, 1), (False, 2)):
+            with self.subTest(single_pass=single_pass):
+                result, receipt, payloads = self.recommend(
+                    single_pass_catalog(20), restrict_to=staged, single_pass=single_pass
+                )
+                self.assertEqual(result["selected"], "docker-management")
+                self.assertEqual((len(payloads), receipt["request_count"]), (requests, requests))
+                self.assertIs(MARKER in json.dumps(payloads[0]), single_pass)
+
+    def test_names_detail_never_sends_descriptions(self):
+        result, receipt, payloads = self.recommend(single_pass_catalog(20), hosted_detail="names")
+        self.assertEqual(result["selected"], "docker-management")
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(len(payloads[0]["questions"]["skill"]["criteria"]), 249)
+        self.assertNotIn(MARKER, json.dumps(payloads))
+        self.assertEqual(receipt["offered_count"], 249)
 
 
 if __name__ == "__main__":

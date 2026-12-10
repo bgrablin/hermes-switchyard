@@ -18,6 +18,12 @@ Stage 2 re-checks the global top K stage-1 candidates in one request. The
   snippet per skill as its Choice criterion, sent once. A catalog that fits
   one partition needs one request and no stage 2.
 
+With opt-in ``single_pass`` (``automatic_skill_single_pass``), ``descriptions``
+detail, and single-skill selection, a pool of at most
+``MAX_SINGLE_PASS_SKILLS`` skills is planned as one ``compact_descriptions``
+request instead of a names-only stage 1 plus a stage-2 recheck. Without a
+Hermes redactor the usual two-stage plan runs.
+
 Detail text is opt-in. Each detail field is scanned locally with the same
 restricted-pattern scan that gates task text. A field that fails the scan is
 withheld and only the exact name is sent. Compact snippets also pass the
@@ -104,6 +110,9 @@ MAX_DETAIL_EXCERPT_CHARS = 1_200
 MAX_COMPACT_DESCRIPTION_CHARS = 120
 DEFAULT_MAX_PRELOADED_SKILLS = 1
 MAX_PRELOADED_SKILLS = 2
+# Opt-in single pass: the largest pool decided in one compact request. Matches
+# the predictive-staging candidate bound.
+MAX_SINGLE_PASS_SKILLS = 24
 
 # Planner bounds --------------------------------------------------------------
 
@@ -147,6 +156,7 @@ TWO_STAGE_CONFIG_KEYS = (
     "automatic_skill_parallel_requests",
     "automatic_skill_stage1_single_round",
     "automatic_skill_max_preloaded_skills",
+    "automatic_skill_single_pass",
 )
 
 _STAGE2_NONE_TEXT = "No offered skill materially fits the task"
@@ -224,6 +234,8 @@ class TwoStageConfig:
     # Opt-in: 2 lets stage 2 return one extra finalist that passes its own fit
     # question. 1 keeps exact single-skill behavior.
     max_preloaded_skills: int = DEFAULT_MAX_PRELOADED_SKILLS
+    # Opt-in: see single_pass_enabled(). False keeps every existing plan.
+    single_pass: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "TwoStageConfig":
@@ -261,7 +273,22 @@ class TwoStageConfig:
                 1,
                 MAX_PRELOADED_SKILLS,
             ),
+            single_pass=_bool(raw.get("automatic_skill_single_pass"), False),
         )
+
+
+def single_pass_enabled(config: TwoStageConfig) -> bool:
+    """True when the opt-in single pass may replace stage 1 plus stage 2.
+
+    It needs ``descriptions`` or ``compact_descriptions`` detail and
+    single-skill selection. ``names`` never sends descriptions, and ``excerpt``
+    and ``max_preloaded_skills=2`` keep their stage-2 recheck.
+    """
+    return (
+        config.single_pass
+        and config.hosted_detail in (HOSTED_DETAIL_DESCRIPTIONS, HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
+        and config.max_preloaded_skills == 1
+    )
 
 
 def _bool(value: Any, default: bool) -> bool:
@@ -481,7 +508,9 @@ def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig)
     """Plan partitions and the request bound without sending anything.
 
     A single partition with ``names`` or ``compact_descriptions`` detail needs
-    no stage 2: its stage-1 choice already covers every offered skill.
+    no stage 2: its stage-1 choice already covers every offered skill. The
+    opt-in single pass plans a small ``descriptions`` pool that way too, and
+    the plan's ``hosted_detail`` then names what is sent.
     """
     if type(task) is not str:
         raise ValueError("task must be a string")
@@ -502,14 +531,24 @@ def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig)
             hosted_detail=config.hosted_detail,
             recheck_top_k=config.recheck_top_k,
         )
+    detail = config.hosted_detail
+    if (
+        detail == HOSTED_DETAIL_DESCRIPTIONS
+        and single_pass_enabled(config)
+        and len(names) <= MAX_SINGLE_PASS_SKILLS
+        and egress_redaction.redaction_available()
+    ):
+        # Every pooled skill's scanned, redacted snippet rides in the one
+        # request that stage 1 would have sent with bare names.
+        detail = HOSTED_DETAIL_COMPACT_DESCRIPTIONS
     snippets: dict[str, str] | None = None
     withheld = 0
-    if config.hosted_detail == HOSTED_DETAIL_COMPACT_DESCRIPTIONS:
+    if detail == HOSTED_DETAIL_COMPACT_DESCRIPTIONS:
         snippets, withheld = compact_snippets(candidates)
     partitions = _partition_names([item["name"] for item in names], task, snippets)
     stage2 = (
         len(partitions) > 1
-        or config.hosted_detail not in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
+        or detail not in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
         or (config.max_preloaded_skills > 1 and len(names) > 1)
     )
     total = len(partitions) + (1 if stage2 else 0)
@@ -520,7 +559,7 @@ def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig)
         partitions=partitions,
         stage2_enabled=stage2,
         max_requests=total,
-        hosted_detail=config.hosted_detail,
+        hosted_detail=detail,
         recheck_top_k=config.recheck_top_k,
         snippets=snippets,
         snippets_withheld=withheld,
@@ -1040,7 +1079,8 @@ def run_two_stage(
 
     ``task`` must already be the caller-authorized hosted payload. ``candidates``
     are local rows (``name`` and optional ``description``); stage 1 sends names
-    only, or checked compact snippets under ``compact_descriptions``.
+    only, or checked compact snippets under ``compact_descriptions`` and the
+    opt-in single pass.
     ``also_selected`` lists at most ``max_preloaded_skills - 1`` extra stage-2
     finalists. ``client_pool`` adds clients for true parallel stage-1 partitions.
     The return value is shaped like ``routing.select_skill`` so receipts and
