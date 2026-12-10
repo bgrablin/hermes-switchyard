@@ -277,3 +277,25 @@ class ActivityNoticeTests(HermesHomeTestCase):
             surface.reset(token)
         self.assertTrue(ctx.sent.wait(2))
         self.assertEqual(ctx.posted, ["Switchyard: trimmed 1 B (1 tool result)"])
+
+    def test_namespaced_skill_labels_render_while_malformed_colons_are_rejected(self):
+        ctx = _Context({})
+        tracker = ActivityNoticeTracker(ctx)
+        self.addCleanup(tracker.close)
+        scope = {"session_id": "local-demo", "turn_id": "ns-turn"}
+        with patch("hermes_switchyard.activity_notice.redact_for_jev", side_effect=lambda s: (s, None)):
+            for bad in (":leading", "trailing:", "foo::bar", "a: b", "http://example.invalid", "x" * 129):
+                tracker.skill_result(scope, {"metadata": {"skill_recommendation": {
+                    "status": "loaded", "loaded_once": True, "selected": bad,
+                }}}, latency_ms=12)
+            tracker.skill_result(scope, {"metadata": {"skill_recommendation": {
+                "status": "loaded",
+                "loaded_once": True,
+                "selected": "hermes-security:security-audit",
+                "also_loaded": [{"status": "loaded", "name": "data:reports"}],
+            }}}, latency_ms=42)
+        self.assertTrue(ctx.sent.wait(2))
+        self.assertEqual(
+            ctx.posted,
+            ["Switchyard: preloaded hermes-security:security-audit, data:reports (42 ms)"],
+        )

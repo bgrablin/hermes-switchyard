@@ -64,6 +64,7 @@ PROJECTION_OUTCOMES = frozenset({
     "miss_error",
     "skipped_long_prompt",
     "skipped_small",
+    "skipped_low_savings",
     "skipped_preserve_request",
     "skipped_ineligible_intent",
     "skipped_unmatched_shape",
@@ -183,13 +184,15 @@ _FOOTER_CHROME_PHRASES = (
 )
 _NAV_CHROME_HEADINGS = frozenset({
     "repository navigation", "navigation", "navigation menu", "site navigation",
-    "table of contents", "breadcrumb", "breadcrumbs",
+    "table of contents", "breadcrumb", "breadcrumbs", "collapse file tree",
 })
 _NAV_EXACT_CHROME = frozenset({
     "skip to main content", "skip to content", "back to top", "table of contents",
     "accept all", "reject all", "cookie settings", "privacy policy", "terms of service",
     "terms of use", "log in", "sign in", "sign up", "{{ message }}",
     "repository navigation", "open releases and tags navigation",
+    "collapse file tree", "search this repository(forward slash)` forward slash/`",
+    "copy path", "more file actions",
 })
 _MUTATING_VERBS = frozenset({
     "create", "update", "delete", "remove", "write", "edit", "patch", "close", "merge", "post", "put",
@@ -854,7 +857,7 @@ class PredictiveProjector:
         self._last_error_warn_at = 0.0
         self._counts = dict.fromkeys((
             "eligible_calls", "hits", "misses", "saved_bytes", "jev_calls", "jev_errors", "archives_written",
-            "skipped_long_prompt", "policy_retain", "skipped_small", "repeat_bypass",
+            "skipped_long_prompt", "policy_retain", "skipped_small", "skipped_low_savings", "repeat_bypass",
         ), 0)
 
     def _count(self, key: str, delta: int = 1) -> None:
@@ -1363,9 +1366,9 @@ class PredictiveProjector:
         except Exception:  # noqa: BLE001 -- fail open without touching the archive directory
             return None
         if saved_bytes < MIN_SAVED_BYTES:
-            self._count("skipped_small")
+            self._count("skipped_low_savings")
             self._record_event(
-                tool_name=tool_name, schema_version=version, outcome="skipped_small",
+                tool_name=tool_name, schema_version=version, outcome="skipped_low_savings",
                 raw_bytes=size, session_id=session_id, turn_id=turn_id,
             )
             return None
