@@ -321,6 +321,9 @@ def _fold_plural(word: str) -> str:
         return word
     if word.endswith("ies") and len(word) >= 5:
         return word[:-3] + "y"
+    if word.endswith("ie") and len(word) >= 4:
+        # A singular "-ie" (cookie, movie) meets its plural "-ies" (cookies, movies) at "-y".
+        return word[:-2] + "y"
     if word.endswith(("sses", "shes", "ches", "xes", "zzes")):
         return word[:-2]
     if word.endswith("che"):

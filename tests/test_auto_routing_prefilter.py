@@ -222,6 +222,7 @@ class LocalMatchTermTests(unittest.TestCase):
     def test_plural_and_singular_share_one_term(self):
         pairs = {
             "policies": "policy", "dependencies": "dependency", "queries": "query", "caches": "cache",
+            "cookies": "cookie", "movies": "movie", "zombies": "zombie",
             "boxes": "box", "processes": "process", "hashes": "hash", "matches": "match",
             "branches": "branch", "containers": "container", "images": "image", "volumes": "volume",
             "services": "service", "migrations": "migration", "tests": "test", "exits": "exit",
@@ -229,6 +230,11 @@ class LocalMatchTermTests(unittest.TestCase):
         for plural, singular in pairs.items():
             with self.subTest(plural=plural):
                 self.assertEqual(_fold_plural(plural), _fold_plural(singular))
+        ranked = _rank_candidates(
+            "Clear cookies",
+            ({"name": "browser-storage", "description": "Manage cookie storage."},),
+        )
+        self.assertGreater(ranked[0][0], 0.0)
 
     def test_non_plurals_short_words_and_compounds_stay_whole(self):
         for word in (
