@@ -191,8 +191,12 @@ _NAV_EXACT_CHROME = frozenset({
     "accept all", "reject all", "cookie settings", "privacy policy", "terms of service",
     "terms of use", "log in", "sign in", "sign up", "{{ message }}",
     "repository navigation", "open releases and tags navigation",
-    "collapse file tree", "search this repository(forward slash)` forward slash/`",
-    "copy path", "more file actions",
+})
+_HEADER_ONLY_CHROME = frozenset({
+    "collapse file tree",
+    "search this repository(forward slash)` forward slash/`",
+    "copy path",
+    "more file actions",
 })
 _MUTATING_VERBS = frozenset({
     "create", "update", "delete", "remove", "write", "edit", "patch", "close", "merge", "post", "put",
@@ -558,7 +562,9 @@ def _is_inline_spa_error_widget(stripped: str) -> bool:
     return bool(url_part) and " " not in url_part and ")" not in url_part and "(" not in url_part
 
 
-def _is_chrome_boilerplate_line(stripped: str, *, strip_images: bool = False) -> bool:
+def _is_chrome_boilerplate_line(
+    stripped: str, *, strip_images: bool = False, include_header_controls: bool = False
+) -> bool:
     """Detect obvious standalone nav/cookie/session/footer chrome outside code fences in O(n)."""
     if not stripped:
         return False
@@ -567,11 +573,13 @@ def _is_chrome_boilerplate_line(stripped: str, *, strip_images: bool = False) ->
     if strip_images and _is_standalone_image_line(stripped):
         return True
     low = " ".join(stripped.lower().split())
-    if low in _NAV_EXACT_CHROME:
+    if low in _NAV_EXACT_CHROME or (include_header_controls and low in _HEADER_ONLY_CHROME):
         return True
     link_label = _single_markdown_link_label(stripped)
-    if link_label is not None and " ".join(link_label.lower().split()) in _NAV_EXACT_CHROME:
-        return True
+    if link_label is not None:
+        norm_label = " ".join(link_label.lower().split())
+        if norm_label in _NAV_EXACT_CHROME or (include_header_controls and norm_label in _HEADER_ONLY_CHROME):
+            return True
     if len(low) <= 280 and any(phrase in low for phrase in _COOKIE_CHROME_PHRASES):
         return True
     if _is_session_chrome_banner(stripped, low):
@@ -646,7 +654,9 @@ def _strip_page_chrome(
         i = 0
         while i < len(lines) and not fenced[i]:
             stripped = lines[i].strip()
-            if not stripped or _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
+            if not stripped or _is_chrome_boilerplate_line(
+                stripped, strip_images=strip_images, include_header_controls=True
+            ):
                 i += 1
             elif _is_pure_nav_link_line(stripped):
                 run = i
@@ -708,7 +718,9 @@ def _strip_page_chrome(
             if blank_run <= 1 and out:
                 out.append("")
             continue
-        if _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
+        if _is_chrome_boilerplate_line(
+            stripped, strip_images=strip_images, include_header_controls=True
+        ):
             _flush_nav()
             continue
         if _is_pure_nav_link_line(stripped):

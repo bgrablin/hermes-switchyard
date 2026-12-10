@@ -1300,6 +1300,14 @@ class ProjectorTests(unittest.TestCase):
         self.assertIn("# README.md", cleaned)
         self.assertIn("Project documentation body stays verbatim.", cleaned)
 
+        # Header-only controls like "Copy path" must NOT be stripped from article footers.
+        article_ending_with_copy_path = (
+            "# How to copy a file path\n\n"
+            "Open the file menu and select:\n\n"
+            "Copy path"
+        )
+        self.assertEqual(pp._strip_page_chrome(article_ending_with_copy_path), article_ending_with_copy_path)
+
 
 if __name__ == "__main__":
     unittest.main()
