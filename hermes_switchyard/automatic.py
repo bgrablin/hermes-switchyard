@@ -289,8 +289,8 @@ def _tokens(value: str) -> set[str]:
 
 
 # Words whose trailing "s" is not a plural and whose stripped form is a
-# different common word ("news" is not "new"; "windows" is also the OS).
-_PLURAL_FOLD_EXCEPTIONS = frozenset({"lens", "news", "windows"})
+# different common word ("news" is not "new"; "canvas" is not "canva"; "windows" is also the OS).
+_PLURAL_FOLD_EXCEPTIONS = frozenset({"canvas", "lens", "news", "windows"})
 # Build files named after their tool, so a task about the file also reaches a
 # skill that names the tool. An explicit list: an ordinary word ending in
 # "file" (profile, compile) never splits, and names whose stem is a common

@@ -238,7 +238,7 @@ class LocalMatchTermTests(unittest.TestCase):
 
     def test_non_plurals_short_words_and_compounds_stay_whole(self):
         for word in (
-            "class", "status", "analysis", "redis", "linux", "profile", "news", "lens", "windows",
+            "canvas", "class", "status", "analysis", "redis", "linux", "profile", "news", "lens", "windows",
             "gas", "apis", "k8s", "node.js", "docker-images",
         ):
             with self.subTest(word=word):
