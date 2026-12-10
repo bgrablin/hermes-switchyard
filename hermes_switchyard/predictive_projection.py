@@ -64,6 +64,7 @@ PROJECTION_OUTCOMES = frozenset({
     "miss_error",
     "skipped_long_prompt",
     "skipped_small",
+    "skipped_low_savings",
     "skipped_preserve_request",
     "skipped_ineligible_intent",
     "skipped_unmatched_shape",
@@ -190,6 +191,12 @@ _NAV_EXACT_CHROME = frozenset({
     "accept all", "reject all", "cookie settings", "privacy policy", "terms of service",
     "terms of use", "log in", "sign in", "sign up", "{{ message }}",
     "repository navigation", "open releases and tags navigation",
+})
+_HEADER_ONLY_CHROME = frozenset({
+    "collapse file tree",
+    "search this repository(forward slash)` forward slash/`",
+    "copy path",
+    "more file actions",
 })
 _MUTATING_VERBS = frozenset({
     "create", "update", "delete", "remove", "write", "edit", "patch", "close", "merge", "post", "put",
@@ -529,12 +536,16 @@ def _is_session_chrome_banner(stripped: str, low: str) -> bool:
     return False
 
 
-def _is_nav_chrome_heading(stripped: str) -> bool:
+def _is_nav_chrome_heading(stripped: str, *, include_header_controls: bool = False) -> bool:
     """Return True only for explicit navigation-chrome headings (never content headings)."""
     if not stripped.startswith("#"):
         return False
+    hashes = len(stripped) - len(stripped.lstrip("#"))
     heading_text = " ".join(stripped.lstrip("#").strip().lower().split())
-    return heading_text in _NAV_CHROME_HEADINGS
+    if heading_text in _NAV_CHROME_HEADINGS:
+        return True
+    # Sub-headings like `## Collapse file tree` are GitHub UI controls; level-1 `# ...` stays an article title.
+    return include_header_controls and hashes >= 2 and heading_text in _HEADER_ONLY_CHROME
 
 
 def _is_inline_spa_error_widget(stripped: str) -> bool:
@@ -555,20 +566,24 @@ def _is_inline_spa_error_widget(stripped: str) -> bool:
     return bool(url_part) and " " not in url_part and ")" not in url_part and "(" not in url_part
 
 
-def _is_chrome_boilerplate_line(stripped: str, *, strip_images: bool = False) -> bool:
+def _is_chrome_boilerplate_line(
+    stripped: str, *, strip_images: bool = False, include_header_controls: bool = False
+) -> bool:
     """Detect obvious standalone nav/cookie/session/footer chrome outside code fences in O(n)."""
     if not stripped:
         return False
     if stripped.startswith("#"):
-        return _is_nav_chrome_heading(stripped)
+        return _is_nav_chrome_heading(stripped, include_header_controls=include_header_controls)
     if strip_images and _is_standalone_image_line(stripped):
         return True
     low = " ".join(stripped.lower().split())
-    if low in _NAV_EXACT_CHROME:
+    if low in _NAV_EXACT_CHROME or (include_header_controls and low in _HEADER_ONLY_CHROME):
         return True
     link_label = _single_markdown_link_label(stripped)
-    if link_label is not None and " ".join(link_label.lower().split()) in _NAV_EXACT_CHROME:
-        return True
+    if link_label is not None:
+        norm_label = " ".join(link_label.lower().split())
+        if norm_label in _NAV_EXACT_CHROME or (include_header_controls and norm_label in _HEADER_ONLY_CHROME):
+            return True
     if len(low) <= 280 and any(phrase in low for phrase in _COOKIE_CHROME_PHRASES):
         return True
     if _is_session_chrome_banner(stripped, low):
@@ -632,7 +647,11 @@ def _strip_page_chrome(
             fenced[idx] = True
             scan_fence = marker
             continue
-        if first_heading_idx is None and stripped.startswith("#") and not _is_nav_chrome_heading(stripped):
+        if (
+            first_heading_idx is None
+            and stripped.startswith("#")
+            and not _is_nav_chrome_heading(stripped, include_header_controls=True)
+        ):
             first_heading_idx = idx
 
     # Header chrome zone: strictly before the first heading (capped at 30 lines), or when
@@ -643,7 +662,9 @@ def _strip_page_chrome(
         i = 0
         while i < len(lines) and not fenced[i]:
             stripped = lines[i].strip()
-            if not stripped or _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
+            if not stripped or _is_chrome_boilerplate_line(
+                stripped, strip_images=strip_images, include_header_controls=True
+            ):
                 i += 1
             elif _is_pure_nav_link_line(stripped):
                 run = i
@@ -705,7 +726,9 @@ def _strip_page_chrome(
             if blank_run <= 1 and out:
                 out.append("")
             continue
-        if _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
+        if _is_chrome_boilerplate_line(
+            stripped, strip_images=strip_images, include_header_controls=True
+        ):
             _flush_nav()
             continue
         if _is_pure_nav_link_line(stripped):
@@ -854,7 +877,7 @@ class PredictiveProjector:
         self._last_error_warn_at = 0.0
         self._counts = dict.fromkeys((
             "eligible_calls", "hits", "misses", "saved_bytes", "jev_calls", "jev_errors", "archives_written",
-            "skipped_long_prompt", "policy_retain", "skipped_small", "repeat_bypass",
+            "skipped_long_prompt", "policy_retain", "skipped_small", "skipped_low_savings", "repeat_bypass",
         ), 0)
 
     def _count(self, key: str, delta: int = 1) -> None:
@@ -1363,9 +1386,9 @@ class PredictiveProjector:
         except Exception:  # noqa: BLE001 -- fail open without touching the archive directory
             return None
         if saved_bytes < MIN_SAVED_BYTES:
-            self._count("skipped_small")
+            self._count("skipped_low_savings")
             self._record_event(
-                tool_name=tool_name, schema_version=version, outcome="skipped_small",
+                tool_name=tool_name, schema_version=version, outcome="skipped_low_savings",
                 raw_bytes=size, session_id=session_id, turn_id=turn_id,
             )
             return None

@@ -47,8 +47,11 @@ def _local_key(scope):
     return key if type(platform) is str and platform.lower() in _LOCAL else None
 
 
+_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9][A-Za-z0-9_-]*)*")
+
+
 def _label(value):
-    if type(value) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value):
+    if type(value) is str and len(value) <= 128 and _LABEL_RE.fullmatch(value):
         if _catalog_scan_reason(value, value) is None:
             return value
     return None
@@ -276,6 +279,8 @@ class ActivityNoticeTracker:
                     turn.muted = True
                     if self.turns.get(key) is turn:
                         self.pending.pop(key, None)
+            finally:
+                context = None
 
     def _deliver(self, turn, line):
         surface = getattr(self.ctx, "session_surface", None)

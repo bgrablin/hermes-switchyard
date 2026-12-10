@@ -1234,6 +1234,85 @@ class ProjectorTests(unittest.TestCase):
         self.assertEqual(pp._strip_page_chrome(prose_link), prose_link)
         self.assertEqual(pp._strip_page_chrome(prose_quote), prose_quote)
 
+    def test_low_savings_large_payload_records_skipped_low_savings_separately_from_skipped_small(self):
+        # A large web_extract payload (>= min_bytes) whose chrome stripping yields less than
+        # MIN_SAVED_BYTES net savings must record skipped_low_savings, not skipped_small.
+        self.client.omit = ("page_chrome",)
+        large_clean_doc = json.dumps({
+            "results": [
+                {
+                    "url": "https://example.com/guide",
+                    "title": "Guide",
+                    "content": (
+                        "Skip to content\n\n"
+                        "# Guide\n\n"
+                        + ("Important documentation paragraph that must remain intact.\n" * 120)
+                    ),
+                    "error": None,
+                }
+            ]
+        })
+        self.assertGreaterEqual(len(large_clean_doc.encode("utf-8")), self.projector.min_bytes)
+        self.projector.capture_intent(user_message="Summarize the guide highlights", **SCOPE)
+        self.projector.on_tool_start(
+            tool_name="web_extract", args={"urls": ["https://example.com/guide"]},
+            turn_id="t-low", tool_call_id="c-low", **SCOPE,
+        )
+        self._settle()
+        out = self.projector.transform_tool_result(
+            tool_name="web_extract", args={"urls": ["https://example.com/guide"]},
+            result=large_clean_doc, turn_id="t-low", tool_call_id="c-low", status="ok", **SCOPE,
+        )
+        self.assertIsNone(out)
+        # Also run a genuinely tiny payload (< min_bytes) to confirm skipped_small stays distinct.
+        tiny_doc = json.dumps({"results": [{"url": "https://example.com/tiny", "title": "Tiny", "content": "Short"}]})
+        self.assertLess(len(tiny_doc.encode("utf-8")), self.projector.min_bytes)
+        self.assertIsNone(
+            self.projector.transform_tool_result(
+                tool_name="web_extract", args={"urls": ["https://example.com/tiny"]},
+                result=tiny_doc, turn_id="t-low", tool_call_id="c-tiny", status="ok", **SCOPE,
+            )
+        )
+        status = self.projector.status()
+        self.assertEqual(status["skipped_low_savings"], 1)
+        self.assertEqual(status["skipped_small"], 1)
+        stats = pp.projection_stats(data_dir=self.tmp)
+        self.assertEqual(stats["by_outcome"].get("skipped_low_savings"), 1)
+        self.assertEqual(stats["by_outcome"].get("skipped_small"), 1)
+
+    def test_strip_page_chrome_strips_unambiguous_github_blob_header_controls(self):
+        blob_markdown = (
+            "[Skip to content](https://example.com/org/repo/blob/main/README.md#start-of-content)\n\n"
+            "{{ message }}\n\n"
+            "## Repository navigation\n\n"
+            "## Collapse file tree\n\n"
+            "Search this repository(forward slash)` forward slash/`\n\n"
+            "Copy path\n\n"
+            "More file actions\n\n"
+            "# README.md\n\n"
+            "Project documentation body stays verbatim.\n"
+        )
+        cleaned = pp._strip_page_chrome(blob_markdown)
+        self.assertNotIn("Collapse file tree", cleaned)
+        self.assertNotIn("Search this repository(forward slash)", cleaned)
+        self.assertNotIn("Copy path", cleaned)
+        self.assertNotIn("More file actions", cleaned)
+        self.assertIn("# README.md", cleaned)
+        self.assertIn("Project documentation body stays verbatim.", cleaned)
+
+        # Header-only controls like "Copy path" must NOT be stripped from article footers.
+        article_ending_with_copy_path = (
+            "# How to copy a file path\n\n"
+            "Open the file menu and select:\n\n"
+            "Copy path"
+        )
+        self.assertEqual(pp._strip_page_chrome(article_ending_with_copy_path), article_ending_with_copy_path)
+        article_titled_collapse = (
+            "# Collapse file tree\n\n"
+            "Use the sidebar shortcut to toggle the file tree."
+        )
+        self.assertEqual(pp._strip_page_chrome(article_titled_collapse), article_titled_collapse)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 
 Version: 0.6.2
 
-**Switchyard gives [Hermes Agent](https://github.com/NousResearch/hermes-agent) a fast helper model ([Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev)) for small multiple-choice and yes/no decisions, enforces limits you control on your own machine, and records local receipts for automatic routing and adaptive-effort decisions.**
+**Switchyard gives [Hermes Agent](https://github.com/NousResearch/hermes-agent) a fast helper model ([Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev)) for small multiple-choice, rating, and yes/no decisions, enforces limits you control on your own machine, and records local receipts for automatic routing and adaptive-effort decisions.**
 
 During a conversation, an AI agent faces small logistical choices: *Which installed skill fits this task? Does "thanks!" really need maximum thinking effort? Which link on this public documentation page should I click next?* Asking a large frontier model to stop and deliberate over every small routing step wastes tokens and time. Switchyard hands those bounded questions to **Jev** — a fast decision model that answers in a few hundred milliseconds — then checks the answer against local rules before acting.
 
