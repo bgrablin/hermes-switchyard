@@ -61,7 +61,8 @@ def format_routing_receipt(
         reason = _humanize_code(staging["reason"])
         narrowed_count = staging["narrowed_count"]
         if narrowed_count:
-            reason += f", {narrowed_count} narrowed"
+            unit = "candidate" if narrowed_count == 1 else "candidates"
+            reason += f", narrowed to {narrowed_count} {unit}"
         lines.append(f"Staging: {mode} ({reason})")
 
     consumer_status = canonical.get("consumer_status")
@@ -98,17 +99,19 @@ def format_routing_receipt(
         latency = canonical["total_latency_ms"]
         if latency > 0:
             detail += f" in {latency:g} ms"
+        error = canonical.get("hosted_error")
         metadata = []
         cost = canonical["total_usage"].get("cost")
         if cost is not None:
             amount = "<$0.00000001" if 0 < cost < 0.00000001 else f"${abs(cost):.8f}".rstrip("0").rstrip(".")
+            if error or canonical.get("hosted_succeeded") is False:
+                amount = f"{amount} partial"
             metadata.append(amount)
         model = canonical.get("jev_model")
         if model:
             metadata.append(model)
         if metadata:
             detail += f" ({'; '.join(metadata)})"
-        error = canonical.get("hosted_error")
         if error:
             detail += f"; error: {_humanize_code(error)}"
         lines.append(f"Jev: {detail}")

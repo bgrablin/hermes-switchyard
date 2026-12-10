@@ -49,10 +49,28 @@ class ReceiptOutputTests(unittest.TestCase):
         receipt = _hosted_receipt()
         self.assertNotIn("Staging:", format_routing_receipt(receipt))
         for mode, reason, narrowed, expected in (
-            ("zero_rtt", "zero_rtt_hit", 1, "zero rtt (zero rtt hit, 1 narrowed)"),
-            ("shortlist", "shortlist_hit", 12, "shortlist (shortlist hit, 12 narrowed)"),
+            ("zero_rtt", "zero_rtt_hit", 1, "zero rtt (zero rtt hit, narrowed to 1 candidate)"),
+            ("shortlist", "shortlist_hit", 12, "shortlist (shortlist hit, narrowed to 12 candidates)"),
             ("fallback", "no_stage", 0, "fallback (no stage)"),
         ):
             with self.subTest(mode=mode):
                 staged = dict(receipt, staging={"mode": mode, "reason": reason, "narrowed_count": narrowed})
                 self.assertIn(f"Staging: {expected}", format_routing_receipt(staged).splitlines())
+
+    def test_partial_cost_is_labeled_incomplete_on_hosted_error(self):
+        receipt = build_routing_receipt({
+            "source": "none",
+            "selected": None,
+            "hosted_attempted": True,
+            "hosted_succeeded": False,
+            "hosted_error": "timeout",
+            "request_count": 1,
+            "total_latency_ms": 210.0,
+            "model": "typesafe/jev-1.13-20260917",
+            "total_usage": {"cost": 0.000215},
+        })
+        lines = format_routing_receipt(receipt).splitlines()
+        self.assertIn(
+            "Jev: 1 request in 210 ms ($0.000215 partial; typesafe/jev-1.13-20260917); error: transport or execution failure",
+            lines,
+        )
