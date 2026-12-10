@@ -939,7 +939,12 @@ def normalize_staging(value: Any) -> dict[str, Any] | None:
 def staged_skill_hit(receipt: Mapping[str, Any], mode: str) -> bool:
     if mode == "zero_rtt":
         return receipt.get("skill_refetched") is not True
-    return mode == "shortlist" and (bool(receipt.get("selected")) or not receipt.get("model_skill_views"))
+    if mode != "shortlist":
+        return False
+    if receipt.get("selected"):
+        return True
+    views = receipt.get("model_skill_views")
+    return isinstance(views, list) and not views
 
 
 def normalize_receipt(receipt: Any) -> dict[str, Any] | None:

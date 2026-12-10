@@ -186,6 +186,25 @@ def _aggregate_metadata(calls: list[dict[str, Any]]) -> dict[str, Any]:
     return aggregate
 
 
+MAX_ALREADY_LOADED_CONTEXT = 32
+MAX_ALREADY_LOADED_BYTES = 4_608
+
+
+def _bound_already_loaded(already_loaded: tuple[str, ...]) -> list[str]:
+    bounded: list[str] = []
+    used_bytes = 2  # JSON "[]"
+    for name in already_loaded:
+        if len(bounded) >= MAX_ALREADY_LOADED_CONTEXT:
+            break
+        encoded_len = len(json.dumps(name, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        sep = 2 if bounded else 0
+        if used_bytes + sep + encoded_len > MAX_ALREADY_LOADED_BYTES:
+            break
+        bounded.append(name)
+        used_bytes += sep + encoded_len
+    return bounded
+
+
 def _add_loaded_skill_context(
     state: dict[str, Any],
     questions: dict[str, dict[str, Any]],
@@ -197,7 +216,10 @@ def _add_loaded_skill_context(
     criteria = questions[choice_key]["criteria"]
     if any(name in criteria for name in already_loaded):
         raise ValueError("already-loaded skills must be excluded from offered skills")
-    state["already_loaded_skills"] = list(already_loaded)
+    bounded = _bound_already_loaded(already_loaded)
+    if not bounded:
+        return
+    state["already_loaded_skills"] = bounded
     guidance = "If a skill in state.already_loaded_skills already covers the task, no additional skill is needed."
     criteria[_SKILL_NONE] += f". {guidance}"
     if "needs_skill" in questions:

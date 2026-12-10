@@ -282,12 +282,55 @@ class SessionLoadedExclusionTests(HermesHomeTestCase):
         history = _history(format_preloaded_skill(SKILL, "# Docker"))
         history += _history(format_preloaded_skill("infra/audit-helper", "# Audit"))
         response = hook(user_message=task, session_id="s1", turn_id="t3", conversation_history=history)
-        self.assertEqual(offered, [(["audit-helper", SKILL], {row["name"] for row in (repair, *peers)})])
+        self.assertEqual(offered, [([SKILL, "audit-helper"], {row["name"] for row in (repair, *peers)})])
         self.assertEqual(response["metadata"]["skill_recommendation"]["status"], "abstained")
         self.assertEqual(hook.last_receipt["shortlist_policy"], SHORTLIST_POLICY_PREFILTER)
         self.assertEqual(hook.last_receipt["request_count"], 1)
         self.assertEqual(hook.last_receipt["offered_count"], 20)
         self.assertEqual(hook.last_receipt["excluded_count"], 230)
+
+    def test_already_loaded_context_caps_large_session_by_task_relevance(self):
+        from hermes_switchyard.routing import MAX_ALREADY_LOADED_CONTEXT
+
+        states = []
+
+        def transport(payload):
+            states.append(payload["state"])
+            return {
+                "model": EXPECTED_MODEL,
+                "answers": {
+                    "skill": {
+                        "choice": NONE, "confidence": 0.98,
+                        "probabilities": {name: float(name == NONE) for name in payload["questions"]["skill"]["criteria"]},
+                    },
+                    "needs_skill": {"noul": 0.05},
+                },
+            }
+
+        irrelevant_loaded = [
+            {"name": f"aaa-loaded-{idx:02d}", "description": "Unrelated ledger bookkeeping utility"}
+            for idx in range(MAX_ALREADY_LOADED_CONTEXT + 8)
+        ]
+        relevant_loaded = {
+            "name": "zzz-docker-helper",
+            "description": "Docker Compose container restart healthcheck diagnostics",
+        }
+        recommender = AutomaticSkillRecommender(
+            configured_candidates=[*irrelevant_loaded, relevant_loaded, {"name": EXTRA, "description": "Network printing"}],
+            routing_mode="hosted_sanitized",
+            hosted_mode="always",
+            client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
+        )
+        exclude = tuple(item["name"] for item in irrelevant_loaded) + (relevant_loaded["name"],)
+        result = recommender.recommend(
+            "Check Docker Compose container healthcheck restart loop",
+            exclude_names=exclude,
+        )
+        self.assertIsNone(result["selected"])
+        self.assertEqual(len(states), 1)
+        sent = states[0]["already_loaded_skills"]
+        self.assertEqual(len(sent), MAX_ALREADY_LOADED_CONTEXT)
+        self.assertEqual(sent[0], "zzz-docker-helper")
 
     def test_loaded_catalog_names_are_sanitized_and_isolate_staged_cache_entries(self):
         states = []

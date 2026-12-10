@@ -554,6 +554,50 @@ class ExecutionTests(unittest.TestCase):
                 self.assertEqual(len(transport.payloads), 1)
                 self.assert_loaded_context(transport.payloads[0], loaded)
 
+    def test_already_loaded_context_is_bounded_and_still_rejects_tail_overlap(self):
+        from hermes_switchyard.client import MAX_REQUEST_BYTES
+        from hermes_switchyard.routing import MAX_ALREADY_LOADED_BYTES, MAX_ALREADY_LOADED_CONTEXT
+
+        many_loaded = tuple(f"loaded-skill-{idx:03d}" for idx in range(MAX_ALREADY_LOADED_CONTEXT + 120))
+        for use_two_stage in (False, True):
+            with self.subTest(use_two_stage=use_two_stage):
+                transport = responder(target=NONE)
+                kwargs = {
+                    "task": TASK, "candidates": catalog(2, at=1),
+                    "client": client_for(transport), "already_loaded": many_loaded,
+                }
+                result = (
+                    run_two_stage(config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_NAMES), **kwargs)
+                    if use_two_stage else select_skill(**kwargs)
+                )
+                self.assertIsNone(result["selected"])
+                self.assertEqual(len(transport.payloads), 1)
+                sent = transport.payloads[0]["state"]["already_loaded_skills"]
+                self.assertEqual(sent, list(many_loaded[:MAX_ALREADY_LOADED_CONTEXT]))
+                self.assertLessEqual(len(json.dumps(sent).encode("utf-8")), MAX_ALREADY_LOADED_BYTES)
+                self.assertLess(len(json.dumps(transport.payloads[0]).encode("utf-8")), MAX_REQUEST_BYTES)
+
+        # Even when already_loaded exceeds the context cap, overlap past the cap must still raise.
+        with self.assertRaisesRegex(ValueError, "excluded from offered skills"):
+            select_skill(
+                task=TASK,
+                candidates=catalog(2, at=1),
+                client=client_for(responder(target=NONE)),
+                already_loaded=many_loaded + ("songsee",),
+            )
+
+        # Byte budget bounds long loaded names well under the 96 KB request cap.
+        long_loaded = tuple(f"loaded-{idx:02d}-{'x' * 600}" for idx in range(20))
+        transport = responder(target=NONE)
+        select_skill(
+            task=TASK, candidates=catalog(2, at=1),
+            client=client_for(transport), already_loaded=long_loaded,
+        )
+        sent_long = transport.payloads[0]["state"]["already_loaded_skills"]
+        self.assertGreater(len(sent_long), 0)
+        self.assertLess(len(sent_long), len(long_loaded))
+        self.assertLessEqual(len(json.dumps(sent_long).encode("utf-8")), MAX_ALREADY_LOADED_BYTES)
+
     def test_request_count_never_exceeds_plan(self):
         for detail in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_DESCRIPTIONS):
             transport = responder()

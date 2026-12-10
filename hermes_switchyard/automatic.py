@@ -1334,7 +1334,8 @@ class AutomaticSkillRecommender:
             return cached
 
         ranked = _rank_candidates(task_text, candidate_set)
-        loaded_top_score = _rank_candidates(task_text, tuple(excluded_items))[0][0] if session_excluded else 0.0
+        ranked_loaded = _rank_candidates(task_text, tuple(excluded_items)) if excluded_items else []
+        loaded_top_score = ranked_loaded[0][0] if session_excluded and ranked_loaded else 0.0
         local_selected, local_reason, local_score = _local_decision(
             ranked,
             threshold=self.local_threshold,
@@ -1362,11 +1363,16 @@ class AutomaticSkillRecommender:
         hosted_candidates = [{"name": item["name"]} for item in candidate_set]
         prefilter_policy = SHORTLIST_POLICY_FULL_FAN_OUT
         if should_host and self.routing_mode == "hosted_sanitized":
-            already_loaded = tuple(sorted(
-                name for item in excluded_items
+            from .routing import MAX_ALREADY_LOADED_CONTEXT
+
+            # Rank excluded loaded skills by current-task relevance and cap the context list
+            # so large active sessions never push Jev requests toward the 96 KB serialization limit.
+            already_loaded = tuple(
+                name
+                for _, _, item in ranked_loaded
                 if (name := _safe_identifier(item["name"])) is not None
                 and _catalog_scan_reason(name, name) is None
-            ))
+            )[:MAX_ALREADY_LOADED_CONTEXT]
             two_stage_partition_mode = (
                 self.two_stage is not None
                 and self.two_stage.enabled
