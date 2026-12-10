@@ -66,6 +66,7 @@ RELEASE_FILES = (
     "docs/WOW-LOCAL-REPORT.md",
     "docs/assets/hermes-switchyard-branding.png",
     "docs/assets/hermes-switchyard-overview.png",
+    "docs/assets/hermes-switchyard-performance.png",
     "docs/assets/effort-receipts-recorded.png",
     "hermes_switchyard/__init__.py",
     "hermes_switchyard/activity_notice.py",

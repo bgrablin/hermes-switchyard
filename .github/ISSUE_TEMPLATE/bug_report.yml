@@ -13,7 +13,7 @@ body:
     attributes:
       label: Plugin version
       description: Give the version from `hermes plugins list`, `hermes switchyard status --json`, or `plugin.yaml`.
-      placeholder: "0.6.2"
+      placeholder: "0.7.0"
     validations:
       required: true
   - type: dropdown
@@ -34,7 +34,7 @@ body:
     attributes:
       label: Hermes version
       description: Include the Hermes version and source when known.
-      placeholder: "Hermes Agent 0.23.x"
+      placeholder: "Hermes Agent 1.0.0"
     validations:
       required: true
   - type: dropdown

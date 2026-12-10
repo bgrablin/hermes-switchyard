@@ -8,6 +8,8 @@ On December 8, 2026, Switchyard commit `b97c4617d4114a8e3aff5f22e265273dc672e28d
 
 ### Summary: what is proven vs. still opt-in
 
+![Hermes Switchyard live A/B benchmark highlights vs. stock Hermes v1.0.0: predictive field projection (42.0%–49.5% fewer total tokens, 13.6%–21.9% faster), idle skill staging on the multi-turn large-72 workload (42.2% fewer total tokens, 27.0% faster, zero duplicate skill refetches), and cache-locked compaction on a shared 104K window (22.1% faster, +12.63 pp cache-read ratio, zero mid-session compactions).](assets/hermes-switchyard-performance.png)
+
 | Feature | Live result vs. stock Hermes v1.0.0 | Default posture |
 | --- | --- | --- |
 | Predictive field projection (`predictive_field_projection`, Phase 4A + 5C) | **Decisive win across synthetic and real MCP / `data.web` contracts:** Cut total tokens **−42.0% to −49.5%** (`162k → 81.9k` in Phase 5C Run 2; **−59.3%** on Phase 4A GitHub issues) and total wall time **−13.6% to −21.9%** across `mcp__github__list_issues` and `mcp__docs__search_docs` (`data.web`) with **100% (`13/13`) recall**, `4/4` verified private archives, single-flight memoization, and `0 B` tool-arg/result egress. | **On by default (`true`)**; zero middleware, never waits for Jev |

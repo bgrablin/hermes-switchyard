@@ -1,9 +1,9 @@
 name: hermes-switchyard
-version: 0.6.2
+version: 0.7.0
 author: bgrablin
 manifest_version: 1
 requires_hermes: ">=0.21.3"
-description: "Hermes Agent plugin providing explicit Jev decision tools, off-critical-path field projection, large-catalog staged skill routing, cache-locked compaction registration, plus opt-in adaptive effort, speculative verification, cohort routing, and bounded computer use — with local receipts."
+description: "Uses Jev, a fast decision model (needs a TypeSafe or OpenRouter API key), to drop unneeded fields from large GitHub/web-search/MCP results, pre-load matching skills on catalogs of 40+, and add on-demand decision tools plus a selectable cache-aware compaction engine. Other helpers are opt-in. Records local receipts."
 license: MIT
 homepage: https://github.com/bgrablin/hermes-switchyard
 tags: [jev, computer-use, routing, skills]
