@@ -164,13 +164,16 @@ _COOKIE_CHROME_PHRASES = (
     "accept all cookies", "reject all cookies", "manage cookie preferences",
     "cookie preferences", "we use cookies", "uses cookies to", "your privacy choices",
 )
-_SESSION_CHROME_PHRASES = (
-    "you signed in with another tab",
-    "you signed out in another tab",
-    "you switched accounts on another tab",
+_SESSION_EXACT_CHROME = frozenset({
     "you can't perform that action at this time",
+    "you can't perform that action at this time.",
     "you can\u2019t perform that action at this time",
-    "there was an error while loading.",
+    "you can\u2019t perform that action at this time.",
+})
+_SESSION_RELOAD_PREFIXES = (
+    "you signed in with another tab or window. [reload](",
+    "you signed out in another tab or window. [reload](",
+    "you switched accounts on another tab or window. [reload](",
 )
 _INLINE_SPA_ERROR_PHRASE = "there was an error while loading. [please reload this page]"
 _HERMES_TRUNCATED_HEADER = "──────── [TRUNCATED] ────────"
@@ -509,7 +512,21 @@ def _single_markdown_link_label(stripped: str) -> str | None:
     close_bracket = body.find("](")
     if close_bracket < 1 or body.find("](", close_bracket + 2) >= 0:
         return None
+    url_part = body[close_bracket + 2 : -1]
+    if not url_part or any(ch.isspace() for ch in url_part) or "(" in url_part or ")" in url_part:
+        return None
     return body[1:close_bracket].strip() or None
+
+
+def _is_session_chrome_banner(stripped: str, low: str) -> bool:
+    """Return True only for standalone session/reload chrome banners, never prose quoting them."""
+    if low in _SESSION_EXACT_CHROME:
+        return True
+    if _is_inline_spa_error_widget(stripped):
+        return True
+    if len(low) <= 600 and low.startswith(_SESSION_RELOAD_PREFIXES) and low.endswith("to refresh your session."):
+        return True
+    return False
 
 
 def _is_nav_chrome_heading(stripped: str) -> bool:
@@ -554,7 +571,7 @@ def _is_chrome_boilerplate_line(stripped: str, *, strip_images: bool = False) ->
         return True
     if len(low) <= 280 and any(phrase in low for phrase in _COOKIE_CHROME_PHRASES):
         return True
-    if len(low) <= 600 and any(phrase in low for phrase in _SESSION_CHROME_PHRASES):
+    if _is_session_chrome_banner(stripped, low):
         return True
     if len(low) <= 180 and (
         low.startswith(("©", "copyright "))

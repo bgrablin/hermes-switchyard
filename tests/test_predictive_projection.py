@@ -16,7 +16,9 @@ from unittest import mock
 
 try:
     from agent import secret_scope as _hermes_secret_scope
-except ImportError:  # pragma: no cover -- runs in standalone checkouts without hermes-agent
+except ModuleNotFoundError as exc:  # pragma: no cover -- runs in standalone checkouts without hermes-agent
+    if exc.name not in {"agent", "agent.secret_scope"}:
+        raise
     _hermes_secret_scope = None
 
 from hermes_switchyard import egress_redaction, predictive_projection as pp
@@ -1207,7 +1209,8 @@ class ProjectorTests(unittest.TestCase):
         self.assertIn("# Releases", cleaned_content)
         self.assertIn("Release v1.0.0 adds structured projection", cleaned_content)
         self.assertIn("──────── [TRUNCATED] ────────", cleaned_content)
-        # Chrome-only page followed by a truncation notice must still collapse to empty so the guard keeps original text.
+        # Chrome-only page followed by a truncation notice collapses to empty so _project_records
+        # retains the original text (including the truncation notice and saved-file path) when no raw_content exists.
         chrome_plus_trunc = (
             "We use cookies to personalize content. Accept all cookies.\n\n"
             "──────── [TRUNCATED] ────────\n"
@@ -1215,6 +1218,21 @@ class ProjectorTests(unittest.TestCase):
             "─────────────────────────────"
         )
         self.assertEqual(pp._strip_page_chrome(chrome_plus_trunc), "")
+        kept_records, kept_omitted = pp._project_records(
+            [{"url": "https://example.com/stub", "title": "Stub", "content": chrome_plus_trunc}],
+            "web_extract_v1",
+            ["page_chrome"],
+        )
+        self.assertEqual(kept_omitted, [])
+        self.assertIn("Full text saved to: cache/stub.md", kept_records[0]["content"])
+        # Prose containing a nav link label or quoting a session error phrase is never stripped.
+        prose_link = "[Skip to content](https://example.com) explains accessibility anchors (WCAG 2.4.1)."
+        prose_quote = (
+            "# Troubleshooting\n\n"
+            "If the API returns \"You can\u2019t perform that action at this time\", refresh the token."
+        )
+        self.assertEqual(pp._strip_page_chrome(prose_link), prose_link)
+        self.assertEqual(pp._strip_page_chrome(prose_quote), prose_quote)
 
 
 if __name__ == "__main__":
