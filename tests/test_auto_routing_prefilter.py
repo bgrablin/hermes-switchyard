@@ -18,10 +18,48 @@ from hermes_switchyard.automatic import (
     SHORTLIST_POLICY_PREFILTER,
     _catalog_identity,
     _cached_candidate_tokens,
+    _fold_plural,
+    _match_terms,
     _rank_candidates,
+    _tokens,
     build_routing_receipt,
     plan_hosted_prefilter,
 )
+
+# Synthetic prompt and skill row from a live miss: before plural and build-file
+# folding they shared no token, so the right skill scored 0.0.
+DOCKERFILE_TASK = (
+    "I need a clean, reproducible multi-stage Dockerfile for a small Python 3.14 CLI tool "
+    "and a checklist to diagnose why a container exits with code 137."
+)
+DOCKER_MANAGEMENT = {
+    "name": "docker-management",
+    "description": "Manage Docker containers, images, volumes, and Compose.",
+}
+AUDIT_SKILL = {"name": "agent-architecture-audit", "description": "Audit an agent architecture and diagnose a small tool."}
+PYTHON_PACKAGING = {"name": "python-packaging", "description": "Package a Python library for release."}
+# Synthetic top-25 local scores shaped like a 250-skill catalog: rank 1 is 0.226,
+# rank 16 is 0.093, rank 24 is 0.063, rank 25 is 0.057, and no adjacent step from
+# rank 16 to rank 25 reaches the 0.03 cutoff margin.
+FALLING_TOP_25 = (
+    0.226, 0.159, 0.148, 0.141, 0.135, 0.129, 0.124, 0.119, 0.115, 0.111,
+    0.107, 0.104, 0.101, 0.098, 0.095, 0.093, 0.089, 0.085, 0.081, 0.077,
+    0.073, 0.069, 0.066, 0.063, 0.057,
+)
+FALLING_CURVE = FALLING_TOP_25 + tuple(round(0.055 - index * 0.0002, 6) for index in range(225))
+
+
+def _generic_rows(count):
+    """Rows that share no word with the Dockerfile prompt (no bare numbers)."""
+    return tuple({"name": f"generic-g{index:03d}", "description": "Generic public utility"} for index in range(count))
+
+
+def _ranked(scores):
+    return [(score, index, {"name": f"skill-{index:03d}"}) for index, score in enumerate(scores)]
+
+
+def _single_pass(scores):
+    return plan_hosted_prefilter(_ranked(scores), catalog_size=len(scores), single_pass_shortlist=True)
 
 
 def _allowed_policy(payload="SANITIZED_TASK_MARKER"):
@@ -178,6 +216,119 @@ class PrefilterUnitTests(unittest.TestCase):
         self.assertIs(first, second)
         self.assertEqual(len(first), len(catalog))
         self.assertEqual(len(_catalog_identity(catalog)), 64)
+
+
+class LocalMatchTermTests(unittest.TestCase):
+    def test_plural_and_singular_share_one_term(self):
+        pairs = {
+            "policies": "policy", "dependencies": "dependency", "queries": "query", "caches": "cache",
+            "boxes": "box", "processes": "process", "hashes": "hash", "matches": "match",
+            "branches": "branch", "containers": "container", "images": "image", "volumes": "volume",
+            "services": "service", "migrations": "migration", "tests": "test", "exits": "exit",
+        }
+        for plural, singular in pairs.items():
+            with self.subTest(plural=plural):
+                self.assertEqual(_fold_plural(plural), _fold_plural(singular))
+
+    def test_non_plurals_short_words_and_compounds_stay_whole(self):
+        for word in (
+            "class", "status", "analysis", "redis", "linux", "profile", "news", "lens", "windows",
+            "gas", "apis", "k8s", "node.js", "docker-images",
+        ):
+            with self.subTest(word=word):
+                self.assertEqual(_fold_plural(word), word)
+
+    def test_only_listed_build_files_add_their_tool(self):
+        terms = _match_terms("Dockerfiles and a Containerfile")
+        self.assertTrue({"dockerfile", "docker", "containerfile", "container"} <= terms)
+        # "make", "just", and "pod" are common words or another tool, and
+        # "profile" only ends in "file": none of these split.
+        for word in ("profile", "compile", "makefile", "justfile", "podfile"):
+            with self.subTest(word=word):
+                self.assertEqual(_match_terms(word), frozenset({word}))
+
+    def test_folded_stopwords_are_dropped(self):
+        self.assertEqual(_match_terms("uses yours"), frozenset())
+
+    def test_raw_tokens_stay_unfolded_for_other_callers(self):
+        # Predictive staging matches raw keywords such as "kubernetes" and "settings".
+        self.assertEqual(_tokens("Kubernetes settings"), {"kubernetes", "settings"})
+
+    def test_plurals_do_not_lengthen_a_description(self):
+        rows = (
+            {"name": "ops-one", "description": "Restart stopped containers and services"},
+            {"name": "ops-two", "description": "Restart a stopped container or service"},
+        )
+        scores = {item["name"]: score for score, _, item in _rank_candidates("Restart a stopped container", rows)}
+        self.assertGreater(scores["ops-one"], 0.0)
+        self.assertEqual(scores["ops-one"], scores["ops-two"])
+
+    def test_dockerfile_prompt_ranks_docker_management(self):
+        raw_skill = _tokens(f"{DOCKER_MANAGEMENT['name']} {DOCKER_MANAGEMENT['description']}")
+        self.assertEqual(_tokens(DOCKERFILE_TASK) & raw_skill, set())
+        catalog = (AUDIT_SKILL, PYTHON_PACKAGING, *_generic_rows(247), DOCKER_MANAGEMENT)
+        ranked = _rank_candidates(DOCKERFILE_TASK, catalog)
+        scores = {item["name"]: score for score, _, item in ranked}
+        self.assertGreaterEqual(scores["docker-management"], 0.14)
+        self.assertEqual([item["name"] for _, _, item in ranked[:2]], ["agent-architecture-audit", "docker-management"])
+
+
+class SinglePassCutTests(unittest.TestCase):
+    def test_steadily_falling_ranking_cuts_where_the_tail_is_half_the_top(self):
+        steps = [FALLING_CURVE[size - 1] - FALLING_CURVE[size] for size in range(16, 25)]
+        self.assertLess(max(steps), 0.03)  # the adjacent-gap rule alone finds no cut
+        policy, subset = _single_pass(FALLING_CURVE)
+        self.assertEqual(policy, SHORTLIST_POLICY_PREFILTER)
+        self.assertEqual([item["name"] for item in subset], [f"skill-{index:03d}" for index in range(24)])
+        # Without the opt-in, a catalog that fits one request stays whole.
+        policy, subset = plan_hosted_prefilter(_ranked(FALLING_CURVE), catalog_size=len(FALLING_CURVE))
+        self.assertEqual((policy, subset), (SHORTLIST_POLICY_FULL_FAN_OUT, None))
+
+    def test_flat_ranking_keeps_the_full_catalog(self):
+        plateau = tuple(round(0.18 - index * 0.001, 6) for index in range(30))
+        scores = plateau + tuple(round(0.149 - index * 0.0005, 6) for index in range(220))
+        self.assertEqual(_single_pass(scores), (SHORTLIST_POLICY_FULL_FAN_OUT, None))
+
+    def test_tie_across_every_boundary_is_never_split(self):
+        scores = (0.30,) + (0.05,) * 39 + (0.0,) * 210
+        self.assertEqual(_single_pass(scores), (SHORTLIST_POLICY_FULL_FAN_OUT, None))
+
+    def test_zero_tail_cuts_before_the_first_zero(self):
+        # Steps of 0.0145, and the last 0.0245 to zero, never reach the 0.03 margin.
+        scores = tuple(round(0.30 - index * 0.0145, 6) for index in range(20)) + (0.0,) * 230
+        policy, subset = _single_pass(scores)
+        self.assertEqual(policy, SHORTLIST_POLICY_PREFILTER)
+        self.assertEqual(len(subset), 20)
+
+    def test_fewer_matches_than_the_floor_keep_the_full_catalog(self):
+        # Cutting below min_shortlist_size would trade recall for a weak signal.
+        for positive in (8, 15):
+            with self.subTest(positive=positive):
+                scores = tuple(round(0.30 - index * 0.012, 6) for index in range(positive))
+                scores += (0.0,) * (250 - positive)
+                self.assertEqual(_single_pass(scores), (SHORTLIST_POLICY_FULL_FAN_OUT, None))
+
+    def test_adjacent_gap_still_cuts_when_the_tail_is_above_half(self):
+        scores = (0.30,) + tuple(round(0.25 - index * 0.003, 6) for index in range(17))
+        scores += (0.16,) * 12 + tuple(round(0.14 - index * 0.0005, 6) for index in range(220))
+        policy, subset = _single_pass(scores)
+        self.assertEqual(policy, SHORTLIST_POLICY_PREFILTER)
+        self.assertEqual(len(subset), 18)
+
+    def test_weak_top_score_or_small_catalog_never_cuts(self):
+        weak = tuple(round(score * 0.6, 6) for score in FALLING_CURVE)  # top 0.1356 < 0.15
+        self.assertEqual(_single_pass(weak), (SHORTLIST_POLICY_FULL_FAN_OUT, None))
+        self.assertEqual(_single_pass(FALLING_CURVE[:39]), (SHORTLIST_POLICY_FULL_FAN_OUT, None))
+
+    def test_dockerfile_prompt_keeps_docker_management_in_the_cut(self):
+        # A broader skill leads, 20 helpers share only "docker", and 228 rows share nothing.
+        helpers = [{"name": f"docker-helper-h{index:02d}", "description": "Docker helper workflow"} for index in range(20)]
+        catalog = (AUDIT_SKILL, *_generic_rows(228), *helpers, DOCKER_MANAGEMENT)
+        ranked = _rank_candidates(DOCKERFILE_TASK, catalog)
+        policy, subset = plan_hosted_prefilter(ranked, catalog_size=len(catalog), single_pass_shortlist=True)
+        self.assertEqual(policy, SHORTLIST_POLICY_PREFILTER)
+        self.assertEqual([item["name"] for item in subset[:2]], ["agent-architecture-audit", "docker-management"])
+        self.assertEqual(len(subset), 22)
 
 
 class PrefilterIntegrationTests(unittest.TestCase):

@@ -44,6 +44,7 @@ from hermes_switchyard.two_stage_routing import (
     build_stage2_skills,
     compact_snippets,
     detect_kanban_worker,
+    local_nominee_guards_early_stop,
     plan_two_stage,
     platform_decision,
     rank_stage1,
@@ -269,6 +270,32 @@ class PlanTests(unittest.TestCase):
             min_probability=0.05,
         )
         self.assertEqual((name_trap, added), ([], 0))
+
+    def test_plural_and_build_file_words_still_nominate_a_local_finalist(self):
+        # Synthetic copy of a live miss: "Dockerfile"/"container" against
+        # "Docker"/"containers" shared no raw token, so no local rescue ran.
+        task = (
+            "I need a clean, reproducible multi-stage Dockerfile for a small Python 3.14 CLI tool "
+            "and a checklist to diagnose why a container exits with code 137."
+        )
+        candidates = {
+            "agent-architecture-audit": {"name": "agent-architecture-audit", "description": "Audit agent design."},
+            "docker-management": {
+                "name": "docker-management",
+                "description": "Manage Docker containers, images, volumes, and Compose.",
+            },
+        }
+        stage1 = [(tuple(candidates), {"agent-architecture-audit": 0.6, NONE: 0.4})]
+        finalists, added = select_stage2_finalists(
+            stage1,
+            task=task,
+            candidates_by_name=candidates,
+            hosted_detail=HOSTED_DETAIL_DESCRIPTIONS,
+            top_k=2,
+            min_probability=0.05,
+        )
+        self.assertEqual((finalists, added), (["agent-architecture-audit", "docker-management"], 1))
+        self.assertTrue(local_nominee_guards_early_stop(task, candidates, HOSTED_DETAIL_DESCRIPTIONS))
 
 
 class DataBoundaryTests(unittest.TestCase):

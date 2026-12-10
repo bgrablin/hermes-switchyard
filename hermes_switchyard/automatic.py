@@ -115,6 +115,9 @@ DEFAULT_PREFILTER_CUTOFF_MARGIN = 0.03
 # Opt-in single pass: smallest catalog that may be cut to a clean local
 # shortlist of at most MAX_SINGLE_PASS_SKILLS skills even when it fits one request.
 DEFAULT_SINGLE_PASS_MIN_CATALOG_SIZE = 40
+# A single-pass cut is also clean when every excluded skill scores at most this
+# share of the top score, even without one large adjacent gap.
+SINGLE_PASS_TAIL_SCORE_RATIO = 0.5
 _CATALOG_FEATURE_CACHE_SIZE = 16
 SHORTLIST_POLICY_NO_SKILL_GATE = "local_no_skill_gate"
 SHORTLIST_POLICY_PREFILTER = "local_prefilter_shortlist"
@@ -283,6 +286,70 @@ def _tokens(value: str) -> set[str]:
             if part and part not in _STOPWORDS:
                 tokens.add(part)
     return tokens
+
+
+# Words whose trailing "s" is not a plural and whose stripped form is a
+# different common word ("news" is not "new"; "windows" is also the OS).
+_PLURAL_FOLD_EXCEPTIONS = frozenset({"lens", "news", "windows"})
+# Build files named after their tool, so a task about the file also reaches a
+# skill that names the tool. An explicit list: an ordinary word ending in
+# "file" (profile, compile) never splits, and names whose stem is a common
+# word or another tool (makefile, justfile, podfile, procfile) stay whole.
+_TOOL_FILE_STEMS = {
+    "brewfile": "brew",
+    "caddyfile": "caddy",
+    "containerfile": "container",
+    "dockerfile": "docker",
+    "gemfile": "gem",
+    "jenkinsfile": "jenkins",
+    "pipfile": "pip",
+    "vagrantfile": "vagrant",
+}
+
+
+def _fold_plural(word: str) -> str:
+    """Return the term a plain plural word shares with its singular.
+
+    Only alphabetic words of at least four letters change, and the result is a
+    match key, not always an English word: ``policies`` and ``policy`` become
+    ``policy``; ``processes`` becomes ``process``; ``containers`` becomes
+    ``container``; ``matches`` becomes ``match``; ``caches`` and ``cache``
+    both become ``cach``. Words ending in ``ss``, ``us``, or ``is`` (class,
+    status, analysis) keep their ``s``.
+    """
+    if len(word) < 4 or not word.isalpha() or word in _PLURAL_FOLD_EXCEPTIONS:
+        return word
+    if word.endswith("ies") and len(word) >= 5:
+        return word[:-3] + "y"
+    if word.endswith(("sses", "shes", "ches", "xes", "zzes")):
+        return word[:-2]
+    if word.endswith("che"):
+        # A singular "-che" (cache) meets its plural "-ches" (caches) at "-ch".
+        return word[:-1]
+    if word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+def _match_terms(value: str) -> frozenset[str]:
+    """Return the terms local ranking compares: :func:`_tokens`, plurals folded.
+
+    A plural and its singular count as one term, so "containers" matches
+    "container" and a description written in plurals is not scored as
+    longer. A known build-file name adds its tool ("dockerfile" also yields
+    "docker") and keeps its own term, so a skill that names the file matches
+    on both terms and one that names only the tool matches on one.
+    """
+    terms: set[str] = set()
+    for token in _tokens(value):
+        term = _fold_plural(token)
+        if term in _STOPWORDS:
+            continue
+        terms.add(term)
+        tool = _TOOL_FILE_STEMS.get(term)
+        if tool is not None:
+            terms.add(_fold_plural(tool))
+    return frozenset(terms)
 
 
 def _local_scan_reason(value: Any, text: str) -> str | None:
@@ -668,7 +735,7 @@ def _catalog_identity(candidates: tuple[dict[str, str], ...]) -> str:
 
 
 def _cached_candidate_tokens(candidates: tuple[dict[str, str], ...]) -> tuple[frozenset[str], ...]:
-    """Cache tokenized catalog features by catalog hash to avoid repeat work."""
+    """Cache catalog match terms (:func:`_match_terms`) by catalog hash."""
     key = _catalog_identity(candidates)
     with _CATALOG_FEATURE_LOCK:
         hit = _CATALOG_FEATURE_CACHE.get(key)
@@ -676,7 +743,7 @@ def _cached_candidate_tokens(candidates: tuple[dict[str, str], ...]) -> tuple[fr
             _CATALOG_FEATURE_CACHE.move_to_end(key)
             return hit
     features = tuple(
-        frozenset(_tokens(f"{candidate['name']} {candidate['description']}"))
+        _match_terms(f"{candidate['name']} {candidate['description']}")
         for candidate in candidates
     )
     with _CATALOG_FEATURE_LOCK:
@@ -688,7 +755,7 @@ def _cached_candidate_tokens(candidates: tuple[dict[str, str], ...]) -> tuple[fr
 
 
 def _rank_candidates(task: str, candidates: tuple[dict[str, str], ...]) -> list[tuple[float, int, dict[str, str]]]:
-    task_tokens = _tokens(task)
+    task_tokens = _match_terms(task)
     candidate_token_sets = _cached_candidate_tokens(candidates)
     ranked: list[tuple[float, int, dict[str, str]]] = []
     for position, (candidate, candidate_tokens) in enumerate(zip(candidates, candidate_token_sets)):
@@ -748,12 +815,16 @@ def plan_hosted_prefilter(
 
     ``single_pass_shortlist`` (the opt-in single pass) first tries a stricter
     cut on catalogs of at least ``DEFAULT_SINGLE_PASS_MIN_CATALOG_SIZE``
-    skills, including ones that fit one request: the largest top ``k`` from
-    ``min_shortlist_size`` to ``MAX_SINGLE_PASS_SKILLS`` (never above
-    ``shortlist_size``) whose ``k``-th score beats the next by at least
-    ``cutoff_margin``, when the top score reaches ``min_score``. That cut never
-    splits a tie, including the zero-overlap tail, so a weak or flat ranking
-    falls through to the rules above.
+    skills, including ones that fit one request, when the top score reaches
+    ``min_score``: the largest top ``k`` from ``min_shortlist_size`` to
+    ``MAX_SINGLE_PASS_SKILLS`` (never above ``shortlist_size``) whose ``k``-th
+    score beats the next, and either by at least ``cutoff_margin`` or with
+    the next score at most ``SINGLE_PASS_TAIL_SCORE_RATIO`` of the top score.
+    The second test lets a steadily falling ranking cut once everything left
+    out scores at most half the leader. That cut never splits a tie, including
+    the zero-overlap tail, so a weak, flat, or sparse ranking (fewer than
+    ``min_shortlist_size`` skills above the zero tail) falls through to the
+    rules above.
     """
     if catalog_size < 0:
         raise ValueError("catalog_size must be non-negative")
@@ -780,12 +851,13 @@ def plan_hosted_prefilter(
         and catalog_size >= DEFAULT_SINGLE_PASS_MIN_CATALOG_SIZE
         and top_score >= min_score
     ):
-        # Largest clean cut first: it keeps the most candidates the gap allows.
+        # Largest clean cut first: it keeps the most candidates the rule allows.
         upper = min(MAX_SINGLE_PASS_SKILLS, shortlist_size, len(ranked) - 1)
         lower = max(1, min(min_shortlist_size, upper))
+        tail_ceiling = top_score * SINGLE_PASS_TAIL_SCORE_RATIO
         for size in range(upper, lower - 1, -1):
-            gap = ranked[size - 1][0] - ranked[size][0]
-            if gap > 0.0 and gap >= cutoff_margin:
+            kept, dropped = ranked[size - 1][0], ranked[size][0]
+            if kept > dropped and (kept - dropped >= cutoff_margin or dropped <= tail_ceiling):
                 return SHORTLIST_POLICY_PREFILTER, tuple(item[2] for item in ranked[:size])
     fits_single_request = (
         single_request_fits
