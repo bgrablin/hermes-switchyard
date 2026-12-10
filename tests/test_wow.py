@@ -869,9 +869,21 @@ class WowCommandTests(unittest.TestCase):
         r_short["staging"] = {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 8}
         r_pivot = build_routing_receipt({"selected": "postgres-queries", "source": "jev", "hosted_attempted": True, "request_count": 1})
         r_pivot["staging"] = {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0}
-        for turn, rec in (("t1", r_hit), ("t2", r_short), ("t3", r_pivot)):
+        r_refetched = dict(
+            r_hit, advisory_only=False, consumer_status="loaded", loaded_skill="docker-management",
+            loaded_source="local", skill_load_verified=True,
+            model_skill_views=["docker-management"], skill_refetched=True,
+        )
+        r_abstained = build_routing_receipt({"hosted_attempted": True, "request_count": 1})
+        r_abstained["staging"] = r_short["staging"]
+        r_abstained["model_skill_views"] = []
+        r_unobserved = build_routing_receipt({"hosted_attempted": True, "request_count": 1})
+        r_unobserved["staging"] = r_short["staging"]
+        r_miss = dict(r_abstained, model_skill_views=["postgres-queries"])
+        r_fallback = dict(r_short, staging={"mode": "fallback", "reason": "shortlist_miss_fallback", "narrowed_count": 0})
+        for turn, rec in enumerate((r_hit, r_short, r_pivot, r_refetched, r_abstained, r_unobserved, r_miss, r_fallback), 1):
             self.assertTrue(receipt_history.append_receipt_history(
-                rec, session_id="s1", turn_id=turn, now=clock, data_dir=self.data
+                rec, session_id="s1", turn_id=f"t{turn}", now=clock, data_dir=self.data
             ))
         for rec in (
             pp.build_projection_record(
@@ -893,13 +905,17 @@ class WowCommandTests(unittest.TestCase):
 
         report = wow.build_report(days=7, data_dir=self.data, now=clock)
         self.assertEqual(report["sources"]["projection"]["state"], "available")
-        self.assertEqual(report["metrics"]["staged_skill_hits"], {"count": 2, "n": 3, "status": "observed"})
+        self.assertEqual(report["metrics"]["staged_skill_hits"], {"count": 3, "n": 8, "status": "observed"})
+        stats = receipt_history.compute_stats(receipt_history.read_history(data_dir=self.data))
+        self.assertEqual(stats["staging"]["zero_rtt_hits"], 1)
+        self.assertEqual(stats["staging"]["shortlist_hits"], 2)
+        self.assertEqual(stats["staging"]["by_mode"], {"zero_rtt": 2, "shortlist": 4, "fallback": 2})
         self.assertEqual(report["metrics"]["projection_hits"], {"count": 1, "n": 2, "status": "observed"})
         self.assertEqual(report["metrics"]["projection_errors"], {"count": 0, "n": 2, "status": "observed"})
         self.assertEqual(report["metrics"]["projection_omitted_bytes"], {"count": 4200, "n": 2, "status": "observed"})
         text = wow.format_text(report)
         self.assertIn("Sources: routing available; effort available; projection available; tools unavailable", text)
-        self.assertIn("Staged skill hits: 2 (n=3, 7d, observed)", text)
+        self.assertIn("Staged skill hits: 3 (n=8, 7d, observed)", text)
         self.assertIn("Field projection hits: 1 (n=2, 7d, observed)", text)
         self.assertIn("Field projection bytes omitted: 4200 (n=2, 7d, observed)", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)

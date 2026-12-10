@@ -23,6 +23,7 @@ from hermes_switchyard.client import (
     PartialAccountingError,
     host_cancel_scope,
 )
+from hermes_switchyard.routing import select_skill
 from hermes_switchyard.two_stage_routing import (
     DEFAULT_HOSTED_DETAIL,
     DEFAULT_RECHECK_TOP_K,
@@ -513,6 +514,90 @@ class EarlyStopTests(unittest.TestCase):
 
 
 class ExecutionTests(unittest.TestCase):
+    def assert_loaded_context(self, payload, loaded):
+        self.assertEqual(payload["state"]["already_loaded_skills"], list(loaded))
+        for question in payload["questions"].values():
+            if question["type"] == "choice":
+                self.assertTrue(set(loaded).isdisjoint(question["criteria"]))
+                self.assertIn("state.already_loaded_skills", question["criteria"][NONE])
+        if "needs_skill" in payload["questions"]:
+            self.assertIn("state.already_loaded_skills", payload["questions"]["needs_skill"]["instructions"])
+
+    def test_already_loaded_context_reaches_stage1_and_stage2(self):
+        transport = responder()
+        loaded = ("audio-workflow", "wav-inspection")
+        result = run_two_stage(
+            task=TASK, candidates=catalog(255, at=12), client=client_for(transport),
+            config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_DESCRIPTIONS), already_loaded=loaded,
+        )
+        self.assertEqual(result["selected"], "songsee")
+        self.assertEqual(result["request_count"], 3)
+        self.assertTrue(any(payload["state"].get("stage") == 2 for payload in transport.payloads))
+        for payload in transport.payloads:
+            self.assert_loaded_context(payload, loaded)
+
+    def test_already_loaded_context_allows_direct_selection_to_choose_none(self):
+        loaded = ("audio-workflow",)
+        for use_two_stage in (False, True):
+            with self.subTest(use_two_stage=use_two_stage):
+                transport = responder(target=NONE)
+                kwargs = {
+                    "task": TASK, "candidates": catalog(2, at=1),
+                    "client": client_for(transport), "already_loaded": loaded,
+                }
+                result = (
+                    run_two_stage(config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_NAMES), **kwargs)
+                    if use_two_stage else select_skill(**kwargs)
+                )
+                self.assertIsNone(result["selected"])
+                self.assertIn("hosted_none_option", result["abstention_reason"])
+                self.assertEqual(len(transport.payloads), 1)
+                self.assert_loaded_context(transport.payloads[0], loaded)
+
+    def test_already_loaded_context_is_bounded_and_still_rejects_tail_overlap(self):
+        from hermes_switchyard.client import MAX_REQUEST_BYTES
+        from hermes_switchyard.routing import MAX_ALREADY_LOADED_BYTES, MAX_ALREADY_LOADED_CONTEXT
+
+        many_loaded = tuple(f"loaded-skill-{idx:03d}" for idx in range(MAX_ALREADY_LOADED_CONTEXT + 120))
+        for use_two_stage in (False, True):
+            with self.subTest(use_two_stage=use_two_stage):
+                transport = responder(target=NONE)
+                kwargs = {
+                    "task": TASK, "candidates": catalog(2, at=1),
+                    "client": client_for(transport), "already_loaded": many_loaded,
+                }
+                result = (
+                    run_two_stage(config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_NAMES), **kwargs)
+                    if use_two_stage else select_skill(**kwargs)
+                )
+                self.assertIsNone(result["selected"])
+                self.assertEqual(len(transport.payloads), 1)
+                sent = transport.payloads[0]["state"]["already_loaded_skills"]
+                self.assertEqual(sent, list(many_loaded[:MAX_ALREADY_LOADED_CONTEXT]))
+                self.assertLessEqual(len(json.dumps(sent).encode("utf-8")), MAX_ALREADY_LOADED_BYTES)
+                self.assertLess(len(json.dumps(transport.payloads[0]).encode("utf-8")), MAX_REQUEST_BYTES)
+
+        # Even when already_loaded exceeds the context cap, overlap past the cap must still raise.
+        with self.assertRaisesRegex(ValueError, "excluded from offered skills"):
+            select_skill(
+                task=TASK,
+                candidates=catalog(2, at=1),
+                client=client_for(responder(target=NONE)),
+                already_loaded=many_loaded + ("songsee",),
+            )
+
+        # Byte budget bounds long loaded names well under the 96 KB request cap.
+        long_loaded = tuple(f"loaded-{idx:02d}-{'x' * 600}" for idx in range(20))
+        transport = responder(target=NONE)
+        select_skill(
+            task=TASK, candidates=catalog(2, at=1),
+            client=client_for(transport), already_loaded=long_loaded,
+        )
+        sent_long = transport.payloads[0]["state"]["already_loaded_skills"]
+        self.assertGreater(len(sent_long), 0)
+        self.assertLess(len(sent_long), len(long_loaded))
+        self.assertLessEqual(len(json.dumps(sent_long).encode("utf-8")), MAX_ALREADY_LOADED_BYTES)
+
     def test_request_count_never_exceeds_plan(self):
         for detail in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_DESCRIPTIONS):
             transport = responder()

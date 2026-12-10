@@ -57,6 +57,8 @@ from .client import (
     _validate_deadline_seconds,
     hosted_error_detail as classify_hosted_error,
     host_cancel_scope,
+    operation_deadline_scope,
+    operation_remaining_deadline,
 )
 from .egress import (
     DEFAULT_CONSUMER_MODE,
@@ -70,6 +72,7 @@ from .egress import (
 )
 from .reasoning_effort_adapter import _effort_scan_reason
 from .routing import (
+    DEFAULT_SKILL_NEEDS_THRESHOLD,
     _CHOICE_MAX_OPTIONS,
     _SKILL_NONE,
     _SKILL_PARTITION_SIZE,
@@ -823,6 +826,7 @@ def plan_hosted_prefilter(
     single_request_limit: int = _CHOICE_MAX_OPTIONS,
     single_request_fits: bool | None = None,
     single_pass_shortlist: bool = False,
+    loaded_top_score: float = 0.0,
 ) -> tuple[str, tuple[dict[str, str], ...] | None]:
     """Plan a fail-closed hosted candidate subset.
 
@@ -842,8 +846,8 @@ def plan_hosted_prefilter(
 
     ``single_pass_shortlist`` (the opt-in single pass) first tries a stricter
     cut on catalogs of at least ``DEFAULT_SINGLE_PASS_MIN_CATALOG_SIZE``
-    skills, including ones that fit one request, when the top score reaches
-    ``min_score``: the largest top ``k`` from ``min_shortlist_size`` to
+    skills, including ones that fit one request, when the top offered or
+    already-loaded score reaches ``min_score``: the largest top ``k`` from ``min_shortlist_size`` to
     ``MAX_SINGLE_PASS_SKILLS`` (never above ``shortlist_size``) whose ``k``-th
     score beats the next, and either by at least ``cutoff_margin`` or with
     the next score at most ``SINGLE_PASS_TAIL_SCORE_RATIO`` of the top score.
@@ -876,7 +880,7 @@ def plan_hosted_prefilter(
     if (
         single_pass_shortlist
         and catalog_size >= DEFAULT_SINGLE_PASS_MIN_CATALOG_SIZE
-        and top_score >= min_score
+        and max(top_score, loaded_top_score) >= min_score
     ):
         # Largest clean cut first: it keeps the most candidates the rule allows.
         upper = min(MAX_SINGLE_PASS_SKILLS, shortlist_size, len(ranked) - 1)
@@ -995,6 +999,10 @@ class AutomaticSkillRecommender:
         self.excerpt_loader = excerpt_loader
         self._extra_clients: list[Any] = []
         self.last_receipt: dict[str, Any] | None = None
+
+    @property
+    def needs_skill_threshold(self) -> float:
+        return self.two_stage.needs_skill_threshold if self.two_stage is not None else DEFAULT_SKILL_NEEDS_THRESHOLD
 
     def _route_identity_digest(self) -> str:
         """Hash the live route/profile identity without retaining raw values."""
@@ -1168,6 +1176,7 @@ class AutomaticSkillRecommender:
         egress_policy: Any = None,
         restrict_to: Any = None,
         exclude_names: Any = None,
+        reuse_cached: bool = True,
     ) -> dict[str, Any]:
         """Recommend one skill. ``restrict_to`` narrows the pool; ``exclude_names`` skips already-loaded skills."""
         del candidates_from_prompt  # retained for callback compatibility
@@ -1215,25 +1224,27 @@ class AutomaticSkillRecommender:
             except ValueError:
                 candidate_set = ()
         candidate_set = routing_candidate_pool(task_text, candidate_set)
-        if restrict_to is not None:
-            allowed = _candidate_names(restrict_to)
-            candidate_set = tuple(item for item in candidate_set if item["name"] in allowed)
+        allowed = _candidate_names(restrict_to) if restrict_to is not None else None
         excluded_set = frozenset(
             name for name in (exclude_names or ()) if isinstance(name, str) and name
         )
-        total_before_session_exclude = len(candidate_set)
+        excluded_items: list[dict[str, str]] = []
         session_excluded = 0
-        if excluded_set and candidate_set:
-            remaining = tuple(
-                item
-                for item in candidate_set
-                if not any(
-                    receipt_state.skill_names_match(item["name"], loaded)
-                    for loaded in excluded_set
-                )
-            )
-            session_excluded = total_before_session_exclude - len(remaining)
-            candidate_set = remaining
+        if excluded_set:
+            remaining = []
+            for item in candidate_set:
+                name = item["name"]
+                if any(receipt_state.skill_names_match(name, loaded) for loaded in excluded_set):
+                    # The staged pool limits options, while loaded context comes from the catalog.
+                    excluded_items.append(item)
+                    if allowed is None or name in allowed:
+                        session_excluded += 1
+                else:
+                    remaining.append(item)
+            candidate_set = tuple(remaining)
+        if allowed is not None:
+            candidate_set = tuple(item for item in candidate_set if item["name"] in allowed)
+        total_before_session_exclude = len(candidate_set) + session_excluded
         if not candidate_set:
             reason = "all_candidates_loaded" if session_excluded > 0 else "no_candidates"
             result = self._empty_result(
@@ -1313,16 +1324,18 @@ class AutomaticSkillRecommender:
                     )
 
         policy_key: Any = evaluation.cache_key if evaluation is not None else None
-        if session_excluded > 0:
-            policy_key = [policy_key, session_excluded]
+        if excluded_items:
+            policy_key = [policy_key, session_excluded, excluded_items]
         key = self._cache_key(task_text, candidate_set, policy_key)
-        cached = self._cached(key)
+        cached = self._cached(key) if reuse_cached else None
         if cached is not None:
             cached["hosted_attempted"] = False
             self._record_receipt(cached)
             return cached
 
         ranked = _rank_candidates(task_text, candidate_set)
+        ranked_loaded = _rank_candidates(task_text, tuple(excluded_items)) if excluded_items else []
+        loaded_top_score = ranked_loaded[0][0] if session_excluded and ranked_loaded else 0.0
         local_selected, local_reason, local_score = _local_decision(
             ranked,
             threshold=self.local_threshold,
@@ -1350,6 +1363,16 @@ class AutomaticSkillRecommender:
         hosted_candidates = [{"name": item["name"]} for item in candidate_set]
         prefilter_policy = SHORTLIST_POLICY_FULL_FAN_OUT
         if should_host and self.routing_mode == "hosted_sanitized":
+            from .routing import MAX_ALREADY_LOADED_CONTEXT
+
+            # Rank excluded loaded skills by current-task relevance and cap the context list
+            # so large active sessions never push Jev requests toward the 96 KB serialization limit.
+            already_loaded = tuple(
+                name
+                for _, _, item in ranked_loaded
+                if (name := _safe_identifier(item["name"])) is not None
+                and _catalog_scan_reason(name, name) is None
+            )[:MAX_ALREADY_LOADED_CONTEXT]
             two_stage_partition_mode = (
                 self.two_stage is not None
                 and self.two_stage.enabled
@@ -1384,7 +1407,7 @@ class AutomaticSkillRecommender:
                             len(hosted_candidates) <= _SKILL_PARTITION_SIZE
                             and len(
                                 plan_two_stage(
-                                    fit_task, candidate_set, config=self.two_stage
+                                    fit_task, candidate_set, config=self.two_stage, already_loaded=already_loaded
                                 ).partitions
                             )
                             == 1
@@ -1392,7 +1415,9 @@ class AutomaticSkillRecommender:
                     else:
                         single_request_fits = (
                             len(hosted_candidates) <= _CHOICE_MAX_OPTIONS
-                            and _skill_direct_request_fits(fit_task, hosted_candidates)
+                            and _skill_direct_request_fits(
+                                fit_task, hosted_candidates, already_loaded=already_loaded,
+                            )
                         )
                 except (TypeError, ValueError):
                     # Sizing errors fail safe to permitting shortlist trimming.
@@ -1411,6 +1436,7 @@ class AutomaticSkillRecommender:
                     and self.two_stage.enabled
                     and single_pass_enabled(self.two_stage)
                 ),
+                loaded_top_score=loaded_top_score,
             )
             # ``always`` historically forced full fan-out even on near-zero local
             # overlap (opaque identifiers). honor_no_skill_gate=True (the plugin
@@ -1498,6 +1524,8 @@ class AutomaticSkillRecommender:
             result["intervention_deadline_seconds"] = self.deadline_seconds
             try:
                 with host_cancel_scope(self.cancel_check), _defer_hosted_warning():
+                    remaining = operation_remaining_deadline()
+                    deadline = self.deadline_seconds if remaining is None else min(self.deadline_seconds, remaining)
                     if self.two_stage is not None and self.two_stage.enabled:
                         # Stage 1 sends names only, unless compact_descriptions
                         # or the opt-in single pass (a pool of at most 24
@@ -1514,8 +1542,9 @@ class AutomaticSkillRecommender:
                                 self.two_stage.parallel_requests - 1
                             ),
                             config=self.two_stage,
+                            already_loaded=already_loaded,
                             excerpt_loader=self.excerpt_loader,
-                            deadline_seconds=self.deadline_seconds,
+                            deadline_seconds=deadline,
                         )
                     else:
                         hosted = select_skill(
@@ -1523,7 +1552,8 @@ class AutomaticSkillRecommender:
                             candidates=hosted_candidates,
                             client=self._pooled_client(),
                             public_or_sanitized_data_ack=True,
-                            deadline_seconds=self.deadline_seconds,
+                            deadline_seconds=deadline,
+                            already_loaded=already_loaded,
                         )
             except PartialAccountingError as exc:
                 logger.debug("automatic Jev skill recommendation unavailable: %s", type(exc).__name__)
@@ -1611,7 +1641,9 @@ class AutomaticSkillRecommender:
             result["excluded_count"] = int(result.get("excluded_count") or 0) + session_excluded
             if "jev_excluded_count" in result:
                 result["jev_excluded_count"] = int(result["jev_excluded_count"] or 0) + session_excluded
-        self._store(key, result)
+        # A cached shortlist miss cannot trigger a retry on a later turn.
+        if restrict_to is None or not _shortlist_has_unmet_need(result, self.needs_skill_threshold):
+            self._store(key, result)
         self._record_receipt(result)
         return result
 
@@ -1911,6 +1943,50 @@ def _result_value(result: Mapping[str, Any], name: str) -> Any:
     """Read hosted metadata without requiring callers to know its prefix."""
     prefixed = result.get(f"jev_{name}")
     return prefixed if prefixed is not None else result.get(name)
+
+
+def _shortlist_has_unmet_need(result: Mapping[str, Any], needs_threshold: float) -> bool:
+    if result.get("selected") or result.get("hosted_attempted") is not True or result.get("hosted_error"):
+        return False
+    gate = _result_value(result, "hosted_gate")
+    if not isinstance(gate, Mapping):
+        return False
+    needs = receipt_state.unit_probability(gate.get("needs_skill"))
+    return needs is not None and (
+        needs >= needs_threshold or (needs >= 0.70 and "hosted_none_option" in (gate.get("reasons") or ()))
+    )
+
+
+def _include_shortlist_accounting(result: dict[str, Any], shortlist: Mapping[str, Any]) -> None:
+    request_count = 0
+    last_latency = 0.0
+    total_latency = 0.0
+    usage: dict[str, float | None] = {}
+    for attempt in (shortlist, result):
+        count = receipt_state.nonnegative_int(_result_value(attempt, "request_count"))
+        latency = receipt_state.finite_nonnegative(_result_value(attempt, "latency_ms"))
+        total = receipt_state.finite_nonnegative(_result_value(attempt, "total_latency_ms"), default=latency)
+        request_count += count
+        total_latency += max(total, latency)
+        if count:
+            last_latency = latency
+            receipt_state.merge_usage(usage, _result_value(attempt, "total_usage") or _result_value(attempt, "usage"))
+    if result.get("hosted_attempted") is not True:
+        # An unrestricted local result can still spend nothing after the first request.
+        for field in ("input_chars", "jev_hosted_gate", "jev_model", "jev_request_id"):
+            if field in shortlist:
+                result[field] = shortlist[field]
+        if not result.get("selected"):
+            result.pop("hosted_skipped", None)
+            for field in ("abstention_reason", "routing_status", "routing_reason"):
+                result[field] = shortlist.get(field)
+    result.update(
+        hosted_attempted=True,
+        jev_request_count=request_count,
+        jev_latency_ms=last_latency,
+        jev_total_latency_ms=total_latency,
+        jev_total_usage=usage,
+    )
 
 
 def build_routing_receipt(result: dict) -> dict:
@@ -3124,15 +3200,32 @@ def build_pre_llm_call_hook(
             if stage_mode == "zero_rtt":
                 stage_mode = "fallback"
                 staging_receipt = {"mode": "fallback", "reason": "egress_denied", "narrowed_count": 0}
-            result = recommender.recommend(
-                user_message,
-                candidates=catalog_candidates,
-                candidates_from_prompt=False,
-                turn_egress_policy=turn_egress_policy,
-                egress_policy=egress_policy,
-                restrict_to=stage_pool if stage_mode == "shortlist" else None,
-                exclude_names=session_loaded,
-            )
+            recommend_kwargs = {
+                "candidates": catalog_candidates,
+                "turn_egress_policy": turn_egress_policy,
+                "egress_policy": egress_policy,
+                "exclude_names": session_loaded,
+            }
+            shortlist = stage_mode == "shortlist" and stage_pool is not None
+            deadline = recommender.deadline_seconds if shortlist else None
+            started = time.monotonic() if deadline is not None else 0.0
+            with operation_deadline_scope(deadline):
+                result = recommender.recommend(
+                    user_message, restrict_to=stage_pool if shortlist else None, **recommend_kwargs,
+                )
+                if (
+                    deadline is not None
+                    and len(filtered_candidates) > len(stage_pool)
+                    and _shortlist_has_unmet_need(result, recommender.needs_skill_threshold)
+                    and deadline - (time.monotonic() - started) >= 1.0
+                ):
+                    initial = result
+                    result = recommender.recommend(
+                        user_message, restrict_to=None, reuse_cached=False, **recommend_kwargs,
+                    )
+                    _include_shortlist_accounting(result, initial)
+                    stage_mode = "fallback"
+                    staging_receipt = {"mode": "fallback", "reason": "shortlist_miss_fallback", "narrowed_count": 0}
         turn_receipt = build_routing_receipt(result)
         if staging_receipt is not None:
             turn_receipt["staging"] = dict(staging_receipt)

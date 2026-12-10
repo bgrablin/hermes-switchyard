@@ -643,17 +643,17 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     consumer_total = sum(consumer.values())
     staging_modes: Counter[str] = Counter()
     staging_reasons: Counter[str] = Counter()
+    staging_hits: Counter[str] = Counter()
     staging_observed = 0
     for r in receipts:
-        stage = r.get("staging")
-        if isinstance(stage, Mapping):
+        stage = receipt_state.normalize_staging(r.get("staging"))
+        if stage is not None:
             staging_observed += 1
-            mode = stage.get("mode")
-            reason = stage.get("reason")
-            if isinstance(mode, str) and mode:
-                staging_modes[mode] += 1
-            if isinstance(reason, str) and reason:
-                staging_reasons[reason] += 1
+            mode = stage["mode"]
+            staging_modes[mode] += 1
+            staging_reasons[stage["reason"]] += 1
+            if receipt_state.staged_skill_hit(r, mode):
+                staging_hits[mode] += 1
     # Turns whose later model skill_view loads were observed. Older records and
     # turns without session and turn ids carry no observation and are excluded.
     observed = [r for r in receipts if isinstance(r.get("model_skill_views"), list)]
@@ -719,8 +719,8 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         "abstained_then_model_loaded_rate": _rate(abstained_then_loaded, len(no_selection_observed)),
         "staging": {
             "observed_turns": staging_observed,
-            "zero_rtt_hits": staging_modes.get("zero_rtt", 0),
-            "shortlist_hits": staging_modes.get("shortlist", 0),
+            "zero_rtt_hits": staging_hits["zero_rtt"],
+            "shortlist_hits": staging_hits["shortlist"],
             "pivot_fallbacks": staging_reasons.get("pivot_fallback", 0),
             "by_mode": dict(sorted(staging_modes.items())),
             "by_reason": dict(sorted(staging_reasons.items())),
