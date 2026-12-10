@@ -84,7 +84,7 @@ _LAST_PROJECTION_LINE_COUNT: tuple[str, int, int, int, int] | None = None
 
 MANDATORY_KEYS = frozenset({
     "id", "node_id", "number", "key", "url", "html_url", "path", "name", "title", "state", "status",
-    "error", "errors", "warning", "warnings", "total", "total_count", "count", "has_more",
+    "status_code", "error", "errors", "warning", "warnings", "total", "total_count", "count", "has_more",
     "truncated", "next_cursor", "next_page", "page", "page_info",
 })
 
@@ -112,26 +112,62 @@ SCHEMAS: dict[str, tuple[tuple[str, ...], bool, dict[str, tuple[str, tuple[str, 
         "timestamps_and_scores": ("Timestamps, relevance scores, and highlights", (
             "created_at", "updated_at", "published_at", "score", "highlights")),
     }),
+    "web_extract_v1": (("results", "pages", "documents", "entries", "items"), True, {
+        "raw_and_html": ("Redundant raw HTML or uncleaned source markup when readable markdown/text content is present", (
+            "raw_content", "html", "raw_html")),
+        "page_chrome": ("Navigation link bars, cookie/privacy banners, footers, and social-share boilerplate in extracted pages", (
+            "content", "markdown", "text")),
+        "links_and_media": ("Images, thumbnails, favicons, links, citations, and screenshots", (
+            "images", "thumbnails", "favicons", "links", "citations", "screenshots")),
+        "metadata": ("Raw metadata, headers, debug, opengraph, and trace fields", (
+            "metadata", "headers", "raw", "debug", "trace", "opengraph")),
+    }),
 }
 
 TAIL_SNIPPET_KEEP_TOP = 4
 TAIL_SNIPPET_MAX_CHARS = 280
 _TAIL_DEDUP_MIN_LINE_CHARS = 40
+_NAV_LINK_CLUSTER_MIN = 4
 _UNTRUSTED_OPEN_PREFIX = "<untrusted_tool_result"
 _UNTRUSTED_CLOSE_TAG = "</untrusted_tool_result>"
 _UNTRUSTED_MAX_OPEN_TAG = 512
 _ALL_GROUP_IDS = frozenset(gid for _, _, groups in SCHEMAS.values() for gid in groups)
 
-_SEARCH_EXACT_TOOLS = frozenset({"web_search", "search_web", "web_extract"})
+_SEARCH_EXACT_TOOLS = frozenset({"web_search", "search_web"})
+_EXTRACT_EXACT_TOOLS = frozenset({"web_extract", "fetch_url"})
 # Hermes native web tools wrap records one level down: {"success": true, "data": {"web": [...]}}.
-_NESTED_SEARCH_CONTAINERS = ("web", "results", "hits", "entries", "records")
+_NESTED_SEARCH_CONTAINERS = ("web", "results", "hits", "entries", "records", "items", "documents", "pages")
+_NESTED_EXTRACT_CONTAINERS = ("results", "pages", "documents", "entries", "items", "web")
+_EXTRACT_READABLE_KEYS = ("content", "markdown", "text")
+_EXTRACT_RAW_KEYS = frozenset({"raw_content", "html", "raw_html"})
+_EXTRACT_ANY_CONTENT_KEYS = frozenset(_EXTRACT_READABLE_KEYS) | _EXTRACT_RAW_KEYS
 _GITHUB_READ_VERBS = frozenset({"list", "get", "search", "view"})
 _GITHUB_ALLOWED_WORDS = frozenset({
     "mcp", "github", "gh", "list", "get", "search", "view",
     "issue", "issues", "pull", "request", "requests", "pr", "prs",
     "repo", "repos", "repository", "repositories", "commit", "commits", "release", "releases",
 })
-_MCP_LIST_VERBS = frozenset({"list", "search", "query", "find"})
+_MCP_LIST_VERBS = frozenset({"list", "search", "query", "find", "lookup"})
+_MCP_EXTRACT_VERBS = frozenset({"extract", "scrape", "crawl"})
+_MCP_DOC_READ_VERBS = frozenset({"get", "read", "fetch"})
+_MCP_DOC_NOUNS = frozenset({
+    "contents", "content", "page", "pages", "doc", "docs",
+    "document", "documents", "article", "articles", "markdown", "html", "library",
+    "url", "urls", "web", "webpage", "site",
+})
+_COOKIE_CHROME_PHRASES = (
+    "accept all cookies", "reject all cookies", "manage cookie preferences",
+    "cookie preferences", "we use cookies", "uses cookies to", "your privacy choices",
+)
+_FOOTER_CHROME_PHRASES = (
+    "all rights reserved", "subscribe to our newsletter", "sign up for our newsletter",
+    "share this article", "share on twitter", "share on linkedin", "follow us on",
+)
+_NAV_EXACT_CHROME = frozenset({
+    "skip to main content", "skip to content", "back to top", "table of contents",
+    "accept all", "reject all", "cookie settings", "privacy policy", "terms of service",
+    "terms of use", "log in", "sign in", "sign up",
+})
 _MUTATING_VERBS = frozenset({
     "create", "update", "delete", "remove", "write", "edit", "patch", "close", "merge", "post", "put",
     "set", "add", "push", "submit", "approve", "cancel", "drop", "run", "exec", "execute", "eval", "send",
@@ -144,6 +180,21 @@ _SPLIT = re.compile(r"[^a-z0-9]+")
 _ARCHIVE_LOCK = threading.Lock()
 
 
+def _classify_mcp_tool_parts(tool_parts: list[str]) -> str | None:
+    if not tool_parts:
+        return None
+    tool_words = set(tool_parts)
+    if tool_words & _MUTATING_VERBS or "and" in tool_words:
+        return None
+    if tool_parts[0] in _MCP_EXTRACT_VERBS or tool_parts[-1] in _MCP_EXTRACT_VERBS:
+        return "web_extract_v1"
+    if tool_parts[0] in _MCP_DOC_READ_VERBS and bool(tool_words & _MCP_DOC_NOUNS):
+        return "web_extract_v1"
+    if tool_parts[0] in _MCP_LIST_VERBS or tool_parts[-1] in _MCP_LIST_VERBS:
+        return "search_results_v1"
+    return None
+
+
 def schema_for_tool(tool_name: Any) -> str | None:
     """Pick a schema version from an explicit read-only tool allowlist, or None."""
     if not isinstance(tool_name, str) or not tool_name or len(tool_name) > 128:
@@ -153,6 +204,8 @@ def schema_for_tool(tool_name: Any) -> str | None:
         return None
     if name in _SEARCH_EXACT_TOOLS:
         return "search_results_v1"
+    if name in _EXTRACT_EXACT_TOOLS:
+        return "web_extract_v1"
     # Hermes names MCP tools mcp__<server>__<tool>: inspect the tool segment alone
     # so server words like "search" or "list" never authorize mutating tool names.
     if name.startswith("mcp__"):
@@ -168,13 +221,9 @@ def schema_for_tool(tool_name: Any) -> str | None:
             if tool_words & _GITHUB_READ_VERBS and tool_words <= _GITHUB_ALLOWED_WORDS:
                 return "github_items_v1"
             return None
-        if (
-            (tool_parts[0] in _MCP_LIST_VERBS or tool_parts[-1] in _MCP_LIST_VERBS)
-            and not tool_words & _MUTATING_VERBS
-            and "and" not in tool_words
-        ):
-            return "search_results_v1"
-        return None
+        if server == "fetch" and tool_parts == ["fetch"]:
+            return "web_extract_v1"
+        return _classify_mcp_tool_parts(tool_parts)
     parts = [part for part in _SPLIT.split(name) if part]
     if not parts:
         return None
@@ -183,14 +232,8 @@ def schema_for_tool(tool_name: Any) -> str | None:
         if words & _GITHUB_READ_VERBS and words <= _GITHUB_ALLOWED_WORDS:
             return "github_items_v1"
         return None
-    if (
-        name.startswith("mcp_")
-        and len(parts) >= 3
-        and parts[-1] in _MCP_LIST_VERBS
-        and not set(parts[2:]) & _MUTATING_VERBS
-        and "and" not in words
-    ):
-        return "search_results_v1"
+    if name.startswith("mcp_") and len(parts) >= 3:
+        return _classify_mcp_tool_parts(parts[2:])
     return None
 
 
@@ -213,7 +256,7 @@ def _questions(version: str, prefix: str = "") -> dict[str, dict[str, Any]]:
 
 
 # One pre-warm batch answers every schema; question ids carry a per-schema prefix.
-_PREFIXES = {"github_items_v1": "g_", "search_results_v1": "s_"}
+_PREFIXES = {"github_items_v1": "g_", "search_results_v1": "s_", "web_extract_v1": "w_"}
 QUESTIONS = {version: _questions(version) for version in SCHEMAS}
 QUESTIONS[PREWARM] = {key: q for version in SCHEMAS for key, q in _questions(version, _PREFIXES[version]).items()}
 # Groups without task-bearing text: the only ones a root JSON array, which has no
@@ -253,12 +296,20 @@ def parse_policy(answers: Any, version: str, threshold: float) -> list[str]:
     return omitted
 
 
+def _is_extract_page_dict(obj: Any) -> bool:
+    return (
+        isinstance(obj, dict)
+        and ("url" in obj or "title" in obj)
+        and any(isinstance(obj.get(key), str) for key in _EXTRACT_ANY_CONTENT_KEYS)
+    )
+
+
 def _records(data: Any, version: str) -> tuple[str | tuple[str, str] | None, list[dict[str, Any]]] | None:
     """Return (container, records) when ``data`` matches the schema.
 
     The container is None for a root array, "" for a single top-level record, a
-    key for a top-level list, or ``("data", key)`` for a list nested in a ``data``
-    envelope (Hermes native ``web_search`` / ``web_extract``).
+    key for a top-level list, ``("data", "")`` for a single extracted page under
+    ``data``, or ``("data", key)`` for a list nested in a ``data`` envelope.
     """
     containers, single, _ = SCHEMAS[version]
     container: str | tuple[str, str] | None
@@ -267,17 +318,29 @@ def _records(data: Any, version: str) -> tuple[str | tuple[str, str] | None, lis
     elif isinstance(data, dict):
         found = [key for key in containers if isinstance(data.get(key), list)]
         inner = data.get("data")
+        nested_keys = (
+            _NESTED_SEARCH_CONTAINERS
+            if version == "search_results_v1"
+            else (_NESTED_EXTRACT_CONTAINERS if version == "web_extract_v1" else ())
+        )
         nested = (
-            [key for key in _NESTED_SEARCH_CONTAINERS if isinstance(inner.get(key), list)]
-            if version == "search_results_v1" and not found and isinstance(inner, dict)
+            [key for key in nested_keys if isinstance(inner.get(key), list)]
+            if nested_keys and not found and isinstance(inner, dict)
             else []
         )
         if len(found) == 1:
             container, records = found[0], data[found[0]]
         elif not found and len(nested) == 1:
             container, records = ("data", nested[0]), inner[nested[0]]
-        elif not found and not nested and single and "number" in data and "title" in data:
-            return "", [data]
+        elif not found and not nested and single:
+            if version == "github_items_v1" and "number" in data and "title" in data:
+                return "", [data]
+            if version == "web_extract_v1":
+                if _is_extract_page_dict(data):
+                    return "", [data]
+                if _is_extract_page_dict(inner):
+                    return ("data", ""), [inner]
+            return None
         else:
             return None
     else:
@@ -385,24 +448,250 @@ def _trim_snippet_text(text: str, seen_lines: set[str], max_chars: int = TAIL_SN
     return f"{clipped}..."
 
 
+def _is_pure_nav_link_line(stripped: str) -> bool:
+    """Return True for short markdown link-only navigation lines (no surrounding prose)."""
+    if not stripped or len(stripped) > 100 or stripped.startswith("#"):
+        return False
+    body = stripped
+    if body.startswith(("- ", "* ", "+ ")):
+        body = body[2:].strip()
+    if not body.startswith("[") or not body.endswith(")"):
+        return False
+    close_bracket = body.find("](")
+    if close_bracket < 1:
+        return False
+    # Reject lines with multiple prose sentences or extra links outside a single nav entry.
+    if body.find("](", close_bracket + 2) >= 0:
+        return False
+    label = body[1:close_bracket].strip()
+    return 0 < len(label) <= 48 and ". " not in label
+
+
+def _is_standalone_image_line(stripped: str) -> bool:
+    if not stripped or len(stripped) > 300:
+        return False
+    if stripped.startswith("[IMAGE:") and stripped.endswith("]"):
+        return True
+    if stripped.startswith("![") and stripped.endswith(")") and "](" in stripped:
+        return stripped.find("](", stripped.find("](") + 2) < 0
+    return False
+
+
+def _is_chrome_boilerplate_line(stripped: str, *, strip_images: bool = False) -> bool:
+    """Detect obvious standalone nav/cookie/footer chrome outside code fences in O(n)."""
+    if not stripped or stripped.startswith("#"):
+        return False
+    if strip_images and _is_standalone_image_line(stripped):
+        return True
+    low = " ".join(stripped.lower().split())
+    if low in _NAV_EXACT_CHROME:
+        return True
+    if len(low) <= 280 and any(phrase in low for phrase in _COOKIE_CHROME_PHRASES):
+        return True
+    if len(low) <= 180 and (
+        low.startswith(("©", "copyright "))
+        or any(phrase in low for phrase in _FOOTER_CHROME_PHRASES)
+    ):
+        return True
+    # Pipe-delimited nav bar (not a markdown table row bounded by leading/trailing '|').
+    if not (stripped.startswith("|") and stripped.endswith("|")) and stripped.count(" | ") >= 3:
+        parts = [seg.strip() for seg in stripped.split(" | ") if seg.strip()]
+        if len(parts) >= 4 and (sum(len(seg) for seg in parts) / len(parts)) <= 22:
+            return True
+    return False
+
+
+def _fence_marker(stripped: str) -> tuple[str, int] | None:
+    if len(stripped) < 3:
+        return None
+    char = stripped[0]
+    if char not in ("`", "~"):
+        return None
+    count = 0
+    while count < len(stripped) and stripped[count] == char:
+        count += 1
+    if count < 3:
+        return None
+    # CommonMark: a backtick fence info string cannot contain backticks (prevents ```inline``` false opens).
+    if char == "`" and "`" in stripped[count:]:
+        return None
+    return char, count
+
+
+def _strip_page_chrome(
+    text: str,
+    *,
+    strip_images: bool = False,
+) -> str:
+    """Strip explicit header/footer web-page chrome in O(n) while keeping article body and code fences verbatim."""
+    lines = text.splitlines()
+    if not lines:
+        return ""
+    fenced = [False] * len(lines)
+    first_heading_idx: int | None = None
+    scan_fence: tuple[str, int] | None = None
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        marker = _fence_marker(stripped)
+        if scan_fence is not None:
+            fenced[idx] = True
+            if (
+                marker is not None
+                and marker[0] == scan_fence[0]
+                and marker[1] >= scan_fence[1]
+                and not stripped[marker[1] :].strip()
+            ):
+                scan_fence = None
+            continue
+        if marker is not None:
+            fenced[idx] = True
+            scan_fence = marker
+            continue
+        if first_heading_idx is None and stripped.startswith("#"):
+            first_heading_idx = idx
+
+    # Header chrome zone: strictly before the first heading (capped at 30 lines), or when
+    # no heading exists, only the contiguous leading chrome prefix from line 0.
+    if first_heading_idx is not None:
+        header_end = min(first_heading_idx, 30)
+    else:
+        i = 0
+        while i < len(lines) and not fenced[i]:
+            stripped = lines[i].strip()
+            if not stripped or _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
+                i += 1
+            elif _is_pure_nav_link_line(stripped):
+                run = i
+                while run < len(lines) and not fenced[run] and _is_pure_nav_link_line(lines[run].strip()):
+                    run += 1
+                if run - i >= _NAV_LINK_CLUSTER_MIN:
+                    i = run
+                else:
+                    break
+            else:
+                break
+        header_end = i
+
+    # Trailing footer chrome zone: only contiguous explicit footer/banner/pipe-nav lines at the
+    # very end (never strip trailing markdown link lists, which may be article references/bibliographies).
+    floor = first_heading_idx + 1 if first_heading_idx is not None else header_end
+    j = len(lines) - 1
+    while j >= floor and not fenced[j]:
+        stripped = lines[j].strip()
+        if not stripped or _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
+            j -= 1
+        else:
+            break
+    footer_start = j + 1
+
+    out: list[str] = []
+    nav_buffer: list[str] = []
+    blank_run = 0
+
+    def _flush_nav() -> None:
+        nonlocal blank_run
+        if not nav_buffer:
+            return
+        if len(nav_buffer) < _NAV_LINK_CLUSTER_MIN:
+            out.extend(nav_buffer)
+            blank_run = 0
+        nav_buffer.clear()
+
+    # 1. Clean leading header chrome zone (explicit chrome patterns only; no arbitrary prose dedup).
+    for idx in range(header_end):
+        raw_line = lines[idx]
+        if fenced[idx]:
+            _flush_nav()
+            blank_run = 0
+            out.append(raw_line)
+            continue
+        stripped = raw_line.strip()
+        if not stripped:
+            _flush_nav()
+            blank_run += 1
+            if blank_run <= 1 and out:
+                out.append("")
+            continue
+        if _is_pure_nav_link_line(stripped):
+            nav_buffer.append(raw_line)
+            continue
+        _flush_nav()
+        if _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
+            continue
+        blank_run = 0
+        out.append(raw_line)
+    _flush_nav()
+
+    # 2. Preserve article body verbatim (only collapse multi-blank runs outside code fences).
+    for idx in range(header_end, footer_start):
+        raw_line = lines[idx]
+        if fenced[idx]:
+            blank_run = 0
+            out.append(raw_line)
+            continue
+        if not raw_line.strip():
+            blank_run += 1
+            if blank_run <= 1 and out:
+                out.append("")
+            continue
+        blank_run = 0
+        out.append(raw_line)
+
+    # 3. Trailing footer chrome zone [footer_start, len(lines)) is omitted by construction.
+    while out and not out[-1].strip():
+        out.pop()
+    return "\n".join(out)
+
+
 def _project_records(
     records: list[dict[str, Any]],
     version: str,
     omitted: list[str],
-) -> list[dict[str, Any]]:
-    """Apply full-group drops and optional ranked tail-snippet compaction."""
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Apply full-group drops and optional ranked tail-snippet or web-extract chrome compaction."""
     compact_tail = (
         version == "search_results_v1"
         and "tail_snippets" in omitted
         and "snippets_and_content" not in omitted
     )
-    drop_groups = [gid for gid in omitted if gid != "tail_snippets"]
+    strip_chrome = version == "web_extract_v1" and "page_chrome" in omitted
+    strip_images = strip_chrome and "links_and_media" in omitted
+    drop_raw_html = version == "web_extract_v1" and "raw_and_html" in omitted
+    transform_groups = {"tail_snippets", "page_chrome", "raw_and_html"}
+    drop_groups = [gid for gid in omitted if gid not in transform_groups]
     drop = frozenset(key for gid in drop_groups for key in SCHEMAS[version][2][gid][1])
-    tail_fields = frozenset(SCHEMAS["search_results_v1"][2]["tail_snippets"][1]) if compact_tail else frozenset()
+    tail_fields = SCHEMAS["search_results_v1"][2]["tail_snippets"][1] if compact_tail else ()
+    chrome_fields = SCHEMAS["web_extract_v1"][2]["page_chrome"][1] if strip_chrome else ()
     seen_lines: set[str] = set()
     projected: list[dict[str, Any]] = []
+    dropped_any_raw = False
+    cleaned_any_chrome = False
     for index, record in enumerate(records):
         item = _project(record, drop) if drop else dict(record)
+        # Clean page chrome BEFORE evaluating raw_and_html so a chrome-only readable stub
+        # never causes raw_content/html to be dropped and leave the page empty.
+        if strip_chrome:
+            cleaned_map: dict[str, str] = {}
+            for key in chrome_fields:
+                val = item.get(key)
+                if isinstance(val, str) and key not in MANDATORY_KEYS:
+                    cleaned_map[key] = _strip_page_chrome(val, strip_images=strip_images)
+            has_any_text_after = any(cleaned.strip() for cleaned in cleaned_map.values()) or any(
+                isinstance(item.get(raw_key), str) and item[raw_key].strip()
+                for raw_key in _EXTRACT_RAW_KEYS
+            )
+            if has_any_text_after:
+                for key, cleaned in cleaned_map.items():
+                    if cleaned != item.get(key):
+                        cleaned_any_chrome = True
+                    item[key] = cleaned
+        if drop_raw_html and any(
+            isinstance(item.get(key), str) and item[key].strip() for key in _EXTRACT_READABLE_KEYS
+        ):
+            for raw_key in _EXTRACT_RAW_KEYS:
+                if raw_key not in MANDATORY_KEYS and raw_key in item:
+                    item.pop(raw_key, None)
+                    dropped_any_raw = True
         if compact_tail:
             if index < TAIL_SNIPPET_KEEP_TOP:
                 for key in tail_fields:
@@ -418,7 +707,12 @@ def _project_records(
                     if isinstance(val, str) and key not in MANDATORY_KEYS:
                         item[key] = _trim_snippet_text(val, seen_lines)
         projected.append(item)
-    return projected
+    actual_omitted = list(omitted)
+    if drop_raw_html and not dropped_any_raw:
+        actual_omitted = [gid for gid in actual_omitted if gid != "raw_and_html"]
+    if strip_chrome and not cleaned_any_chrome:
+        actual_omitted = [gid for gid in actual_omitted if gid != "page_chrome"]
+    return projected, actual_omitted
 
 
 class PredictiveProjector:
@@ -788,7 +1082,7 @@ class PredictiveProjector:
         prefix, inner_result, suffix = _unwrap_tool_envelope(result)
         try:
             data = json.loads(inner_result, object_pairs_hook=_unique_object)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             self._record_event(
                 tool_name=tool_name, schema_version=version, outcome="skipped_unmatched_shape",
                 raw_bytes=size, session_id=session_id, turn_id=turn_id,
@@ -828,7 +1122,14 @@ class PredictiveProjector:
         container, records = match
         if "tail_snippets" in omitted and "snippets_and_content" in omitted:
             omitted = [gid for gid in omitted if gid != "tail_snippets"]
-        projected_records = _project_records(records, version, omitted)
+        projected_records, omitted = _project_records(records, version, omitted)
+        if not omitted:
+            self._count("policy_retain")
+            self._record_event(
+                tool_name=tool_name, schema_version=version, outcome="policy_retain",
+                raw_bytes=size, session_id=session_id, turn_id=turn_id,
+            )
+            return None
         artifact_id = secrets.token_hex(12)
         archive_path = self._prepare_archive_path(artifact_id)
         if archive_path is None:
@@ -848,7 +1149,10 @@ class PredictiveProjector:
                     projected = dict(projected_records[0])
                 elif isinstance(container, tuple):
                     outer, key = container
-                    projected = {**data, outer: {**data[outer], key: projected_records}}
+                    if key == "":
+                        projected = {**data, outer: projected_records[0]}
+                    else:
+                        projected = {**data, outer: {**data[outer], key: projected_records}}
                 else:
                     projected = {**data, container: projected_records}
                 note = {
