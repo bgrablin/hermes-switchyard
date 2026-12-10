@@ -310,6 +310,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
 class DefaultValueTests(unittest.TestCase):
     def test_manifest_defaults(self):
         expected = {
+            "activity_notice_enabled": "false",
             "adaptive_reasoning_effort": "false",
             "adaptive_reasoning_effort_step_adaptation": "false",
             "automatic_skill_recommendation": "true",

@@ -48,6 +48,12 @@ An empty string (`""`) or empty list (`[]`) means "nothing configured." The defa
 
 API keys are **not** stored in `config.yaml`. Save `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` to your profile `.env` with `hermes switchyard setup --provider typesafe` (or `openrouter`), or on Hermes 0.21.6+ via `hermes plugins config hermes-switchyard` (`typesafe_api_key` / `openrouter_api_key`) or Desktop **Settings → Plugins** (all use masked inputs). When you save a key via `hermes plugins config` or Desktop instead of `setup`, also run `hermes switchyard ensure-toolsets` and start a fresh session (and restart any running gateway).
 
+## Local activity notice
+
+Set `activity_notice_enabled` to `true` to show out-of-band notifications for verified Switchyard activity during a local CLI, TUI, or Desktop turn. The default is `false`. A notice can show a preloaded skill and elapsed routing-and-load time, UTF-8 bytes trimmed across projected tool results, or a change in reasoning effort confirmed by the adapter. In Hermes Desktop and the Ink TUI, later events update the same notification in place; in the classic CLI (`hermes chat` non-Ink), Hermes queues each update as a turn-end notice line. Quiet turns produce no notification.
+
+Hermes posts the line outside the conversation history. Delivery runs in the background and requires a local interactive surface and an identified turn. If the hook omits the platform, the session ID must start with `local-`. Messaging platforms, scheduled jobs, unavailable message handles, and hooks running on an asyncio event loop stay silent. Hermes v1.0.0 supplies no turn ID to its cache-locked compaction call, so those compactions stay silent too. Live display validation is pending.
+
 ## Adaptive reasoning effort
 
 **Opt-in (default off).** Lets Jev lower your `/reasoning` level on routine turns. **Performance warning:** enabling registers `llm_request` middleware on every model call and changing effort across turns can invalidate warm provider prompt caches. Full guide: [ADAPTIVE-REASONING-EFFORT.md](ADAPTIVE-REASONING-EFFORT.md).

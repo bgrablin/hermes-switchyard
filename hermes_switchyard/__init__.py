@@ -2081,6 +2081,15 @@ def register(ctx):
     from .browser_plan import BrowserPlanCache
     browser_plan_cache = BrowserPlanCache()
 
+    notices = None
+    if ctx_get_config(ctx, "activity_notice_enabled", default=False) is True:
+        from .activity_notice import ActivityNoticeTracker
+
+        notices = ActivityNoticeTracker(ctx)
+        if callable(getattr(ctx, "on_unload", None)):
+            with contextlib.suppress(Exception):
+                ctx.on_unload(notices.close)
+
     standing_ack = setting_bool("public_or_sanitized_data_ack", True)
     if setting_bool("smart_approval_provider", False) and standing_ack:
         from .approval_review import register_approval_provider
@@ -2121,6 +2130,8 @@ def register(ctx):
                     advice = output_guard.prune(**kwargs)
                 if advice is None and projector is not None:
                     advice = projector.transform_tool_result(**kwargs)
+                    if notices is not None and advice is not None:
+                        notices.projection(kwargs, advice)
                 return advice
             ctx.register_hook("transform_tool_result", transform_result)
 
@@ -2182,7 +2193,8 @@ def register(ctx):
                 ctx_get_config(ctx, "cache_locked_compaction_ttl_seconds", default=DEFAULT_CACHE_TTL_SECONDS),
                 default=DEFAULT_CACHE_TTL_SECONDS, minimum=30.0, maximum=86_400.0,
             )
-            engine = CacheLockedContextEngine(
+            engine_type = notices.engine_class(CacheLockedContextEngine) if notices else CacheLockedContextEngine
+            engine = engine_type(
                 client, cache_ttl_seconds=ttl,
                 send_excerpts=setting_bool("cache_locked_compaction_send_excerpts", False),
                 enabled=lambda: setting_bool("cache_locked_compaction", True)
@@ -2362,7 +2374,7 @@ def register(ctx):
         automatic_skill_jev_mode=ctx_get_config(ctx, "automatic_skill_jev_mode", default="always"),
     )
     if automatic_hook is not None and hasattr(ctx, "register_hook"):
-        ctx.register_hook("pre_llm_call", automatic_hook)
+        ctx.register_hook("pre_llm_call", notices.wrap_skill(automatic_hook) if notices else automatic_hook)
         # Observe the model's own skill_view loads for the turn's receipt.
         skill_view_observer = getattr(automatic_hook, "post_tool_call", None)
         if callable(skill_view_observer):
@@ -2400,6 +2412,12 @@ def register(ctx):
     # llm_request callback. Hermes keeps the last returned request from callbacks
     # that each see the original payload; a second shallow rewrite would drop the
     # effort change.
+    effort_writer = append_effort_record
+    if notices and setting_bool("adaptive_reasoning_effort", False):
+        def effort_writer(receipt):
+            notices.record_effort(receipt)
+            return append_effort_record(receipt)
+
     _RUNTIME_STATUS["reasoning_effort_adapter"] = register_reasoning_effort_adapter(
         ctx,
         enabled=setting_bool("adaptive_reasoning_effort", False),
@@ -2415,12 +2433,17 @@ def register(ctx):
         mode=str(ctx_get_config(ctx, "adaptive_reasoning_effort_mode", default="auto") or "auto"),
         exclude_models=ctx_get_config(ctx, "adaptive_reasoning_effort_exclude_models", default=None),
         allow_raise=ctx_get_config(ctx, "adaptive_reasoning_effort_allow_raise", default=False),
-        record_decision=append_effort_record,
+        record_decision=effort_writer,
         step_adaptation=ctx_get_config(ctx, "adaptive_reasoning_effort_step_adaptation", default=False),
         receipt_mode=ctx_get_config(ctx, "adaptive_reasoning_effort_receipt_mode", default=None),
         receipt_line=ctx_get_config(ctx, "adaptive_reasoning_effort_receipt_line", default=None),
         register_llm_request=(not defer_schemas_enabled),
     )
+
+    if notices and _RUNTIME_STATUS["reasoning_effort_adapter"].get("can_apply"):
+        for hook in ("post_api_request", "post_llm_call"):
+            with contextlib.suppress(Exception):
+                ctx.register_hook(hook, notices.show_effort)
 
     from . import reasoning_effort_adapter as _effort_mod
 
