@@ -400,7 +400,7 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
                      if record.get("jev_called") is True and
                      type(record.get("jev_latency_ms")) in (int, float) and
                      record["jev_latency_ms"] >= 0)
-    median = receipt_history._percentile(latencies, 0.5) if routing_status != "unavailable" and effort_status != "unavailable" else None
+    median = receipt_history._median(latencies) if routing_status != "unavailable" and effort_status != "unavailable" else None
     if median is None:
         latencies = []
     tool_latencies = [
@@ -411,7 +411,7 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
         and record["latency_ms"] > 0
     ]
     tool_median = (
-        receipt_history._percentile(tool_latencies, 0.5)
+        receipt_history._median(tool_latencies)
         if tool_status != "unavailable"
         else None
     )
@@ -452,6 +452,11 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
             "hosted_abstentions": count(sum(r["terminal_state"] == "hosted_abstention" for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
             "projection_hits": count(
                 sum(r["outcome"] == "projected" for r in projection_records)
+                if projection_status != "unavailable" else None,
+                projection_n, projection_status,
+            ),
+            "projection_errors": count(
+                sum(r["outcome"] == "miss_error" for r in projection_records)
                 if projection_status != "unavailable" else None,
                 projection_n, projection_status,
             ),
@@ -504,6 +509,7 @@ def format_text(report: dict[str, Any]) -> str:
         ("below_cap_turns", "Turns sent below cap"),
         ("light_turn_bypasses", "Light-turn bypasses"),
         ("projection_hits", "Field projection hits"),
+        ("projection_errors", "Field projection errors"),
         ("projection_omitted_bytes", "Field projection bytes omitted"),
         ("jev_calls", "Jev calls in these two histories"),
         ("hosted_failures", "Hosted failures"),

@@ -405,9 +405,10 @@ class StatsTests(_Isolated):
         self.assertEqual(stats["requests"], 4)
         self.assertAlmostEqual(stats["requests_per_turn"], round(4 / 6, 4))
         # latencies: 5, 800, 3000, 3000, 400, 0 -> sorted 0,5,400,800,3000,3000
-        self.assertEqual(stats["latency_ms_p50"], 400.0)
+        self.assertEqual(stats["latency_ms_p50"], 600.0)
         self.assertEqual(stats["latency_ms_p95"], 3000.0)
-        self.assertEqual(stats["hosted_latency_ms_p50"], 800.0)
+        self.assertEqual(stats["hosted_latency_ms_p50"], 1900.0)
+        self.assertEqual(stats["hosted_latency_ms_p95"], 3000.0)
         # Known cost: loaded(0, no request), hosted 0.002, abstention 0.001, skipped 0.
         # Two failures report cost None and stay unknown, never zero.
         self.assertAlmostEqual(stats["cost_total_known"], 0.003)
@@ -442,7 +443,7 @@ class StatsTests(_Isolated):
         stats = rh.routing_stats(data_dir=self.data)
         self.assertEqual(stats["turns"], 4)
         self.assertEqual(stats["bypass_reasons"], {"trivial_turn": 1})
-        self.assertEqual(stats["hosted_input_chars_p50"], 40.0)
+        self.assertEqual(stats["hosted_input_chars_p50"], 80.0)
         json.dumps(stats, allow_nan=False)
 
     def test_failure_stats_prefer_closed_set_subcode_with_legacy_fallback(self):

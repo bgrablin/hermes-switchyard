@@ -237,7 +237,11 @@ ASSESS = {
     "parameters": {
         "type": "object",
         "properties": {
-            "state": {"type": ["string", "object", "array"], "description": "Public or already-sanitized text, object, or array to evaluate."},
+            # Hermes tries to parse strings as JSON for object and array members of a type list.
+            "state": {
+                "anyOf": [{"type": "string"}, {"type": "object"}, {"type": "array"}],
+                "description": "Public or already-sanitized text, object, or array to evaluate.",
+            },
             "questions": {
                 "type": "object",
                 "minProperties": 1,

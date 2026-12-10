@@ -144,6 +144,53 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
             (0, 1.5, 0.0, None, False),
         )
 
+    def test_extract_usage_metrics_derives_totals_from_provider_token_pairs(self):
+        self.assertEqual(
+            tool_history.extract_usage_metrics({
+                "request_count": 1,
+                "total_usage": {"input_tokens": 327.0, "output_tokens": 22.0, "cost": 0.000013734},
+            }),
+            (1, 0.0, 0.000013734, 349.0, False),
+        )
+        self.assertEqual(
+            tool_history.extract_usage_metrics({"usage": {"prompt_tokens": 8, "completion_tokens": 0}})[3],
+            8.0,
+        )
+        self.assertEqual(
+            tool_history.extract_usage_metrics({
+                "decisions": [
+                    {"usage": {"input_tokens": 327.0, "output_tokens": 22.0}},
+                    {"usage": {"prompt_tokens": 8, "completion_tokens": 0}},
+                    {"usage": {"total_tokens": 4, "input_tokens": 90, "output_tokens": 10}},
+                    {"source": "plan_cache", "usage": {"input_tokens": 999, "output_tokens": 999}},
+                ],
+            })[3],
+            361.0,
+        )
+
+    def test_extract_usage_metrics_rejects_invalid_or_overflowing_token_counts(self):
+        cases = (
+            {"input_tokens": 1},
+            {"input_tokens": 1, "completion_tokens": 2},
+            {"input_tokens": -1, "output_tokens": 1},
+            {"input_tokens": True, "output_tokens": 1},
+            {"input_tokens": 1, "output_tokens": float("nan")},
+            {"prompt_tokens": float("inf"), "completion_tokens": 1},
+            {"input_tokens": 10**400, "output_tokens": 1},
+            {"input_tokens": 1e308, "output_tokens": 1e308},
+            {"total_tokens": True, "input_tokens": 1, "output_tokens": 1},
+        )
+        for usage in cases:
+            with self.subTest(usage=usage):
+                self.assertIsNone(tool_history.extract_usage_metrics({"usage": usage})[3])
+        self.assertEqual(
+            tool_history.extract_usage_metrics({"usage": {"total_tokens": 0, "input_tokens": 1, "output_tokens": 1}})[3],
+            0.0,
+        )
+        self.assertIsNone(tool_history.extract_usage_metrics({
+            "decisions": [{"usage": {"input_tokens": 1e308, "output_tokens": 0}}] * 2,
+        })[3])
+
     def test_extract_usage_metrics_keeps_failed_provider_requests_unknown(self):
         # A failed first provider request has unknown cost, never a known zero.
         for code in ("execution_failed", "invalid_response", "plugin_error"):
@@ -322,6 +369,14 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
             self.assertFalse(tool_history.append_tool_record(rec, data_dir=sym_dir))
             self.assertEqual(tool_history.read_tool_history(data_dir=sym_dir), [])
 
+    def test_tool_stats_averages_middle_latencies_for_even_samples(self):
+        for latency in (311.7, 204.6):
+            record = tool_history.build_tool_record(
+                tool_name="jev_assess", request_count=1, latency_ms=latency,
+            )
+            self.assertTrue(tool_history.append_tool_record(record, data_dir=self.data))
+        self.assertEqual(tool_history.tool_stats(data_dir=self.data)["median_latency_ms"], 258.15)
+
     def test_registered_explicit_tool_records_to_history_and_stats(self):
         class _Ctx:
             def __init__(self):
@@ -356,7 +411,7 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
                 return_value={
                     "answers": {"ok": {"noul": 0.99}},
                     "latency_ms": 142.0,
-                    "usage": {"cost": 0.000019, "total_tokens": 88},
+                    "usage": {"cost": 0.000019, "input_tokens": 80, "output_tokens": 8},
                 },
             ),
         ):
@@ -427,6 +482,7 @@ class ToolHistoryUnitTests(HermesHomeTestCase):
             raw_log = (self.data / tool_history.TOOL_HISTORY_FILENAME).read_text(encoding="utf-8")
             self.assertNotIn("DO_NOT_LOG_TO_HISTORY", raw_log)
             self.assertNotIn("Test question", raw_log)
+            self.assertEqual(json.loads(raw_log.splitlines()[0])["total_tokens"], 88.0)
 
             parser = argparse.ArgumentParser()
             hermes_switchyard._setup_cli(parser)

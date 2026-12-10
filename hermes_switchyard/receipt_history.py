@@ -25,6 +25,7 @@ import math
 import os
 import re
 import stat
+import statistics
 import tempfile
 import time
 from collections import Counter
@@ -556,6 +557,17 @@ def last_receipts(count: int, **kwargs: Any) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def _median(values: list[float]) -> float | None:
+    """Return the median rounded to three decimals, or None for an empty sample."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return round(ordered[middle], 3)
+    return round(statistics.mean(ordered[middle - 1:middle + 1]), 3)
+
+
 def _percentile(values: list[float], fraction: float) -> float | None:
     """Nearest-rank percentile; None for an empty sample."""
     if not values:
@@ -695,7 +707,7 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         "hosted_failures_by_code": dict(sorted(failure_codes.items())),
         "hosted_skip_reasons": dict(sorted(skip_reasons.items())),
         "bypass_reasons": dict(sorted(bypass_reasons.items())),
-        "hosted_input_chars_p50": _percentile(input_chars, 0.50),
+        "hosted_input_chars_p50": _median(input_chars),
         "consumer_statuses": dict(sorted(consumer.items())),
         "skill_loads": consumer.get("loaded", 0),
         "skill_load_rate": _rate(consumer.get("loaded", 0), consumer_total),
@@ -713,9 +725,9 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             "by_mode": dict(sorted(staging_modes.items())),
             "by_reason": dict(sorted(staging_reasons.items())),
         },
-        "latency_ms_p50": _percentile(latencies, 0.50),
+        "latency_ms_p50": _median(latencies),
         "latency_ms_p95": _percentile(latencies, 0.95),
-        "hosted_latency_ms_p50": _percentile(hosted_latencies, 0.50),
+        "hosted_latency_ms_p50": _median(hosted_latencies),
         "hosted_latency_ms_p95": _percentile(hosted_latencies, 0.95),
         "requests": requests,
         "requests_per_turn": round(requests / turns, 4) if turns else None,
