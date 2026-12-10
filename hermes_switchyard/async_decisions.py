@@ -56,6 +56,7 @@ class AsyncDecisionService:
             if item is None:
                 return
             future, fn = item
+            item = None
             try:
                 if not future.set_running_or_notify_cancel():
                     continue
@@ -64,6 +65,10 @@ class AsyncDecisionService:
                 except BaseException as exc:  # noqa: BLE001 -- stored on Future, never leaked
                     future.set_exception(exc)
             finally:
+                # Drop strong references to the captured Context / secret scope
+                # before blocking idle on the next queue.get().
+                future = None
+                fn = None
                 with self._lock:
                     self._in_flight = max(0, self._in_flight - 1)
 

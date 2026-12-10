@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import contextvars
+import gc
 import json
 import os
 import stat
 import tempfile
 import threading
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
+
+try:
+    from agent import secret_scope as _hermes_secret_scope
+except ImportError:  # pragma: no cover -- runs in standalone checkouts without hermes-agent
+    _hermes_secret_scope = None
 
 from hermes_switchyard import egress_redaction, predictive_projection as pp
 from hermes_switchyard.async_decisions import AsyncDecisionService
@@ -132,6 +139,105 @@ class AsyncDecisionServiceTests(unittest.TestCase):
             fut, at, meta = short_ttl._entries["old"]
             short_ttl._entries["old"] = (fut, at - 1.0, meta)
         self.assertEqual(short_ttl.peek_ready_or_status("old"), ("expired", None, None))
+
+    def test_worker_releases_captured_context_when_idle(self):
+        class _ScopePayload:
+            pass
+
+        scope_var: contextvars.ContextVar[_ScopePayload | None] = contextvars.ContextVar(
+            "scope_payload", default=None
+        )
+        service = AsyncDecisionService(max_workers=1, max_pending=2)
+        self.addCleanup(service.shutdown)
+
+        payload = _ScopePayload()
+        ref = weakref.ref(payload)
+        token = scope_var.set(payload)
+        try:
+            self.assertTrue(service.submit("k1", lambda: scope_var.get() is not None))
+        finally:
+            scope_var.reset(token)
+        del payload
+
+        self.assertEqual(service._entries["k1"][0].result(timeout=5), True)
+        self.assertEqual(service.pop_ready("k1"), (True, {}))
+        # Wait briefly for the worker thread's finally block to drop local frame refs and return to queue.get().
+        for _ in range(50):
+            gc.collect()
+            if ref() is None:
+                break
+            threading.Event().wait(0.01)
+        self.assertIsNone(ref())
+
+
+@unittest.skipIf(_hermes_secret_scope is None, "Requires native hermes-agent secret_scope on PYTHONPATH")
+class MultiplexSecretScopeContractTests(unittest.TestCase):
+    def setUp(self):
+        self._was_multiplex = _hermes_secret_scope.is_multiplex_active()
+        _hermes_secret_scope.set_multiplex_active(True)
+        self.addCleanup(_hermes_secret_scope.set_multiplex_active, self._was_multiplex)
+        self.service = AsyncDecisionService(max_workers=2, max_pending=4)
+        self.addCleanup(self.service.shutdown)
+
+    def test_propagates_distinct_profile_secret_scopes_into_persistent_workers(self):
+        tok_a = _hermes_secret_scope.set_secret_scope({"OPENROUTER_API_KEY": "synthetic-profile-a"})
+        try:
+            self.assertTrue(
+                self.service.submit("profile-a", lambda: _hermes_secret_scope.get_secret("OPENROUTER_API_KEY"))
+            )
+        finally:
+            _hermes_secret_scope.reset_secret_scope(tok_a)
+
+        tok_b = _hermes_secret_scope.set_secret_scope({"OPENROUTER_API_KEY": "synthetic-profile-b"})
+        try:
+            self.assertTrue(
+                self.service.submit("profile-b", lambda: _hermes_secret_scope.get_secret("OPENROUTER_API_KEY"))
+            )
+        finally:
+            _hermes_secret_scope.reset_secret_scope(tok_b)
+
+        self.assertEqual(self.service._entries["profile-a"][0].result(timeout=5), "synthetic-profile-a")
+        self.assertEqual(self.service._entries["profile-b"][0].result(timeout=5), "synthetic-profile-b")
+        self.assertEqual(self.service.peek_ready_or_status("profile-a")[0], "ready")
+        self.assertEqual(self.service.peek_ready_or_status("profile-b")[0], "ready")
+        self.assertEqual(self.service.stats()["errors"], 0)
+
+    def test_unscoped_multiplex_call_fails_closed_as_miss_error(self):
+        egress_redaction._reset_for_tests(lambda text: text, loaded=True)
+        self.addCleanup(egress_redaction._reset_for_tests)
+        tmp = Path(tempfile.mkdtemp(prefix="switchyard-multiplex-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+
+        def scoped_client_factory():
+            _hermes_secret_scope.get_secret("OPENROUTER_API_KEY")
+            return FakeClient()
+
+        projector = pp.PredictiveProjector(scoped_client_factory, service=self.service, data_dir=lambda: tmp)
+        projector.capture_intent(user_message="List the top 5 release titles and URLs", **SCOPE)
+        projector.on_tool_start(
+            tool_name="web_search", args={"query": "q"}, turn_id="t1", tool_call_id="c1", **SCOPE
+        )
+        for fut, _, _ in list(self.service._entries.values()):
+            fut.exception(timeout=5)
+
+        payload = json.dumps({
+            "success": True,
+            "data": {
+                "web": [
+                    {"title": f"T{n}", "url": f"https://example.com/{n}", "description": "d" * 600}
+                    for n in range(10)
+                ]
+            },
+        })
+        self.assertIsNone(
+            projector.transform_tool_result(
+                tool_name="web_search", args={"query": "q"}, result=payload,
+                turn_id="t1", tool_call_id="c1", status="ok", **SCOPE,
+            )
+        )
+        self.assertEqual(projector.status()["jev_errors"], 1)
+        records = pp.read_projection_history(data_dir=tmp)
+        self.assertEqual([r["outcome"] for r in records], ["miss_error"])
 
 
 class ToolEligibilityAndPolicyTests(unittest.TestCase):
