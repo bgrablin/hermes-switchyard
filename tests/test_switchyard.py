@@ -723,6 +723,32 @@ class ValidationReasonWarningTests(unittest.TestCase):
         )
         self.assertNotIn("PROVIDER_PRIVATE_MARKER", "\n".join(logs.output))
 
+    def test_preflight_request_budget_failures_log_validation_reason(self):
+        client = DecisionClient(api_key="test-key", transport=lambda _payload: {})
+        oversized_state = {"blob": "x" * (client_module.MAX_REQUEST_BYTES + 100)}
+        normal_q = {"q": {"type": "noul", "instructions": "Is it ok?"}}
+        oversized_q = {
+            "q": {
+                "type": "choice",
+                "instructions": "Pick one.",
+                "criteria": {f"opt_{i:03d}": "x" * 1000 for i in range(110)},
+            }
+        }
+        for label, state, questions in (
+            ("oversized_state", oversized_state, normal_q),
+            ("oversized_question", "public", oversized_q),
+        ):
+            with self.subTest(label=label):
+                client_module._reset_warning_rate_limit()
+                with self.assertLogs(client_module.logger, level="WARNING") as logs:
+                    with self.assertRaises(ValueError) as raised:
+                        client.decide(state, questions, public_or_sanitized_data_ack=True)
+                self.assertEqual(client_module.hosted_error_reason(raised.exception), "request_budget_bytes")
+                self.assertTrue(
+                    any("(validation_failure:request_budget_bytes)" in line for line in logs.output),
+                    logs.output,
+                )
+
 
 class ClientTests(unittest.TestCase):
     def test_score_answers_are_supported_and_validated(self):

@@ -542,15 +542,26 @@ class _SharedScorer:
                 self.count("jev_errors")
                 event = ("batch_error", {"jev_calls": int(called), "jev_errors": 1})
                 return
-            scored = 0
-            for i, block_id in enumerate(block_ids):
-                kind = (answers.get(f"b{i}_kind") or {}).get("choice")
-                retention = (answers.get(f"b{i}_retention") or {}).get("score")
-                if (kind in KINDS and isinstance(retention, (int, float)) and not isinstance(retention, bool)
-                        and 0 <= retention <= 3):
-                    self.remember(block_id, (kind, int(round(retention))))
-                    self.count("blocks_scored")
-                    scored += 1
+            try:
+                scored = 0
+                for i, block_id in enumerate(block_ids):
+                    kind_entry = answers.get(f"b{i}_kind")
+                    retention_entry = answers.get(f"b{i}_retention")
+                    if kind_entry is not None and not isinstance(kind_entry, dict):
+                        raise TypeError("Jev answer entry must be an object")
+                    if retention_entry is not None and not isinstance(retention_entry, dict):
+                        raise TypeError("Jev answer entry must be an object")
+                    kind = (kind_entry or {}).get("choice")
+                    retention = (retention_entry or {}).get("score")
+                    if (kind in KINDS and isinstance(retention, (int, float)) and not isinstance(retention, bool)
+                            and 0 <= retention <= 3):
+                        self.remember(block_id, (kind, int(round(retention))))
+                        self.count("blocks_scored")
+                        scored += 1
+            except Exception:  # noqa: BLE001 -- malformed answer entries fail closed and record batch_error
+                self.count("jev_errors")
+                event = ("batch_error", {"jev_calls": 1, "jev_errors": 1})
+                return
             event = ("batch_scored", {"blocks_scored": scored, "jev_calls": 1})
         finally:
             self.release(block_ids)

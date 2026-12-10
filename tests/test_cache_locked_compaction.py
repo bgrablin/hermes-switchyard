@@ -1292,6 +1292,21 @@ class CompactionHistoryEngineTests(unittest.TestCase):
         records = self.history()
         self.assertEqual([(r["event"], r["session_id"]) for r in records], [("warm_deferral", "fixture-async")])
 
+    def test_malformed_answer_entry_records_batch_error(self):
+        engine = make_engine(
+            StubClient(answers={"b0_kind": "not-an-object", "b0_retention": {"score": 0}}),
+            history_path=self.path,
+        )
+        engine.on_session_start("fixture-bad-answer")
+        engine.on_turn_complete(transcript(tool_pair("c1", "terminal", "DEBUG trace line\n" * 100)))
+        self.assertEqual(engine.status()["jev_errors"], 1)
+        self.assertEqual(engine.status()["blocks_scored"], 0)
+        records = self.history()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["event"], "batch_error")
+        self.assertEqual(records[0]["jev_errors"], 1)
+        self.assertEqual(records[0]["session_id"], "fixture-bad-answer")
+
 
 _WRITER_SCRIPT = """
 import json

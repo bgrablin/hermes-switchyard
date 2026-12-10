@@ -1347,7 +1347,9 @@ class DecisionClient:
                 current = {}
                 trial_size = base_size + entry_size
             if trial_size > MAX_REQUEST_BYTES:
-                raise ValueError("Jev request exceeds the bounded serialized request budget")
+                raise _JevValidationError(
+                    "Jev request exceeds the bounded serialized request budget", reason="request_budget_bytes"
+                )
             current[name] = question
             current_size = trial_size
         if current:
@@ -1364,7 +1366,12 @@ class DecisionClient:
         """Return a validated typed response. Omit ack to use the standing default (on)."""
         _require_public_data_ack(public_or_sanitized_data_ack)
         validated = self._validate_questions(questions)
-        batches = self._question_batches(state, validated)
+        try:
+            batches = self._question_batches(state, validated)
+        except _JevValidationError as exc:
+            if not _DEFER_HOSTED_WARNING.get():
+                _warn_hosted_failure(hosted_error_detail(exc), hosted_error_reason(exc))
+            raise
         remaining = self._request_budget.get()
         allowed = MAX_DECISION_REQUESTS if remaining is None else remaining
         if len(batches) > allowed:
