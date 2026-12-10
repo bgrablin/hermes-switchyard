@@ -1078,14 +1078,24 @@ class PredictiveProjector:
         self, scope: tuple[str, ...], intent_hash: str, version: str
     ) -> tuple[list[str] | None, str]:
         """Return ``(policy, status)`` where status is ``ready``, ``miss_error``, or ``miss_not_ready``."""
+        peek_status = getattr(self.service, "peek_ready_or_status", None)
         saw_error = False
         for key, is_prewarm in (
             ((scope, intent_hash, version), False),
             ((scope, intent_hash, PREWARM), True),
         ):
-            status, value, meta = self.service.peek_ready_or_status(key)
+            if callable(peek_status):
+                status, value, meta = peek_status(key)
+            else:
+                ready = self.service.peek_ready(key)
+                status, value, meta = (
+                    ("ready", ready[0], ready[1]) if ready is not None else ("absent", None, None)
+                )
             if status == "ready":
-                policy = value.get(version) if is_prewarm and isinstance(value, dict) else value
+                if is_prewarm and isinstance(value, dict):
+                    policy = value.get(version)
+                else:
+                    policy = value
                 if isinstance(policy, list):
                     return policy, "ready"
             elif status == "error":
