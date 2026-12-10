@@ -84,7 +84,8 @@ class _Turn:
         primary = ""
         meta = []
         if self.skills:
-            primary = "preloaded " + ", ".join(self.skills)
+            primary = "preloaded skill" if len(self.skills) == 1 else f"preloaded {len(self.skills)} skills"
+            meta.append(", ".join(self.skills))
             if self.latency_ms is not None:
                 meta.append(f"{self.latency_ms} ms")
         if self.calls:
@@ -316,6 +317,8 @@ class ActivityNoticeTracker:
                 self.session_handles[session_id] = handle
                 self.session_handles.move_to_end(session_id)
                 if len(self.session_handles) > _LIMIT:
+                    # Hermes v1.0.0 PluginMessage exposes no clear/dismiss method, so LRU eviction
+                    # drops only Switchyard's cached handle reference; see docs/CONFIGURATION.md.
                     self.session_handles.popitem(last=False)
 
     def _deliver(self, session_id, line):

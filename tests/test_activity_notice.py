@@ -74,7 +74,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
                 result = callback(**scope, user_message="Help with docker management", conversation_history=[])
         self.assertEqual(result["metadata"]["skill_recommendation"]["status"], "loaded")
         self.assertTrue(ctx.sent.wait(2))
-        self.assertRegex(ctx.posted[0], r"^Switchyard: preloaded docker-management · \d+ ms · /switchyard wow$")
+        self.assertRegex(ctx.posted[0], r"^Switchyard: preloaded skill · docker-management · \d+ ms · /switchyard wow$")
         with patch("hermes_switchyard.predictive_projection.PredictiveProjector.transform_tool_result",
                    return_value="y"):
             transform, = ctx.callbacks["transform_tool_result"]
@@ -300,7 +300,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         self.assertTrue(ctx.sent.wait(2))
         self.assertEqual(
             ctx.posted,
-            ["Switchyard: preloaded hermes-security:security-audit, data:reports · 42 ms · /switchyard wow"],
+            ["Switchyard: preloaded 2 skills · hermes-security:security-audit, data:reports · 42 ms · /switchyard wow"],
         )
 
     def test_later_turns_in_same_session_edit_one_handle_in_place(self):
