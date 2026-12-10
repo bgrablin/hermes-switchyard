@@ -425,7 +425,7 @@ class CiContractTests(unittest.TestCase):
         for job in (ubuntu, windows):
             self.assertIn('uv sync --project "$hermes_root" --frozen --python 3.14 --extra all --extra anthropic', job)
         self.assertIn("--source-sha \"$SWITCHYARD_SOURCE_SHA\"", workflow)
-        self.assertIn("--version 0.6.2", workflow)
+        self.assertIn("--version 0.7.0", workflow)
         self.assertIn("archive-sha256.json", workflow)
         self.assertIn("\n  windows-installed-archive:\n", workflow)
         windows = workflow.split("\n  windows-installed-archive:\n", 1)[1]

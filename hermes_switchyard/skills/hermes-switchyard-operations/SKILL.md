@@ -1,7 +1,7 @@
 ---
 name: hermes-switchyard-operations
 description: Use when explicitly operating Switchyard or Jev tools.
-version: 0.6.2
+version: 0.7.0
 author: bgrablin
 license: MIT
 platforms: [linux, macos, windows]
@@ -12,9 +12,15 @@ metadata:
 
 # Hermes Switchyard Operations
 
-Switchyard provides explicit Jev decision tools by default, plus opt-in automatic
-skill loading, adaptive reasoning effort, and computer use. Use this guide to
-operate those features, not to grant execution, data-sharing, model-switching, or
+Switchyard provides explicit Jev decision tools plus default-on off-critical-path
+field projection, large-catalog (`>= 40` skills) automatic skill staging/loading,
+and `switchyard-cache-locked` compaction engine registration (zero default
+middleware), alongside opt-in single-pass `descriptions` skill routing (requires
+`automatic_skill_two_stage: true` and `automatic_skill_max_preloaded_skills: 1`;
+a single `compact_descriptions` partition already uses one Stage-1 request),
+local activity notices, speculative verification, cohort subagent routing,
+adaptive reasoning effort, and bounded computer use. Use this guide to operate
+those features, not to grant execution, data-sharing, model-switching, or
 spending authority.
 
 ## When to use
@@ -165,10 +171,13 @@ all unmarked private text.
   plus status flags. History, memory, skill bodies, and tool arguments/results
   are not its input. Without a usable redactor it may send shape-only metadata.
 - **Automatic skills:** separate acknowledgment and routing settings. By default
-  sends bounded approved text and exact candidate names, not descriptions.
+  on auto-discovered catalogs of 40+ skills (`automatic_skill_hosted_detail: descriptions`),
+  sends bounded approved text, exact candidate names, up to 32 relevance-ranked
+  already-loaded session skill names, and bounded scanned Stage-2 descriptions
+  (≤400 chars). Restrict to bare names with `automatic_skill_hosted_detail: names`.
   An explicit host allow envelope supplies the approved text; otherwise standing
   acknowledgment requires a clean local scan. Deny/unknown/malformed policies
-  block hosting. Optional hosted descriptions/excerpts need their own review.
+  block hosting. Optional hosted excerpts (`excerpt`) need their own review.
 - **Explicit tools:** the caller supplies their state/cards/candidates. Minimize
   and sanitize these inputs; do not assume the automatic-routing scan covers them.
 
@@ -196,6 +205,7 @@ terminal(command="hermes switchyard receipt --human")
 terminal(command="hermes switchyard receipt --last 5 --human")
 terminal(command="hermes switchyard receipt --last 5 --json")
 terminal(command="hermes switchyard stats --since 24h --json")
+terminal(command="hermes switchyard compaction status --json")
 terminal(command="hermes switchyard wow --days 7 --json")
 ```
 
@@ -212,11 +222,12 @@ Inspect these `0.6.1+` receipt and history fields when diagnosing skill routing:
 - `hosted_error_detail` classifies structured HTTP 403 responses into closed-set subcodes (`http_403_spend_limit`, `http_403_moderation`, `http_403_model_permission`, `http_403_auth`, `http_403_policy`, fallback `http_403`); upstream error text is never stored in receipts or logs.
 - History records add `model_skill_views` (skills the model itself loaded via `skill_view` in that turn) and `skill_refetched` (whether the model re-fetched a pre-loaded skill; summarized in `stats` and `wow` `metrics.skills_refetched`).
 
-`wow` summarizes retained local observations (including provider-reported cost
-recorded in retained automatic routing receipts only, with uncosted
-adaptive-effort calls shown separately), not total spend, savings, a
-benchmark, or a task-success certificate. A missing receipt is unavailable
-evidence, not success or failure.
+`wow` summarizes retained local observations across four local histories
+(routing, adaptive effort, field projection, and explicit `jev_*` tools,
+including provider-reported costs recorded in retained routing, effort, and
+explicit-tool histories), not total spend, savings, a benchmark, or a
+task-success certificate. A missing receipt is unavailable evidence, not
+success or failure.
 
 For offline analysis, `python -m hermes_switchyard.outcome_labels` labels a copy
 of the receipt history. It needs three explicit paths (`--history-dir`,
