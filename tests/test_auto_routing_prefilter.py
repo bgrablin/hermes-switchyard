@@ -218,6 +218,86 @@ class PrefilterUnitTests(unittest.TestCase):
         self.assertEqual(len(_catalog_identity(catalog)), 64)
 
 
+class CatalogWeightingTests(unittest.TestCase):
+    def test_rare_switchyard_terms_reach_the_single_pass_shortlist(self):
+        task = (
+            "Verify hermes-switchyard after the routing update. Check that jev_assess and jev_skill_select "
+            "report their decisions in the agent receipt. Run hermes switchyard status, compaction, and wow. "
+            "Compare verification results with the GitHub run and note whether the selected skill is useful "
+            "on a fresh session. Capture a concise summary of what happened and which evidence supports "
+            "each conclusion. Check if the second invocation reports the same information and whether the "
+            "output is consistent with the previous run. Look through the status summary for warnings "
+            "and preserve only enough context to explain any differences in the final report. "
+            "Describe whether the system reached the intended outcome, include any outstanding questions, "
+            "and explain what additional evidence would resolve them before the next release."
+        )
+        target = {
+            "name": "switchyard-effectiveness-audit",
+            "description": (
+                "Audits Jev, decisions, compaction gains, routing accuracy, latency, and intervention "
+                "outcomes across profiles, configuration, workflows, and settings."
+            ),
+        }
+        topics = (
+            "approval", "artifacts", "branches", "caching", "checks", "cleanup", "configuration", "coverage",
+            "deployment", "discovery", "dispatch", "events", "formatting", "history", "hooks", "labels",
+            "manifests", "metadata", "migration", "monitoring", "notifications", "packaging", "profiles", "rebasing",
+            "registry", "retries", "rollbacks", "scheduling", "signatures", "snapshots", "templates", "validation",
+        )
+        hermes = tuple(
+            {
+                "name": f"hermes-{topic}",
+                "description": f"Hermes agent GitHub verification for {topic} workflows."
+                + (" Inspect settings." if index >= 19 else ""),
+            }
+            for index, topic in enumerate(topics)
+        )
+        github = tuple(
+            {"name": f"github-{topic}", "description": f"GitHub verification for {topic} workflows."}
+            for topic in topics[:30]
+        )
+        for size in (64, 250):
+            with self.subTest(size=size):
+                catalog = (*hermes, *github, *_generic_rows(size - len(hermes) - len(github) - 1), target)
+                ranked = _rank_candidates(task, catalog)
+                policy, shortlist = plan_hosted_prefilter(ranked, catalog_size=size, single_pass_shortlist=True)
+                self.assertEqual(policy, SHORTLIST_POLICY_PREFILTER)
+                self.assertIn(target, shortlist)
+                self.assertLessEqual(len(shortlist), 24)
+                self.assertIn(target, [item for _, _, item in ranked[:5]])
+
+    def test_unknown_prompt_terms_have_neutral_weight(self):
+        catalog = (
+            {"name": "quartz", "description": "Quartz"},
+            *({"name": tree, "description": "Oak pine maple"} for tree in ("oak", "pine", "maple")),
+        )
+        # Quartz appears once and the three tree terms appear three times each.
+        # Four unknown terms contribute exactly four units to the task weight.
+        score, _, candidate = _rank_candidates("quartz cyan ochre mauve saffron", catalog)[0]
+        self.assertEqual(candidate, catalog[0])
+        self.assertGreater(score, 0.52)  # uniform score: 0.6 * (1/5) + 0.4
+        self.assertEqual(score, 0.553262)
+
+    def test_weighted_scores_preserve_bounds_and_catalog_order_for_ties(self):
+        catalog = tuple(
+            {"name": name, "description": "Quartz"} for name in ("slate", "basalt", "quartz", "granite")
+        ) + ({"name": "marble", "description": "Calcite"},)
+        ranked = _rank_candidates("Quartz", catalog)
+        self.assertEqual([position for _, position, _ in ranked], [2, 0, 1, 3, 4])
+        scores = [score for score, _, _ in ranked]
+        self.assertEqual(scores[0], 1.0)
+        self.assertEqual(scores[1:4], [scores[1]] * 3)
+        self.assertEqual(scores[-1], 0.0)
+        self.assertTrue(all(0.0 <= score <= 1.0 for score in scores))
+
+    def test_small_catalogs_keep_exact_uniform_scores(self):
+        catalog = tuple({"name": name, "description": "Quartz"} for name in ("slate", "basalt", "quartz"))
+        for size, expected in ((1, [0.5]), (2, [0.5, 0.5]), (3, [0.7, 0.5, 0.5])):
+            with self.subTest(size=size):
+                ranked = _rank_candidates("Quartz marble", catalog[:size])
+                self.assertEqual([score for score, _, _ in ranked], expected)
+
+
 class LocalMatchTermTests(unittest.TestCase):
     def test_plural_and_singular_share_one_term(self):
         pairs = {
