@@ -1,4 +1,4 @@
-"""Regression tests for the complete PR 18 Astra review."""
+"""Regression tests for the complete PR 18 review."""
 from __future__ import annotations
 
 import json
@@ -7,12 +7,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 import hermes_switchyard
-from hermes_switchyard.client import DecisionClient
+from hermes_switchyard.client import DecisionClient, hosted_error_reason
 from hermes_switchyard.computer_use import _semantic_action_state
 from hermes_switchyard.routing import select_skills
 
 
-class AstraReviewRegressionTests(unittest.TestCase):
+class PR18ReviewRegressionTests(unittest.TestCase):
     def test_provider_answer_type_discriminator_is_validated_then_removed(self):
         def transport(_payload):
             return {
@@ -59,7 +59,7 @@ class AstraReviewRegressionTests(unittest.TestCase):
                 "usage": {},
             }
 
-        with self.assertRaisesRegex(ValueError, "type"):
+        with self.assertRaisesRegex(ValueError, "type") as caught:
             DecisionClient(api_key="fixture", transport=transport).decide(
                 {},
                 {
@@ -71,6 +71,22 @@ class AstraReviewRegressionTests(unittest.TestCase):
                 },
                 public_or_sanitized_data_ack=True,
             )
+        self.assertEqual(hosted_error_reason(caught.exception), "answer_type_mismatch")
+
+    def test_score_discriminator_and_optional_fields_are_validated_then_removed(self):
+        def transport(_payload):
+            return {
+                "model": "typesafe/jev-1.13",
+                "answers": {"rate": {"type": "score", "score": 0.5, "legend": ["low", "high"]}},
+                "usage": {},
+            }
+
+        result = DecisionClient(api_key="fixture", transport=transport).decide(
+            {},
+            {"rate": {"type": "score", "instructions": "Rate it.", "criteria": ["low", "high"]}},
+            public_or_sanitized_data_ack=True,
+        )
+        self.assertEqual(result["answers"]["rate"], {"score": 0.5, "legend": {"0": "low", "1": "high"}})
 
     def test_native_hermes_string_effect_and_dict_verdict_are_preserved(self):
         state = _semantic_action_state(

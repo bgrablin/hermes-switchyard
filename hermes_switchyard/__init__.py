@@ -171,7 +171,7 @@ def _status_with_retained_history(
     projection_status: Any,
     cache_status: Any,
 ) -> tuple[Any, Any]:
-    """Enrich CLI status payloads with persisted projection counts and active host engine."""
+    """Enrich CLI status payloads with persisted history counts and active host engine."""
     if isinstance(projection_status, dict):
         from .predictive_projection import projection_stats
 
@@ -179,7 +179,11 @@ def _status_with_retained_history(
         enriched_proj["retained_history"] = projection_stats()
         projection_status = enriched_proj
     if isinstance(cache_status, dict):
+        from .cache_locked_compaction import compaction_stats
+
         enriched_cache = dict(cache_status)
+        # Live counters reset with each process; the local history keeps totals across processes.
+        enriched_cache["retained_history"] = compaction_stats()
         active_engine = _active_host_context_engine()
         engine_name = enriched_cache.get("engine_name") or "switchyard-cache-locked"
         enriched_cache["active_in_host"] = (
@@ -1416,6 +1420,10 @@ def _cli_handler(args):
                 "host_context_engine": host_engine,
                 "active_in_host": active_in_host,
                 "network": False,
+                # None when this process never loaded the plugin; status stays read-only.
+                "retained_history": (
+                    cache_state.get("retained_history") if isinstance(cache_state, dict) else None
+                ),
             }
             if json_out:
                 print(json.dumps(report, sort_keys=True))

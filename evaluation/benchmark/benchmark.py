@@ -29,7 +29,7 @@ LIVE_COLLECTORS = {
 PROVIDER_ARMS = frozenset({"luna", "switchyard"})
 COMPARATIVE_ARMS = frozenset({"lexical", "luna", "switchyard"})
 COLLECTOR_SOURCE_FILES = {
-    "luna": ("benchmark.py", "collector_common.py", "collect_luna.py"),
+    "luna": ("benchmark.py", "collector_common.py", "collect_baseline.py"),
     "switchyard": ("benchmark.py", "collector_common.py", "collect_switchyard.py"),
 }
 MAX_ABSTENTION_REASON_CHARS = 512
