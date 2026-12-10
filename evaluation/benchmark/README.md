@@ -8,7 +8,7 @@ Arms
 
 A. `lexical`: deterministic token-overlap ranking with fixed constants in `benchmark.py` (`LEXICAL_MIN=0.20`, `LEXICAL_MARGIN=0.05`) and explicit abstention. These constants are implementation defaults, not tuned on heldout cases.
 
-B. `luna`: direct `openai-codex/gpt-5.6-luna-900k` selection at `max`, using the same task and complete candidate catalog. Offline mode uses labelled simulation records only. `collect_luna.py` prepares one supported Hermes one-shot request per case and records the official `--usage-file` receipt. It does not access auth directly or fall back to a paid provider.
+B. `luna`: direct `openai-codex/gpt-5.6-luna-900k` selection at `max`, using the same task and complete candidate catalog. Offline mode uses labelled simulation records only. `collect_baseline.py` prepares one supported Hermes one-shot request per case and records the official `--usage-file` receipt. It does not access auth directly or fall back to a paid provider.
 
 C. `switchyard`: the actual `hermes_switchyard.routing.select_skill` imported from the exact reviewed plugin path. Offline mode supplies a synthetic typed client response, so it exercises the current selector contract without a model request. `collect_switchyard.py` uses the real `DecisionClient`; it never injects a response.
 
@@ -43,7 +43,7 @@ Direct Luna baseline
       -m openai-codex/gpt-5.6-luna-900k --provider openai-codex --reasoning max \
       --usage-file CASE_USAGE.json -z "$(cat CASE_PROMPT.txt)"
 
-Use the route’s official JSON response and usage report. Do not scrape hidden token counts, infer dollar cost, or put credentials in a prompt or command. `collect_luna.py` uses this route with the empty `context_engine` toolset, one sequential subprocess per case, and a 900-second per-case bound. Its `wall_ms` is end-to-end Hermes process time; `provider_call_ms` stays null because the supported CLI usage file does not expose provider-request timing. A bounded `hermes --version` probe records the runtime identity required for live ingestion and resume; its duration is recorded separately and is not relabelled as provider latency.
+Use the route’s official JSON response and usage report. Do not scrape hidden token counts, infer dollar cost, or put credentials in a prompt or command. `collect_baseline.py` uses this route with the empty `context_engine` toolset, one sequential subprocess per case, and a 900-second per-case bound. Its `wall_ms` is end-to-end Hermes process time; `provider_call_ms` stays null because the supported CLI usage file does not expose provider-request timing. A bounded `hermes --version` probe records the runtime identity required for live ingestion and resume; its duration is recorded separately and is not relabelled as provider latency.
 
 A batch decision can reduce startup overhead, but its wall time is batch latency, not per-case latency. Do not divide it by 24 or compare it with individual-request p50/p95. The first live run should use one request per case. Live ingestion requires both an explicit `--max-requests` from 1 through 60 and `--public-synthetic-ack`:
 
@@ -61,7 +61,7 @@ Switchyard collection command:
 
 Luna collection command:
 
-    python3 evaluation/benchmark/collect_luna.py --live --public-synthetic-ack --max-requests 24 \
+    python3 evaluation/benchmark/collect_baseline.py --live --public-synthetic-ack --max-requests 24 \
       --output luna.records.json
 
 Both collectors append a complete normalized receipt after every case. A provider or parsing failure is written as `measurement_status: "failed"` with a bounded error type and is never scored as a selection. The Switchyard collector resolves `OPENROUTER_API_KEY` only through Hermes' supported runtime secret scope and never prints it. The Luna collector delegates credential handling entirely to Hermes.

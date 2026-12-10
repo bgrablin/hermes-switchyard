@@ -1,4 +1,4 @@
-"""Regression tests for the complete PR 18 Astra review."""
+"""Regression tests for the complete PR 18 review."""
 from __future__ import annotations
 
 import json
@@ -12,7 +12,7 @@ from hermes_switchyard.computer_use import _semantic_action_state
 from hermes_switchyard.routing import select_skills
 
 
-class AstraReviewRegressionTests(unittest.TestCase):
+class PR18ReviewRegressionTests(unittest.TestCase):
     def test_provider_answer_type_discriminator_is_validated_then_removed(self):
         def transport(_payload):
             return {
