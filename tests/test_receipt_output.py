@@ -52,6 +52,7 @@ class ReceiptOutputTests(unittest.TestCase):
             ("zero_rtt", "zero_rtt_hit", 1, "zero rtt (zero rtt hit, narrowed to 1 candidate)"),
             ("shortlist", "shortlist_hit", 12, "shortlist (shortlist hit, narrowed to 12 candidates)"),
             ("fallback", "no_stage", 0, "fallback (no stage)"),
+            ("fallback", "shortlist_miss_fallback", 0, "fallback (shortlist miss fallback)"),
         ):
             with self.subTest(mode=mode):
                 staged = dict(receipt, staging={"mode": mode, "reason": reason, "narrowed_count": narrowed})

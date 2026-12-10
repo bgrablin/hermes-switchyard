@@ -81,6 +81,7 @@ STAGING_MODES = frozenset({"zero_rtt", "shortlist", "fallback"})
 STAGING_REASONS = frozenset({
     "zero_rtt_hit",
     "shortlist_hit",
+    "shortlist_miss_fallback",
     "no_stage",
     "stale_stage",
     "pivot_fallback",
@@ -907,7 +908,7 @@ def _normalize_offered_names(value: Any) -> list[str] | None:
 
 
 _FALLBACK_STAGING_REASONS = frozenset(
-    {"no_stage", "stale_stage", "pivot_fallback", "egress_denied", "disabled", "error"}
+    {"no_stage", "stale_stage", "pivot_fallback", "shortlist_miss_fallback", "egress_denied", "disabled", "error"}
 )
 
 
@@ -933,6 +934,12 @@ def normalize_staging(value: Any) -> dict[str, Any] | None:
     if mode == "fallback" and (reason not in _FALLBACK_STAGING_REASONS or narrowed != 0):
         return None
     return {"mode": mode, "reason": reason, "narrowed_count": narrowed}
+
+
+def staged_skill_hit(receipt: Mapping[str, Any], mode: str) -> bool:
+    if mode == "zero_rtt":
+        return receipt.get("skill_refetched") is not True
+    return mode == "shortlist" and (bool(receipt.get("selected")) or not receipt.get("model_skill_views"))
 
 
 def normalize_receipt(receipt: Any) -> dict[str, Any] | None:

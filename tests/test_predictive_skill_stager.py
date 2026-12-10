@@ -14,14 +14,17 @@ from pathlib import Path
 from unittest import mock
 
 import hermes_switchyard
-from hermes_switchyard import egress_redaction, predictive_skill_stager as pss
+from hermes_switchyard import egress_redaction, predictive_skill_stager as pss, receipt_history
 from hermes_switchyard.async_decisions import AsyncDecisionService
 from hermes_switchyard.automatic import (
     OPERATIONS_SKILL_NAME,
     AutomaticSkillRecommender,
     build_pre_llm_call_hook,
+    format_preloaded_skill,
     routing_candidate_pool,
 )
+from hermes_switchyard.client import DecisionClient, EXPECTED_MODEL, operation_remaining_deadline
+from hermes_switchyard.two_stage_routing import HOSTED_DETAIL_COMPACT_DESCRIPTIONS, TwoStageConfig
 from test_support import HermesHomeTestCase
 
 SKILL_FACETS = {"docker-management": {"infra"}, "postgres-queries": {"data"}, "pdf-reports": {"docs"}}
@@ -538,9 +541,109 @@ class AutomaticIntegrationTests(StagerTestCase):
         self.assertEqual(pivot["metadata"]["predictive_skill_stage"]["mode"], "fallback")
         self.assertEqual(pivot["metadata"]["candidate_count"], len(CATALOG) - 1)
 
-    def test_automatic_hook_persists_staging_outcome_in_receipt_history_and_stats(self):
-        from hermes_switchyard import receipt_history
+    def test_mixed_topic_shortlist_abstention_retries_once_with_remaining_budget(self):
+        audit = "switchyard-effectiveness-audit"
+        docker = "docker-management"
+        peers = [
+            {"name": f"switchyard-helper-{index}", "description": "Review Switchyard routing receipts"}
+            for index in range(7)
+        ]
+        catalog = (
+            {"name": audit, "description": "Audit Switchyard routing receipts"},
+            *peers,
+            CATALOG[0],
+            *(
+                {"name": f"office-helper-{index}", "description": "Organize spreadsheets and slide decks"}
+                for index in range(241)
+            ),
+        )
+        none = "__jev_none_of_these__"
+        self.jev.choice = audit
+        task = "Review Switchyard routing receipts and restart a Docker Compose stack"
+        calls = []
+        clock = [100.0]
 
+        def transport(payload):
+            questions = payload["questions"]
+            choice_key = next(key for key, spec in questions.items() if spec["type"] == "choice")
+            offered = set(questions[choice_key]["criteria"]) - {none}
+            calls.append((offered, operation_remaining_deadline()))
+            pick = docker if docker in offered else none
+            first = len(calls) == 1
+            if first:
+                clock[0] += elapsed
+            elif fallback_fails:
+                raise RuntimeError("synthetic fallback transport failed")
+            return {
+                "model": EXPECTED_MODEL,
+                "answers": {
+                    choice_key: {
+                        "choice": pick, "confidence": 0.95,
+                        "probabilities": {name: float(name == pick) for name in offered | {none}},
+                    },
+                    "needs_skill": {"noul": needs if first else 0.98},
+                },
+                "latency_ms": 12.0 if first else 34.0,
+                "usage": {"total_tokens": 40 if first else 300, "cost": 0.00001 if first else 0.00003},
+            }
+
+        hook = build_pre_llm_call_hook(
+            enabled=True, configured_candidates=catalog, routing_mode="hosted_sanitized",
+            client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
+            consumer_mode="load", skill_loader=lambda name, **_: f"# {name}\nSynthetic body.",
+            predictive_stager=self.stager, deadline_seconds=5.0, cache_seconds=0,
+            two_stage=TwoStageConfig(hosted_detail=HOSTED_DETAIL_COMPACT_DESCRIPTIONS),
+        )
+        for index, (needs, elapsed, retries, fallback_fails) in enumerate((
+            (0.87, 2.0, True, False),
+            (0.72, 2.0, True, False),
+            (0.69, 2.0, False, False),
+            (0.87, 4.25, False, False),
+            (0.87, 2.0, True, True),
+        )):
+            with self.subTest(needs=needs, elapsed=elapsed, fallback_fails=fallback_fails):
+                session = f"s{index}"
+                prior_task = "Audit Switchyard routing receipts"
+                self.stager.resolve_for_turn(session, prior_task, catalog, turn_id="t1", egress_allowed=True)
+                self.stager.post_llm_call(session_id=session, user_message=prior_task, turn_id="t1")
+                self.service.run_all()
+                calls.clear()
+                clock[0] = 100.0
+                with mock.patch("hermes_switchyard.automatic.time.monotonic", side_effect=lambda: clock[0]):
+                    response = hook(
+                        user_message=task, session_id=session, turn_id="t2",
+                        conversation_history=[{"role": "user", "content": format_preloaded_skill(audit, "# Audit")}],
+                    )
+                self.assertEqual(calls[0][0], {row["name"] for row in peers})
+                self.assertEqual(len(calls), 2 if retries else 1)
+                receipt = receipt_history.read_history(session_id=session)[0]["receipt"]
+                self.assertTrue(receipt["hosted_attempted"])
+                if retries:
+                    self.assertEqual(len(calls[1][0]), 249)
+                    self.assertNotIn(audit, calls[1][0])
+                    self.assertEqual(calls[1][1], 3.0)
+                    stage = {"mode": "fallback", "reason": "shortlist_miss_fallback", "narrowed_count": 0}
+                    if fallback_fails:
+                        self.assertEqual(receipt["terminal_state"], "hosted_failure")
+                        self.assertEqual(receipt["request_count"], 1)
+                        self.assertEqual(receipt["latency_ms"], 12.0)
+                        self.assertEqual(receipt["total_latency_ms"], 12.0)
+                        self.assertEqual(receipt["total_usage"], {"total_tokens": 40, "cost": 0.00001})
+                    else:
+                        self.assertEqual(response["metadata"]["skill_recommendation"]["status"], "loaded")
+                        self.assertEqual(receipt["selected"], docker)
+                        self.assertEqual(receipt["request_count"], 2)
+                        self.assertEqual(receipt["latency_ms"], 34.0)
+                        self.assertEqual(receipt["total_latency_ms"], 46.0)
+                        self.assertEqual(receipt["total_usage"], {"total_tokens": 340, "cost": 0.00004})
+                else:
+                    self.assertIsNone(receipt["selected"])
+                    self.assertEqual(receipt["request_count"], 1)
+                    stage = {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 7}
+                self.assertEqual(receipt["staging"], stage)
+                self.assertEqual(response["metadata"]["predictive_skill_stage"], stage)
+
+    def test_automatic_hook_persists_staging_outcome_in_receipt_history_and_stats(self):
         hook = self.build_hook()
         # Turn 1: no prior stage -> fallback / no_stage
         hook(user_message="Rebuild the docker compose stack", session_id="s1", turn_id="t1")

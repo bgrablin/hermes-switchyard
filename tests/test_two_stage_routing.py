@@ -23,6 +23,7 @@ from hermes_switchyard.client import (
     PartialAccountingError,
     host_cancel_scope,
 )
+from hermes_switchyard.routing import select_skill
 from hermes_switchyard.two_stage_routing import (
     DEFAULT_HOSTED_DETAIL,
     DEFAULT_RECHECK_TOP_K,
@@ -513,6 +514,46 @@ class EarlyStopTests(unittest.TestCase):
 
 
 class ExecutionTests(unittest.TestCase):
+    def assert_loaded_context(self, payload, loaded):
+        self.assertEqual(payload["state"]["already_loaded_skills"], list(loaded))
+        for question in payload["questions"].values():
+            if question["type"] == "choice":
+                self.assertTrue(set(loaded).isdisjoint(question["criteria"]))
+                self.assertIn("state.already_loaded_skills", question["criteria"][NONE])
+        if "needs_skill" in payload["questions"]:
+            self.assertIn("state.already_loaded_skills", payload["questions"]["needs_skill"]["instructions"])
+
+    def test_already_loaded_context_reaches_stage1_and_stage2(self):
+        transport = responder()
+        loaded = ("audio-workflow", "wav-inspection")
+        result = run_two_stage(
+            task=TASK, candidates=catalog(255, at=12), client=client_for(transport),
+            config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_DESCRIPTIONS), already_loaded=loaded,
+        )
+        self.assertEqual(result["selected"], "songsee")
+        self.assertEqual(result["request_count"], 3)
+        self.assertTrue(any(payload["state"].get("stage") == 2 for payload in transport.payloads))
+        for payload in transport.payloads:
+            self.assert_loaded_context(payload, loaded)
+
+    def test_already_loaded_context_allows_direct_selection_to_choose_none(self):
+        loaded = ("audio-workflow",)
+        for use_two_stage in (False, True):
+            with self.subTest(use_two_stage=use_two_stage):
+                transport = responder(target=NONE)
+                kwargs = {
+                    "task": TASK, "candidates": catalog(2, at=1),
+                    "client": client_for(transport), "already_loaded": loaded,
+                }
+                result = (
+                    run_two_stage(config=TwoStageConfig(hosted_detail=HOSTED_DETAIL_NAMES), **kwargs)
+                    if use_two_stage else select_skill(**kwargs)
+                )
+                self.assertIsNone(result["selected"])
+                self.assertIn("hosted_none_option", result["abstention_reason"])
+                self.assertEqual(len(transport.payloads), 1)
+                self.assert_loaded_context(transport.payloads[0], loaded)
+
     def test_request_count_never_exceeds_plan(self):
         for detail in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_DESCRIPTIONS):
             transport = responder()

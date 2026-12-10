@@ -186,6 +186,24 @@ def _aggregate_metadata(calls: list[dict[str, Any]]) -> dict[str, Any]:
     return aggregate
 
 
+def _add_loaded_skill_context(
+    state: dict[str, Any],
+    questions: dict[str, dict[str, Any]],
+    choice_key: str,
+    already_loaded: tuple[str, ...],
+) -> None:
+    if not already_loaded:
+        return
+    criteria = questions[choice_key]["criteria"]
+    if any(name in criteria for name in already_loaded):
+        raise ValueError("already-loaded skills must be excluded from offered skills")
+    state["already_loaded_skills"] = list(already_loaded)
+    guidance = "If a skill in state.already_loaded_skills already covers the task, no additional skill is needed."
+    criteria[_SKILL_NONE] += f". {guidance}"
+    if "needs_skill" in questions:
+        questions["needs_skill"]["instructions"] += f" {guidance} Answer no in that case."
+
+
 def _skill_request_parts(
     chunk: list[dict],
     *,
@@ -193,6 +211,7 @@ def _skill_request_parts(
     total_count: int,
     partition: int,
     include_needs_skill: bool,
+    already_loaded: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     criteria = _criteria(chunk, "name", max_entries=None)
     if _SKILL_NONE in criteria:
@@ -224,10 +243,13 @@ def _skill_request_parts(
         "partition": partition,
         "skills": chunk,
     }
+    _add_loaded_skill_context(state, questions, name, already_loaded)
     return state, questions
 
 
-def _skill_chunks(candidates: list[dict], *, task: str = "") -> list[list[dict]]:
+def _skill_chunks(
+    candidates: list[dict], *, task: str = "", already_loaded: tuple[str, ...] = ()
+) -> list[list[dict]]:
     chunks: list[list[dict]] = []
     current: list[dict] = []
     request_size = criteria_size = 0
@@ -253,6 +275,7 @@ def _skill_chunks(candidates: list[dict], *, task: str = "") -> list[list[dict]]
                 state, questions = _skill_request_parts(
                     [candidate], task=task, total_count=len(candidates),
                     partition=partition, include_needs_skill=partition == 0,
+                    already_loaded=already_loaded,
                 )
                 trial_size = _request_size(state, questions)
                 trial_criteria_size = len(json.dumps(
@@ -284,9 +307,9 @@ def _skill_chunks(candidates: list[dict], *, task: str = "") -> list[list[dict]]
 
 
 def _small_skill_request_parts(
-    task: str, candidates: list[dict]
+    task: str, candidates: list[dict], *, already_loaded: tuple[str, ...] = ()
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    criteria = _criteria(candidates, "name")
+    criteria = _criteria(candidates, "name", max_entries=_CHOICE_MAX_OPTIONS - bool(already_loaded))
     questions = {
         "skill": {
             "type": "choice",
@@ -315,6 +338,15 @@ def _small_skill_request_parts(
             for key, value in criteria.items()
         ],
     }
+    if already_loaded:
+        if _SKILL_NONE in criteria:
+            raise ValueError(f"candidate name {_SKILL_NONE!r} is reserved")
+        criteria[_SKILL_NONE] = "No offered skill materially fits the task"
+        questions["skill"]["instructions"] = (
+            "Which offered skill best matches this task? Choose the none option when no offered skill "
+            "adds material value. The result is advisory and must not load a skill automatically."
+        )
+        _add_loaded_skill_context(state, questions, "skill", already_loaded)
     return state, questions
 
 
@@ -327,6 +359,7 @@ def _select_skill_small(
     needs_skill_threshold: float = DEFAULT_SKILL_NEEDS_THRESHOLD,
     winning_probability_threshold: float = DEFAULT_SKILL_WINNING_PROBABILITY_THRESHOLD,
     public_or_sanitized_data_ack: bool = True,
+    already_loaded: tuple[str, ...] = (),
 ) -> dict:
     """Return an advisory skill choice or an explicit abstention.
 
@@ -340,7 +373,7 @@ def _select_skill_small(
         "needs_skill": _bounded_number(needs_skill_threshold, "needs_skill_threshold"),
         "winning_probability": _bounded_number(winning_probability_threshold, "winning_probability_threshold"),
     }
-    state, questions = _small_skill_request_parts(task, candidates)
+    state, questions = _small_skill_request_parts(task, candidates, already_loaded=already_loaded)
     criteria = questions["skill"]["criteria"]
     operation_remaining_deadline()
     result = client.decide(
@@ -359,6 +392,8 @@ def _select_skill_small(
         raise TypeError("Jev response is missing answer needs_skill")
     needs_score = _bounded_number(needs_answer.get("noul"), "needs_skill.noul")
     reasons: list[str] = []
+    if already_loaded and selected_candidate == _SKILL_NONE:
+        reasons.append("hosted_none_option")
     if confidence < thresholds["choice_confidence"]:
         reasons.append("choice_confidence_below_threshold")
     if needs_score < thresholds["needs_skill"]:
@@ -392,6 +427,7 @@ def _skill_partition_winners(
     candidates: list[dict],
     client: Any,
     include_needs_skill: bool,
+    already_loaded: tuple[str, ...],
 ) -> tuple[list[dict], list[dict[str, Any]], float | None]:
     """Evaluate every bounded partition and retain one finalist from each."""
     if not candidates:
@@ -399,13 +435,14 @@ def _skill_partition_winners(
     winners: list[dict] = []
     metadata: list[dict[str, Any]] = []
     needs_score: float | None = None
-    for partition, chunk in enumerate(_skill_chunks(candidates, task=task)):
+    for partition, chunk in enumerate(_skill_chunks(candidates, task=task, already_loaded=already_loaded)):
         state, questions = _skill_request_parts(
             chunk,
             task=task,
             total_count=len(candidates),
             partition=partition,
             include_needs_skill=include_needs_skill and partition == 0,
+            already_loaded=already_loaded,
         )
         name = f"skill_chunk_{partition}"
         criteria = questions[name]["criteria"]
@@ -452,8 +489,12 @@ def _skill_partition_winners(
     return winners, metadata, needs_score
 
 
-def _skill_direct_request_fits(task: str, candidates: list[dict]) -> bool:
-    state, questions = _small_skill_request_parts(task, candidates)
+def _skill_direct_request_fits(
+    task: str, candidates: list[dict], *, already_loaded: tuple[str, ...] = ()
+) -> bool:
+    if already_loaded and len(candidates) >= _CHOICE_MAX_OPTIONS:
+        return False
+    state, questions = _small_skill_request_parts(task, candidates, already_loaded=already_loaded)
     return _request_size(state, questions) <= MAX_REQUEST_BYTES
 
 
@@ -466,6 +507,7 @@ def _select_skill_impl(
     needs_skill_threshold: float = DEFAULT_SKILL_NEEDS_THRESHOLD,
     winning_probability_threshold: float = DEFAULT_SKILL_WINNING_PROBABILITY_THRESHOLD,
     public_or_sanitized_data_ack: bool = True,
+    already_loaded: tuple[str, ...] = (),
 ) -> dict:
     """Select a skill, reducing arbitrarily large catalogs through Jev fan-out.
 
@@ -480,14 +522,18 @@ def _select_skill_impl(
             needs_skill_threshold=needs_skill_threshold,
             winning_probability_threshold=winning_probability_threshold,
             public_or_sanitized_data_ack=public_or_sanitized_data_ack,
+            already_loaded=already_loaded,
         )
-    if len(candidates) <= _CHOICE_MAX_OPTIONS and _skill_direct_request_fits(task, candidates):
+    if len(candidates) <= _CHOICE_MAX_OPTIONS and _skill_direct_request_fits(
+        task, candidates, already_loaded=already_loaded
+    ):
         return _select_skill_small(
             task=task, candidates=candidates, client=client,
             choice_confidence_threshold=choice_confidence_threshold,
             needs_skill_threshold=needs_skill_threshold,
             winning_probability_threshold=winning_probability_threshold,
             public_or_sanitized_data_ack=public_or_sanitized_data_ack,
+            already_loaded=already_loaded,
         )
 
     _require_public_data_ack(public_or_sanitized_data_ack)
@@ -498,13 +544,16 @@ def _select_skill_impl(
     rounds = 0
     reduction_metadata: list[dict[str, Any]] = []
     first_needs_score: float | None = None
-    while len(pool) > _CHOICE_MAX_OPTIONS or not _skill_direct_request_fits(task, pool):
+    while len(pool) > _CHOICE_MAX_OPTIONS or not _skill_direct_request_fits(
+        task, pool, already_loaded=already_loaded
+    ):
         try:
             pool, metadata, needs_score = _skill_partition_winners(
                 task=task,
                 candidates=pool,
                 client=client,
                 include_needs_skill=rounds == 0,
+                already_loaded=already_loaded,
             )
         except PartialAccountingError as exc:
             if reduction_metadata:
@@ -543,6 +592,7 @@ def _select_skill_impl(
             needs_skill_threshold=needs_skill_threshold,
             winning_probability_threshold=winning_probability_threshold,
             public_or_sanitized_data_ack=True,
+            already_loaded=already_loaded,
         )
     except PartialAccountingError as exc:
         if reduction_metadata:
@@ -583,6 +633,7 @@ def select_skill(
     winning_probability_threshold: float = DEFAULT_SKILL_WINNING_PROBABILITY_THRESHOLD,
     public_or_sanitized_data_ack: bool = True,
     deadline_seconds: float = DEFAULT_OPERATION_DEADLINE_SECONDS,
+    already_loaded: tuple[str, ...] = (),
 ) -> dict:
     with request_budget_scope(
         client, MAX_DECISION_REQUESTS, deadline_seconds=deadline_seconds
@@ -593,6 +644,7 @@ def select_skill(
             needs_skill_threshold=needs_skill_threshold,
             winning_probability_threshold=winning_probability_threshold,
             public_or_sanitized_data_ack=public_or_sanitized_data_ack,
+            already_loaded=already_loaded,
         )
 
 

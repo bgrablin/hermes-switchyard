@@ -64,6 +64,7 @@ from .routing import (
     DEFAULT_SKILL_NEEDS_THRESHOLD,
     DEFAULT_SKILL_WINNING_PROBABILITY_THRESHOLD,
     _SKILL_NONE,
+    _add_loaded_skill_context,
     _aggregate_metadata,
     _bounded_number,
     _choice_metrics,
@@ -236,6 +237,7 @@ class TwoStageConfig:
     max_preloaded_skills: int = DEFAULT_MAX_PRELOADED_SKILLS
     # Opt-in: see single_pass_enabled(). False keeps every existing plan.
     single_pass: bool = False
+    needs_skill_threshold: float = DEFAULT_SKILL_NEEDS_THRESHOLD
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "TwoStageConfig":
@@ -415,6 +417,7 @@ def _partition_parts(
     include_needs_skill: bool,
     single_partition: bool = False,
     snippets: Mapping[str, str] | None = None,
+    already_loaded: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Build the exact stage-1 state and questions for one partition.
 
@@ -441,11 +444,13 @@ def _partition_parts(
         else:
             question = _EARLY_STOP_QUESTION
         questions["needs_skill"] = dict(question)
+    _add_loaded_skill_context(state, questions, f"skill_chunk_{partition}", already_loaded)
     return state, questions
 
 
 def _partition_names(
-    names: list[str], task: str, snippets: Mapping[str, str] | None = None
+    names: list[str], task: str, snippets: Mapping[str, str] | None = None,
+    *, already_loaded: tuple[str, ...] = (),
 ) -> tuple[tuple[str, ...], ...]:
     """Pack names into partitions that each fit exactly one provider request.
 
@@ -464,6 +469,7 @@ def _partition_names(
             include_needs_skill=True,
             single_partition=True,
             snippets=snippets,
+            already_loaded=already_loaded,
         )
         criteria_bytes = len(
             json.dumps(questions["skill_chunk_0"]["criteria"], ensure_ascii=False).encode("utf-8")
@@ -482,6 +488,7 @@ def _partition_names(
                 include_needs_skill=index == 0,
                 single_partition=index == 0,
                 snippets=snippets,
+                already_loaded=already_loaded,
             )
             criteria_bytes = len(
                 json.dumps(questions[f"skill_chunk_{index}"]["criteria"], ensure_ascii=False).encode("utf-8")
@@ -504,7 +511,9 @@ def _partition_names(
     return tuple(partitions)
 
 
-def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig) -> TwoStagePlan:
+def plan_two_stage(
+    task: str, candidates: Sequence[Any], config: TwoStageConfig, *, already_loaded: tuple[str, ...] = ()
+) -> TwoStagePlan:
     """Plan partitions and the request bound without sending anything.
 
     A single partition with ``names`` or ``compact_descriptions`` detail needs
@@ -521,7 +530,7 @@ def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig)
         config.hosted_detail == HOSTED_DETAIL_NAMES
         and (config.max_preloaded_skills == 1 or len(names) <= 1)
         and len(names) <= _CHOICE_MAX_OPTIONS
-        and _skill_direct_request_fits(task, names)
+        and _skill_direct_request_fits(task, names, already_loaded=already_loaded)
     ):
         return TwoStagePlan(
             direct=True,
@@ -545,7 +554,7 @@ def plan_two_stage(task: str, candidates: Sequence[Any], config: TwoStageConfig)
     withheld = 0
     if detail == HOSTED_DETAIL_COMPACT_DESCRIPTIONS:
         snippets, withheld = compact_snippets(candidates)
-    partitions = _partition_names([item["name"] for item in names], task, snippets)
+    partitions = _partition_names([item["name"] for item in names], task, snippets, already_loaded=already_loaded)
     stage2 = (
         len(partitions) > 1
         or detail not in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
@@ -674,7 +683,8 @@ def build_stage2_skills(
 
 
 def stage2_request_parts(
-    task: str, rows: Sequence[Mapping[str, str]], *, fit: bool = False
+    task: str, rows: Sequence[Mapping[str, str]], *,
+    fit: bool = False, already_loaded: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Build the exact stage-2 state and questions.
 
@@ -708,26 +718,27 @@ def stage2_request_parts(
                 "criteria": dict(_FIT_CRITERIA),
             }
     state = {"task": task, "stage": 2, "skills": [dict(row) for row in rows]}
+    _add_loaded_skill_context(state, questions, "skill", already_loaded)
     return state, questions
 
 
 def _fit_stage2(
-    task: str, rows: list[dict[str, str]], *, fit: bool = False
+    task: str, rows: list[dict[str, str]], *, fit: bool = False, already_loaded: tuple[str, ...] = ()
 ) -> tuple[list[dict[str, str]], int]:
     """Drop excerpts, then descriptions, until the request fits the byte bound."""
     trimmed = 0
     for field in ("excerpt", "description"):
-        state, questions = stage2_request_parts(task, rows, fit=fit)
+        state, questions = stage2_request_parts(task, rows, fit=fit, already_loaded=already_loaded)
         if _request_size(state, questions) <= _REQUEST_LIMIT_BYTES:
             return rows, trimmed
         for row in reversed(rows):
             if field in row:
                 del row[field]
                 trimmed += 1
-                state, questions = stage2_request_parts(task, rows, fit=fit)
+                state, questions = stage2_request_parts(task, rows, fit=fit, already_loaded=already_loaded)
                 if _request_size(state, questions) <= _REQUEST_LIMIT_BYTES:
                     return rows, trimmed
-    state, questions = stage2_request_parts(task, rows, fit=fit)
+    state, questions = stage2_request_parts(task, rows, fit=fit, already_loaded=already_loaded)
     if _request_size(state, questions) > _REQUEST_LIMIT_BYTES:
         raise ValueError("stage-2 request exceeds the bounded serialized request budget")
     return rows, trimmed
@@ -922,6 +933,7 @@ def _decide_partition(
     include_needs_skill: bool,
     single_partition: bool = False,
     snippets: Mapping[str, str] | None = None,
+    already_loaded: tuple[str, ...] = (),
 ) -> _PartitionResult:
     state, questions = _partition_parts(
         names,
@@ -931,6 +943,7 @@ def _decide_partition(
         include_needs_skill=include_needs_skill,
         single_partition=single_partition,
         snippets=snippets,
+        already_loaded=already_loaded,
     )
     key = f"skill_chunk_{partition}"
     operation_remaining_deadline()
@@ -1073,9 +1086,10 @@ def run_two_stage(
     excerpt_loader: Callable[[str], Any] | None = None,
     deadline_seconds: float | None = None,
     choice_confidence_threshold: float = DEFAULT_SKILL_CHOICE_CONFIDENCE_THRESHOLD,
-    needs_skill_threshold: float = DEFAULT_SKILL_NEEDS_THRESHOLD,
+    needs_skill_threshold: float | None = None,
     winning_probability_threshold: float = DEFAULT_SKILL_WINNING_PROBABILITY_THRESHOLD,
     public_or_sanitized_data_ack: bool = True,
+    already_loaded: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Select an advisory skill with the two-stage pattern.
 
@@ -1091,10 +1105,12 @@ def run_two_stage(
     if public_or_sanitized_data_ack is not True:
         raise PermissionError("public_or_sanitized_data_ack is false; this call was refused")
     config = config or TwoStageConfig()
+    if needs_skill_threshold is None:
+        needs_skill_threshold = config.needs_skill_threshold
     thresholds = _thresholds(
         choice_confidence_threshold, needs_skill_threshold, winning_probability_threshold
     )
-    plan = plan_two_stage(task, candidates, config)
+    plan = plan_two_stage(task, candidates, config, already_loaded=already_loaded)
     candidates_by_name: dict[str, Mapping[str, Any]] = {
         (item if isinstance(item, str) else item["name"]): (
             {"name": item} if isinstance(item, str) else item
@@ -1118,6 +1134,7 @@ def run_two_stage(
                 include_needs_skill=index == 0,
                 single_partition=len(plan.partitions) == 1,
                 snippets=plan.snippets,
+                already_loaded=already_loaded,
             )
 
         return job
@@ -1133,6 +1150,7 @@ def run_two_stage(
                     needs_skill_threshold=needs_skill_threshold,
                     winning_probability_threshold=winning_probability_threshold,
                     public_or_sanitized_data_ack=True,
+                    already_loaded=already_loaded,
                 )
         result.update(
             {
@@ -1166,6 +1184,7 @@ def run_two_stage(
             deadline_seconds=deadline_seconds,
             thresholds=thresholds,
             started=started,
+            already_loaded=already_loaded,
         )
     finally:
         # No worker may start a request after this call returns or raises.
@@ -1186,6 +1205,7 @@ def _run_planned(
     deadline_seconds: float | None,
     thresholds: Mapping[str, float],
     started: float,
+    already_loaded: tuple[str, ...],
 ) -> dict[str, Any]:
     calls: list[dict[str, Any]] = []
     total = len(candidates_by_name)
@@ -1315,8 +1335,8 @@ def _run_planned(
                 snippets=plan.snippets,
             )
             fit = config.max_preloaded_skills > 1 and len(rows) > 1
-            rows, trimmed = _fit_stage2(task, rows, fit=fit)
-            state, questions = stage2_request_parts(task, rows, fit=fit)
+            rows, trimmed = _fit_stage2(task, rows, fit=fit, already_loaded=already_loaded)
+            state, questions = stage2_request_parts(task, rows, fit=fit, already_loaded=already_loaded)
             stage2_metadata: dict[str, Any] | None = None
             fit_scores: list[float] = []
             try:

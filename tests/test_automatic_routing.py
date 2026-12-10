@@ -12,11 +12,15 @@ from hermes_switchyard.client import EXPECTED_MODEL, DecisionClient
 from hermes_switchyard.two_stage_routing import HOSTED_DETAIL_DESCRIPTIONS, TwoStageConfig
 from hermes_switchyard.automatic import (
     DEFAULT_HOOK_CONTEXT_MAX_CHARS,
+    SHORTLIST_POLICY_FULL_FAN_OUT,
+    SHORTLIST_POLICY_PREFILTER,
     AutomaticSkillRecommender,
     SkillAlreadyLoaded,
+    _rank_candidates,
     build_pre_llm_call_hook,
     format_already_loaded_skill,
     format_preloaded_skill,
+    plan_hosted_prefilter,
 )
 from test_support import HermesHomeTestCase
 
@@ -214,6 +218,110 @@ class SessionLoadedExclusionTests(HermesHomeTestCase):
             context_max_chars=lambda: DEFAULT_HOOK_CONTEXT_MAX_CHARS,
             cache_seconds=0.0,
         )
+
+    def test_loaded_docker_skill_enables_a_clean_single_pass_cut_on_follow_up(self):
+        task = (
+            "Diagnose Docker Compose container restart healthcheck dependency volumes networks startup "
+            "migration service logs environment configuration outage rollback retries timeout recovery"
+        )
+        loaded = {
+            "name": SKILL,
+            "description": "Docker Compose container tooling build image registry port process filesystem inspection maintenance tutorial",
+        }
+        repair = {
+            "name": "compose-repair",
+            "description": "Compose healthcheck probe readiness inspection troubleshooting guidance checklist utility diagnostics documentation walkthrough",
+        }
+        description = "Service orchestration playbook example review reference tool execution verification"
+        peers = [
+            {"name": f"runtime-helper-{i:03d}", "description": description} for i in range(19)
+        ]
+        tail = [
+            {"name": f"system-helper-{i:03d}", "description": f"{description} sample staging handbook commands"}
+            for i in range(228)
+        ]
+        audit = {"name": "audit-helper", "description": "Audit Switchyard routing receipts"}
+        catalog = [loaded, audit, repair, *peers, *tail]
+        remaining = (repair, *peers, *tail)
+        ranked = _rank_candidates(task, remaining)
+        self.assertEqual(len(catalog), 250)
+        self.assertLess(ranked[0][0], 0.15)
+        self.assertGreater(_rank_candidates(task, (loaded,))[0][0], 0.15)
+        self.assertEqual(
+            plan_hosted_prefilter(ranked, catalog_size=len(remaining), single_pass_shortlist=True),
+            (SHORTLIST_POLICY_FULL_FAN_OUT, None),
+        )
+        offered = []
+
+        def transport(payload):
+            questions = payload["questions"]
+            choice_key = next(key for key, spec in questions.items() if spec["type"] == "choice")
+            in_context = payload["state"].get("already_loaded_skills", [])
+            criteria = questions[choice_key]["criteria"]
+            offered.append((in_context, set(criteria) - {NONE}))
+            choice = NONE if SKILL in in_context else repair["name"]
+            return {
+                "model": EXPECTED_MODEL,
+                "answers": {
+                    choice_key: {
+                        "choice": choice, "confidence": 0.98,
+                        "probabilities": {key: float(key == choice) for key in criteria},
+                    },
+                    "needs_skill": {"noul": 0.05 if SKILL in in_context else 0.95},
+                },
+                "latency_ms": 10,
+            }
+
+        hook = build_pre_llm_call_hook(
+            enabled=True, configured_candidates=catalog, consumer_mode="load",
+            routing_mode="hosted_sanitized", hosted_mode="always",
+            client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
+            skill_loader=lambda name, **_: f"# {name}\nSynthetic body.",
+            two_stage=TwoStageConfig(hosted_detail=HOSTED_DETAIL_DESCRIPTIONS, single_pass=True),
+        )
+        history = _history(format_preloaded_skill(SKILL, "# Docker"))
+        history += _history(format_preloaded_skill("infra/audit-helper", "# Audit"))
+        response = hook(user_message=task, session_id="s1", turn_id="t3", conversation_history=history)
+        self.assertEqual(offered, [(["audit-helper", SKILL], {row["name"] for row in (repair, *peers)})])
+        self.assertEqual(response["metadata"]["skill_recommendation"]["status"], "abstained")
+        self.assertEqual(hook.last_receipt["shortlist_policy"], SHORTLIST_POLICY_PREFILTER)
+        self.assertEqual(hook.last_receipt["request_count"], 1)
+        self.assertEqual(hook.last_receipt["offered_count"], 20)
+        self.assertEqual(hook.last_receipt["excluded_count"], 230)
+
+    def test_loaded_catalog_names_are_sanitized_and_isolate_staged_cache_entries(self):
+        states = []
+
+        def transport(payload):
+            states.append(payload["state"])
+            return {
+                "model": EXPECTED_MODEL,
+                "answers": {
+                    "skill": {
+                        "choice": EXTRA, "confidence": 0.98,
+                        "probabilities": {name: float(name == EXTRA) for name in payload["questions"]["skill"]["criteria"]},
+                    },
+                    "needs_skill": {"noul": 0.95},
+                },
+            }
+
+        recommender = AutomaticSkillRecommender(
+            configured_candidates=[
+                *CANDIDATES,
+                {"name": "audit-helper", "description": "Audit routing receipts"},
+                {"name": "unshareable label", "description": "Synthetic catalog row"},
+            ],
+            routing_mode="hosted_sanitized",
+            client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
+        )
+        restricted = [{"name": EXTRA}]
+        first = ("infra/docker-management", "uncataloged-helper", "unshareable label")
+        recommender.recommend(TASK, restrict_to=restricted, exclude_names=first)
+        recommender.recommend(TASK, restrict_to=restricted, exclude_names=("audit-helper",))
+        result = recommender.recommend(TASK, restrict_to=restricted, exclude_names=first)
+        self.assertEqual([state["already_loaded_skills"] for state in states], [[SKILL], ["audit-helper"]])
+        self.assertTrue(result["cache_hit"])
+        self.assertEqual(result["selected"], EXTRA)
 
     def test_live_skill_view_preload_and_slash_skills_are_excluded_until_compacted(self):
         import json as _json

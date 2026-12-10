@@ -71,6 +71,15 @@ def _allowed_policy(payload="SANITIZED_TASK_MARKER"):
 
 
 class ReceiptSchemaTests(unittest.TestCase):
+    def test_shortlist_miss_fallback_requires_fallback_mode_and_zero_narrowing(self):
+        receipt = build_routing_receipt(_skipped_result())
+        for mode, narrowed, valid in (("fallback", 0, True), ("fallback", 1, False), ("shortlist", 1, False)):
+            with self.subTest(mode=mode, narrowed=narrowed):
+                receipt["staging"] = {
+                    "mode": mode, "reason": "shortlist_miss_fallback", "narrowed_count": narrowed,
+                }
+                self.assertEqual(receipt_state.validate_receipt(receipt), valid)
+
     def test_receipt_has_stable_typed_fields_and_advisory_semantics(self):
         receipt = build_routing_receipt(_skipped_result())
         self.assertIn(receipt["terminal_state"], _TERMINAL)

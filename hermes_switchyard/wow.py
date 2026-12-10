@@ -362,7 +362,7 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
     receipts = [record["receipt"] for record in routing_records]
     # Only turns with an observed skill_view record can show a re-fetch.
     refetch_eligible = [receipt for receipt in receipts if "skill_refetched" in receipt]
-    # Only turns with a persisted staging block were observed by predictive staging.
+    # History has already validated each persisted staging block.
     staging_observed = [receipt for receipt in receipts if isinstance(receipt.get("staging"), dict)]
     comparable: dict[tuple[str, str], bool] = {}
     levels = {name: index for index, name in enumerate(HERMES_REASONING_EFFORTS)}
@@ -436,7 +436,7 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
             "skills_loaded": count(sum(r.get("consumer_status") == "loaded" and r.get("skill_load_verified") is True for r in receipts) if routing_status != "unavailable" else None, routing_n, routing_status),
             "staged_skill_hits": count(
                 sum(
-                    r["staging"].get("mode") in {"zero_rtt", "shortlist"}
+                    receipt_state.staged_skill_hit(r, r["staging"]["mode"])
                     for r in staging_observed
                 ) if routing_status != "unavailable" and staging_observed else None,
                 len(staging_observed), routing_status,
