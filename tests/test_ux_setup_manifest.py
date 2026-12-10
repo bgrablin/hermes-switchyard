@@ -66,6 +66,7 @@ class PluginManifestSchemaTests(unittest.TestCase):
             ],
         )
         self.assertEqual(manifest["provides_middleware"], ["llm_request", "tool_execution"])
+        self.assertEqual(manifest["capabilities"], ["conversation.cards"])
 
         schema = manifest["config_schema"]
         self.assertIn("approved_model_registry", schema)
@@ -111,6 +112,7 @@ class PluginManifestSchemaTests(unittest.TestCase):
                     self.assertIn(spec["default"], choices)
 
         self.assertEqual(schema["jev_provider"]["choices"], ["auto", "typesafe", "openrouter"])
+        self.assertEqual(schema["activity_notice_style"]["choices"], ["inline", "toast"])
         self.assertEqual(
             set(schema["automatic_skill_routing_mode"]["choices"]),
             set(egress.ROUTING_MODES),

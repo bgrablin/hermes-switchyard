@@ -2091,12 +2091,18 @@ def register(ctx):
 
     notices = None
     if ctx_get_config(ctx, "activity_notice_enabled", default=False) is True:
-        from .activity_notice import ActivityNoticeTracker
+        from .activity_notice import ActivityNoticeTracker, DEFAULT_ACTIVITY_NOTICE_STYLE
 
-        notices = ActivityNoticeTracker(ctx)
+        notices = ActivityNoticeTracker(
+            ctx,
+            style=ctx_get_config(ctx, "activity_notice_style", default=DEFAULT_ACTIVITY_NOTICE_STYLE),
+        )
         if callable(getattr(ctx, "on_unload", None)):
             with contextlib.suppress(Exception):
                 ctx.on_unload(notices.close)
+        if callable(getattr(ctx, "register_hook", None)):
+            with contextlib.suppress(Exception):
+                ctx.register_hook("post_llm_call", notices.flush_turn)
 
     standing_ack = setting_bool("public_or_sanitized_data_ack", True)
     if setting_bool("smart_approval_provider", False) and standing_ack:
@@ -2449,9 +2455,8 @@ def register(ctx):
     )
 
     if notices and _RUNTIME_STATUS["reasoning_effort_adapter"].get("can_apply"):
-        for hook in ("post_api_request", "post_llm_call"):
-            with contextlib.suppress(Exception):
-                ctx.register_hook(hook, notices.show_effort)
+        with contextlib.suppress(Exception):
+            ctx.register_hook("post_api_request", notices.show_effort)
 
     from . import reasoning_effort_adapter as _effort_mod
 

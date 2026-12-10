@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import re
 import threading
 import time
@@ -17,6 +18,23 @@ from .effort_capabilities import ALLOWED_EFFORTS
 
 _LOCAL = {"cli", "tui", "desktop", "local"}
 _LIMIT = 128
+ACTIVITY_NOTICE_STYLES = ("inline", "toast")
+DEFAULT_ACTIVITY_NOTICE_STYLE = "inline"
+INLINE_CARD_DIRECTIVE = "switchyard-notice"
+_CARD_FALLBACK_ERRORS = frozenset({"consent_required"})
+
+
+def normalize_notice_style(value):
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in ACTIVITY_NOTICE_STYLES:
+            return cleaned
+    return DEFAULT_ACTIVITY_NOTICE_STYLE
+
+
+def _card_id(session_id, turn_id):
+    digest = hashlib.sha256(f"{session_id}\0{turn_id}".encode("utf-8")).hexdigest()[:24]
+    return f"sy-{digest}"
 
 
 def _observer(fn):
@@ -75,6 +93,7 @@ class _Turn:
     tombstones: int = 0
     reclaimed: int = 0
     muted: bool = False
+    card_queued: bool = False
 
     def line(self):
         # Hermes Desktop/Web splits notification.show on the first ` · ` into a bold
@@ -112,10 +131,51 @@ class _Turn:
         meta.append("/switchyard wow")
         return "Switchyard: " + " · ".join([primary, *meta])
 
+    def card_payload(self, session_id, turn_id):
+        # Inline transcript cards span the full chat column, so lead with the
+        # readable primary action (e.g. `Preloaded docker-management`) and keep
+        # timings/counts + `/switchyard wow` in structured directive attrs.
+        primary = ""
+        meta = []
+        if self.skills:
+            primary = "Preloaded " + ", ".join(self.skills)
+            if self.latency_ms is not None:
+                meta.append(f"{self.latency_ms} ms")
+        if self.calls:
+            noun = "tool result" if self.calls == 1 else "tool results"
+            if not primary:
+                primary = f"Trimmed {_size(self.projected_bytes)}"
+                meta.append(f"{self.calls} {noun}")
+            else:
+                meta.append(f"trimmed {_size(self.projected_bytes)} ({self.calls} {noun})")
+        if self.effort:
+            if not primary:
+                primary = f"Effort {self.effort}"
+            else:
+                meta.append(f"effort {self.effort}")
+        if self.tombstones:
+            noun = "tombstone" if self.tombstones == 1 else "tombstones"
+            if not primary:
+                primary = f"Compacted {_size(self.reclaimed)}"
+                meta.append(f"{self.tombstones} {noun}")
+            else:
+                meta.append(f"compacted {_size(self.reclaimed)} ({self.tombstones} {noun})")
+        if not primary:
+            return None
+        attrs = {"primary": primary, "hint": "/switchyard wow"}
+        if meta:
+            attrs["detail"] = " · ".join(meta)
+        return {
+            "id": _card_id(session_id, turn_id),
+            "text": self.line(),
+            "directive": {"name": INLINE_CARD_DIRECTIVE, "attrs": attrs},
+        }
+
 
 class ActivityNoticeTracker:
-    def __init__(self, ctx):
+    def __init__(self, ctx, *, style=DEFAULT_ACTIVITY_NOTICE_STYLE):
         self.ctx = ctx
+        self.style = normalize_notice_style(style)
         self.lock = threading.Lock()
         self.turns = OrderedDict()
         self.session_handles = OrderedDict()
@@ -123,6 +183,9 @@ class ActivityNoticeTracker:
         self.efforts = OrderedDict()
         self.running = False
         self.closed = False
+
+    def _uses_inline_cards(self):
+        return self.style == "inline" and callable(getattr(self.ctx, "post_card", None))
 
     def close(self):
         with self.lock:
@@ -189,6 +252,48 @@ class ActivityNoticeTracker:
             self._update(key, effort=effort)
 
     @_observer
+    def flush_turn(self, **scope):
+        """Deliver the turn's inline card at turn finalization (`post_llm_call`)."""
+        key = _local_key(scope)
+        with self.lock:
+            effort = self.efforts.pop(_turn_key(scope), None)
+        if not key:
+            return
+        if not self._uses_inline_cards():
+            if effort:
+                self._update(key, effort=effort)
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            return
+        with self.lock:
+            if self.closed:
+                return
+            turn = self.turns.get(key)
+            if turn is None and effort:
+                turn = self.turns[key] = _Turn()
+                if len(self.turns) > _LIMIT:
+                    evicted, _ = self.turns.popitem(last=False)
+                    self.pending.pop(evicted, None)
+            if turn is None or turn.muted or turn.card_queued:
+                return
+            self.turns.move_to_end(key)
+            if effort and turn.effort != effort:
+                turn.effort = effort
+            card = turn.card_payload(key[0], key[1])
+            if card is None:
+                return
+            turn.card_queued = True
+            updates = self.pending.setdefault(key, [])
+            updates.append(("card", contextvars.copy_context(), card))
+            if not self.running:
+                threading.Thread(target=self._drain, name="switchyard-notice", daemon=True).start()
+                self.running = True
+
+    @_observer
     def _compaction(self, scope, before, after, engine, tokens):
         # Hermes v1.0 supplies no turn ID to compress(). Never use engine-wide counters.
         key = _local_key(scope)
@@ -231,7 +336,8 @@ class ActivityNoticeTracker:
 
     def _update(self, key, *, skills=(), latency_ms=None, saved=0, tool=None,
                 effort=None, tombstones=0, reclaimed=0):
-        if not callable(getattr(self.ctx, "post_message", None)):
+        inline_cards = self._uses_inline_cards()
+        if not (inline_cards or callable(getattr(self.ctx, "post_message", None))):
             return
         try:
             asyncio.get_running_loop()
@@ -268,12 +374,14 @@ class ActivityNoticeTracker:
                 turn.effort = effort
             turn.tombstones += tombstones
             turn.reclaimed += reclaimed
+            if inline_cards:
+                return
             # post_message resolves the destination from the calling ContextVars.
             line = turn.line()
             if not line:
                 return
             updates = self.pending.setdefault(key, [])
-            latest = (contextvars.copy_context(), line)
+            latest = ("toast", contextvars.copy_context(), line)
             # Preserve the first post. Coalesce edits if the gateway is slow.
             if len(updates) == 2:
                 updates[-1] = latest
@@ -290,13 +398,16 @@ class ActivityNoticeTracker:
                     self.running = False
                     return
                 key, updates = self.pending.popitem(last=False)
-                context, line = updates.pop(0)
+                kind, context, payload = updates.pop(0)
                 if updates:
                     self.pending[key] = updates
                     self.pending.move_to_end(key, last=False)
                 turn = self.turns[key]
             try:
-                context.run(self._deliver, key[0], line)
+                if kind == "card":
+                    context.run(self._deliver_card, key[0], payload)
+                else:
+                    context.run(self._deliver_toast, key[0], payload)
             except Exception:  # Unavailable, refused and incompatible hosts stay silent.
                 with self.lock:
                     turn.muted = True
@@ -304,6 +415,31 @@ class ActivityNoticeTracker:
                         self.pending.pop(key, None)
             finally:
                 context = None
+                payload = None
+
+    def _check_local_delivery(self):
+        surface = getattr(self.ctx, "session_surface", None)
+        bound = surface() if callable(surface) else None
+        delegated = getattr(self.ctx, "in_delegated_child", None)
+        if (bound and bound.lower() not in _LOCAL) or (callable(delegated) and delegated()):
+            raise ValueError("nonlocal delivery")
+
+    def _deliver_card(self, session_id, card):
+        self._check_local_delivery()
+        post_card = getattr(self.ctx, "post_card", None)
+        if not callable(post_card):
+            if callable(getattr(self.ctx, "post_message", None)):
+                self._deliver_toast(session_id, card["text"])
+                return
+            raise ValueError("post_card unavailable")
+        result = post_card(card)
+        if isinstance(result, dict) and result.get("ok") is True:
+            return
+        error = result.get("error") if isinstance(result, dict) else None
+        if error in _CARD_FALLBACK_ERRORS and callable(getattr(self.ctx, "post_message", None)):
+            self._deliver_toast(session_id, card["text"])
+            return
+        raise ValueError(f"card refused: {error or 'unknown'}")
 
     def _post_fresh(self, session_id, line):
         handle = self.ctx.post_message(line)
@@ -321,12 +457,8 @@ class ActivityNoticeTracker:
                     # drops only Switchyard's cached handle reference; see docs/CONFIGURATION.md.
                     self.session_handles.popitem(last=False)
 
-    def _deliver(self, session_id, line):
-        surface = getattr(self.ctx, "session_surface", None)
-        bound = surface() if callable(surface) else None
-        delegated = getattr(self.ctx, "in_delegated_child", None)
-        if (bound and bound.lower() not in _LOCAL) or (callable(delegated) and delegated()):
-            raise ValueError("nonlocal delivery")
+    def _deliver_toast(self, session_id, line):
+        self._check_local_delivery()
         with self.lock:
             handle = self.session_handles.get(session_id)
             if handle is not None:
