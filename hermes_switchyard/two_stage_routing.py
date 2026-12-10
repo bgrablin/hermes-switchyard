@@ -762,11 +762,13 @@ def _rank_local_descriptions(
     """Score local candidate descriptions against *task* without crossing the wire.
 
     Only candidates whose local description adds text beyond the bare name are
-    scored; stage 1 already evaluated bare names. Ties preserve catalog order.
+    scored; stage 1 already evaluated bare names. Words are compared as
+    :func:`automatic._match_terms`, so a plural matches its singular. Ties
+    preserve catalog order.
     """
-    from .automatic import _tokens  # late import: automatic imports two_stage_routing
+    from .automatic import _match_terms  # late import: automatic imports two_stage_routing
 
-    task_tokens = _tokens(task)
+    task_tokens = _match_terms(task)
     if not task_tokens:
         return []
     scored: list[tuple[float, int, str]] = []
@@ -779,7 +781,7 @@ def _rank_local_descriptions(
         stripped = description.strip()
         if not stripped or stripped == name:
             continue
-        desc_tokens = _tokens(stripped)
+        desc_tokens = _match_terms(stripped)
         if not desc_tokens:
             continue
         overlap = task_tokens & desc_tokens
