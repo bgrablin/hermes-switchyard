@@ -656,7 +656,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0][0], "session-ctx-ok")
 
-    def test_desktop_plugin_passes_hermes_desktop_lint_and_guards_against_prose_spoofing(self):
+    def test_desktop_plugin_guards_against_prose_spoofing(self):
         plugin_js = Path(__file__).resolve().parent.parent / "desktop" / "plugin.js"
         self.assertTrue(plugin_js.is_file(), "desktop/plugin.js must exist")
         source = plugin_js.read_text(encoding="utf-8")
@@ -665,10 +665,16 @@ class ActivityNoticeTests(HermesHomeTestCase):
         # Anti-spoof guard: prose `::switchyard-notice{...}` carries non-empty `source`.
         self.assertRegex(source, r"source\.length\s*>\s*0[\s\S]{0,60}return\s+source")
         self.assertNotIn("dangerouslySetInnerHTML", source)
+
+    def test_desktop_plugin_passes_hermes_desktop_lint_when_hermes_available(self):
+        plugin_js = Path(__file__).resolve().parent.parent / "desktop" / "plugin.js"
+        source = plugin_js.read_text(encoding="utf-8")
         try:
             from hermes_cli.plugin_validate_desktop import desktop_review_findings, desktop_surface_findings
-        except ImportError:
-            return
+        except ModuleNotFoundError as exc:
+            if exc.name in {"hermes_cli", "hermes_cli.plugin_validate_desktop"}:
+                self.skipTest(f"Hermes Desktop lint unavailable: {exc}")
+            raise
         self.assertEqual(desktop_surface_findings(source), [])
         self.assertEqual(desktop_review_findings(source), [])
 
