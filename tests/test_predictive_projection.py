@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import stat
@@ -74,6 +75,63 @@ class AsyncDecisionServiceTests(unittest.TestCase):
             {k: stats[k] for k in ("submitted", "dropped_full", "ready_hits", "not_ready_misses", "errors")},
             {"submitted": 2, "dropped_full": 1, "ready_hits": 1, "not_ready_misses": 1, "errors": 1},
         )
+
+    def test_submit_propagates_contextvars_and_isolates_later_mutations(self):
+        secret_scope: contextvars.ContextVar[str | None] = contextvars.ContextVar("secret_scope", default=None)
+        service = AsyncDecisionService(max_workers=2, max_pending=4)
+        self.addCleanup(service.shutdown)
+        gate_a = threading.Event()
+        gate_b = threading.Event()
+        self.addCleanup(gate_a.set)
+        self.addCleanup(gate_b.set)
+
+        token_a = secret_scope.set("profile-a")
+        try:
+            self.assertTrue(service.submit("a", lambda: (gate_a.wait(5), secret_scope.get())[1]))
+        finally:
+            secret_scope.reset(token_a)
+
+        # Caller resets/mutates the ContextVar before worker A even runs; worker A must still see profile-a.
+        token_b = secret_scope.set("profile-b")
+        try:
+            self.assertTrue(service.submit("b", lambda: (gate_b.wait(5), secret_scope.get())[1]))
+        finally:
+            secret_scope.reset(token_b)
+
+        self.assertIsNone(secret_scope.get())
+        gate_a.set()
+        gate_b.set()
+        self.assertEqual(service._entries["a"][0].result(timeout=5), "profile-a")
+        self.assertEqual(service._entries["b"][0].result(timeout=5), "profile-b")
+        self.assertEqual(service.peek_ready_or_status("a"), ("ready", "profile-a", {}))
+        self.assertEqual(service.peek_ready_or_status("b"), ("ready", "profile-b", {}))
+
+    def test_peek_ready_or_status_distinguishes_absent_pending_ready_error_and_expired(self):
+        service = AsyncDecisionService(max_pending=4, ttl_seconds=60.0)
+        self.addCleanup(service.shutdown)
+        self.assertEqual(service.peek_ready_or_status("missing"), ("absent", None, None))
+
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.assertTrue(service.submit("work", lambda: (gate.wait(5), "ok")[1], metadata={"k": "v"}))
+        self.assertEqual(service.peek_ready_or_status("work"), ("pending", None, None))
+        gate.set()
+        service._entries["work"][0].result(timeout=5)
+        self.assertEqual(service.peek_ready_or_status("work"), ("ready", "ok", {"k": "v"}))
+
+        self.assertTrue(service.submit("boom", lambda: (_ for _ in ()).throw(RuntimeError("UnscopedSecretError"))))
+        service._entries["boom"][0].exception(timeout=5)
+        self.assertEqual(service.peek_ready_or_status("boom"), ("error", None, None))
+        self.assertEqual(service.peek_ready_or_status("boom"), ("absent", None, None))
+
+        short_ttl = AsyncDecisionService(max_pending=2, ttl_seconds=0.05)
+        self.addCleanup(short_ttl.shutdown)
+        self.assertTrue(short_ttl.submit("old", lambda: "stale"))
+        short_ttl._entries["old"][0].result(timeout=5)
+        with short_ttl._lock:
+            fut, at, meta = short_ttl._entries["old"]
+            short_ttl._entries["old"] = (fut, at - 1.0, meta)
+        self.assertEqual(short_ttl.peek_ready_or_status("old"), ("expired", None, None))
 
 
 class ToolEligibilityAndPolicyTests(unittest.TestCase):
@@ -886,6 +944,158 @@ class ProjectorTests(unittest.TestCase):
             cfg.write_text("context: [invalid: yaml\n", encoding="utf-8")
             self.assertIsNone(hermes_switchyard._active_host_context_engine())
             self.assertEqual(sorted(p.name for p in empty_home.iterdir()), ["config.yaml"])
+
+    def test_client_factory_error_increments_jev_errors_and_logs_miss_error_for_parallel_calls(self):
+        fail_state = {"fail": True}
+        secret_detail = "private-detail-do-not-log"
+
+        def flaky_factory():
+            if fail_state["fail"]:
+                raise RuntimeError(f"UnscopedSecretError: {secret_detail}")
+            return self.client
+
+        projector = pp.PredictiveProjector(flaky_factory, service=self.service, data_dir=lambda: self.tmp)
+        projector.capture_intent(user_message="List the top 5 release titles and URLs", **SCOPE)
+        projector.on_tool_start(tool_name="web_search", args={"query": "q1"}, turn_id="t1", tool_call_id="c1", **SCOPE)
+        projector.on_tool_start(tool_name="web_search", args={"query": "q2"}, turn_id="t1", tool_call_id="c2", **SCOPE)
+        self._settle()
+
+        payload = json.dumps({
+            "success": True,
+            "data": {
+                "web": [
+                    {"title": f"T{n}", "url": f"https://example.com/{n}", "description": "d" * 600}
+                    for n in range(10)
+                ]
+            },
+        })
+        with self.assertLogs(pp.logger, level="WARNING") as captured:
+            projector._last_error_warn_at = 0.0
+            projector._warn_worker_error(RuntimeError(secret_detail))
+        self.assertTrue(any("RuntimeError" in line for line in captured.output))
+        self.assertFalse(any(secret_detail in line for line in captured.output))
+
+        self.assertIsNone(
+            projector.transform_tool_result(
+                tool_name="web_search", args={"query": "q1"}, result=payload,
+                turn_id="t1", tool_call_id="c1", status="ok", **SCOPE,
+            )
+        )
+        self.assertIsNone(
+            projector.transform_tool_result(
+                tool_name="web_search", args={"query": "q2"}, result=payload,
+                turn_id="t1", tool_call_id="c2", status="ok", **SCOPE,
+            )
+        )
+        self.assertEqual(projector.status()["jev_errors"], 1)
+        self.assertEqual(projector.status()["misses"], 2)
+        records = pp.read_projection_history(data_dir=self.tmp)
+        self.assertEqual([r["outcome"] for r in records], ["miss_error", "miss_error"])
+
+        # Recovery on a subsequent turn once the factory succeeds again.
+        fail_state["fail"] = False
+        self.client.omit = ("snippets_and_content",)
+        projector.capture_intent(user_message="List the top 5 release titles and URLs", **SCOPE)
+        projector.on_tool_start(tool_name="web_search", args={"query": "q3"}, turn_id="t2", tool_call_id="c3", **SCOPE)
+        self._settle()
+        out = projector.transform_tool_result(
+            tool_name="web_search", args={"query": "q3"}, result=payload,
+            turn_id="t2", tool_call_id="c3", status="ok", **SCOPE,
+        )
+        self.assertIsNotNone(out)
+        self.assertEqual(pp.read_projection_history(data_dir=self.tmp)[-1]["outcome"], "projected")
+
+    def test_same_turn_web_search_prewarms_web_extract_in_one_jev_call(self):
+        self.client.omit = ("snippets_and_content", "page_chrome")
+        search_payload = json.dumps({
+            "success": True,
+            "data": {
+                "web": [
+                    {"title": f"T{n}", "url": f"https://example.com/{n}", "description": "s" * 600}
+                    for n in range(10)
+                ]
+            },
+        })
+        extract_chrome = (
+            "[Skip to content](https://example.com/releases#start-of-content)\n\n"
+            "You signed in with another tab or window. [Reload](https://example.com/releases) "
+            "to refresh your session.You signed out in another tab or window. [Reload](https://example.com/releases) "
+            "to refresh your session.You switched accounts on another tab or window. "
+            "[Reload](https://example.com/releases) to refresh your session.\n\n"
+            "{{ message }}\n\n"
+            "## Repository navigation\n\n"
+            "Open Releases and tags navigation\n\n"
+        )
+        extract_body = (
+            "# Releases\n\n"
+            "Release v1.0.0 adds structured projection and cache-locked compaction.\n\n"
+            "There was an error while loading. [Please reload this page](https://example.com/releases).\n\n"
+            + ("Release notes paragraph with verified details. " * 100)
+            + "\n\nThere was an error while loading. [Please reload this page](https://example.com/releases).\n\n"
+            + "You can\u2019t perform that action at this time.\n"
+            + "Copyright 2026 Example Corp. All rights reserved.\n"
+            + "Subscribe to our newsletter for weekly release summaries.\n\n"
+            + "──────── [TRUNCATED] ────────\n"
+            + "Full text saved to: cache/example.md\n"
+            + "─────────────────────────────"
+        )
+        extract_payload = json.dumps({
+            "results": [
+                {
+                    "url": "https://example.com/releases",
+                    "title": "Releases",
+                    "content": extract_chrome + extract_body,
+                    "error": None,
+                }
+            ]
+        })
+
+        self.projector.capture_intent(user_message="List top release URLs and summarize release highlights", **SCOPE)
+        self.projector.on_tool_start(
+            tool_name="web_search", args={"query": "releases"}, turn_id="t1", tool_call_id="s1", **SCOPE
+        )
+        self._settle()
+        search_out = self.projector.transform_tool_result(
+            tool_name="web_search", args={"query": "releases"}, result=search_payload,
+            turn_id="t1", tool_call_id="s1", status="ok", **SCOPE,
+        )
+        self.assertIsNotNone(search_out)
+
+        # Follow-up web_extract in the exact same turn hits the already-cached PREWARM policy with zero new Jev calls.
+        self.projector.on_tool_start(
+            tool_name="web_extract", args={"urls": ["https://example.com/releases"]},
+            turn_id="t1", tool_call_id="e1", **SCOPE,
+        )
+        extract_out = self.projector.transform_tool_result(
+            tool_name="web_extract", args={"urls": ["https://example.com/releases"]}, result=extract_payload,
+            turn_id="t1", tool_call_id="e1", status="ok", **SCOPE,
+        )
+        self.assertIsNotNone(extract_out)
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertEqual(self.client.calls[0][0]["schema_version"], pp.PREWARM)
+        parsed_extract = json.loads(extract_out)
+        self.assertEqual(parsed_extract[pp.ANNOTATION]["schema"], "web_extract_v1")
+        self.assertEqual(parsed_extract[pp.ANNOTATION]["omitted_groups"], ["page_chrome"])
+        self.assertGreaterEqual(parsed_extract[pp.ANNOTATION]["saved_bytes"], pp.MIN_SAVED_BYTES)
+        cleaned_content = parsed_extract["results"][0]["content"]
+        self.assertNotIn("Skip to content", cleaned_content)
+        self.assertNotIn("You signed in with another tab", cleaned_content)
+        self.assertNotIn("{{ message }}", cleaned_content)
+        self.assertNotIn("Repository navigation", cleaned_content)
+        self.assertNotIn("Please reload this page", cleaned_content)
+        self.assertNotIn("perform that action at this time", cleaned_content)
+        self.assertNotIn("All rights reserved", cleaned_content)
+        self.assertIn("# Releases", cleaned_content)
+        self.assertIn("Release v1.0.0 adds structured projection", cleaned_content)
+        self.assertIn("──────── [TRUNCATED] ────────", cleaned_content)
+        # Chrome-only page followed by a truncation notice must still collapse to empty so the guard keeps original text.
+        chrome_plus_trunc = (
+            "We use cookies to personalize content. Accept all cookies.\n\n"
+            "──────── [TRUNCATED] ────────\n"
+            "Full text saved to: cache/stub.md\n"
+            "─────────────────────────────"
+        )
+        self.assertEqual(pp._strip_page_chrome(chrome_plus_trunc), "")
 
 
 if __name__ == "__main__":

@@ -18,12 +18,14 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import secrets
 import stat
 import threading
+import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
@@ -59,6 +61,7 @@ PROJECTION_OUTCOMES = frozenset({
     "projected",
     "policy_retain",
     "miss_not_ready",
+    "miss_error",
     "skipped_long_prompt",
     "skipped_small",
     "skipped_preserve_request",
@@ -67,6 +70,8 @@ PROJECTION_OUTCOMES = frozenset({
     "repeat_bypass",
     "archive_failed",
 })
+logger = logging.getLogger(__name__)
+_WORKER_WARN_INTERVAL_SECONDS = 60.0
 _SAFE_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _PROJECTION_RECORD_FIELDS = frozenset({
     "schema",
@@ -159,14 +164,29 @@ _COOKIE_CHROME_PHRASES = (
     "accept all cookies", "reject all cookies", "manage cookie preferences",
     "cookie preferences", "we use cookies", "uses cookies to", "your privacy choices",
 )
+_SESSION_CHROME_PHRASES = (
+    "you signed in with another tab",
+    "you signed out in another tab",
+    "you switched accounts on another tab",
+    "you can't perform that action at this time",
+    "you can\u2019t perform that action at this time",
+    "there was an error while loading.",
+)
+_INLINE_SPA_ERROR_PHRASE = "there was an error while loading. [please reload this page]"
+_HERMES_TRUNCATED_HEADER = "──────── [TRUNCATED] ────────"
 _FOOTER_CHROME_PHRASES = (
     "all rights reserved", "subscribe to our newsletter", "sign up for our newsletter",
     "share this article", "share on twitter", "share on linkedin", "follow us on",
 )
+_NAV_CHROME_HEADINGS = frozenset({
+    "repository navigation", "navigation", "navigation menu", "site navigation",
+    "table of contents", "breadcrumb", "breadcrumbs",
+})
 _NAV_EXACT_CHROME = frozenset({
     "skip to main content", "skip to content", "back to top", "table of contents",
     "accept all", "reject all", "cookie settings", "privacy policy", "terms of service",
-    "terms of use", "log in", "sign in", "sign up",
+    "terms of use", "log in", "sign in", "sign up", "{{ message }}",
+    "repository navigation", "open releases and tags navigation",
 })
 _MUTATING_VERBS = frozenset({
     "create", "update", "delete", "remove", "write", "edit", "patch", "close", "merge", "post", "put",
@@ -477,16 +497,46 @@ def _is_standalone_image_line(stripped: str) -> bool:
     return False
 
 
-def _is_chrome_boilerplate_line(stripped: str, *, strip_images: bool = False) -> bool:
-    """Detect obvious standalone nav/cookie/footer chrome outside code fences in O(n)."""
-    if not stripped or stripped.startswith("#"):
+def _single_markdown_link_label(stripped: str) -> str | None:
+    """Return the label of a standalone ``[label](url)`` line (with optional list bullet), or None."""
+    if not stripped or len(stripped) > 200 or stripped.startswith("#"):
+        return None
+    body = stripped
+    if body.startswith(("- ", "* ", "+ ")):
+        body = body[2:].strip()
+    if not body.startswith("[") or not body.endswith(")"):
+        return None
+    close_bracket = body.find("](")
+    if close_bracket < 1 or body.find("](", close_bracket + 2) >= 0:
+        return None
+    return body[1:close_bracket].strip() or None
+
+
+def _is_nav_chrome_heading(stripped: str) -> bool:
+    """Return True only for explicit navigation-chrome headings (never content headings)."""
+    if not stripped.startswith("#"):
         return False
+    heading_text = " ".join(stripped.lstrip("#").strip().lower().split())
+    return heading_text in _NAV_CHROME_HEADINGS
+
+
+def _is_chrome_boilerplate_line(stripped: str, *, strip_images: bool = False) -> bool:
+    """Detect obvious standalone nav/cookie/session/footer chrome outside code fences in O(n)."""
+    if not stripped:
+        return False
+    if stripped.startswith("#"):
+        return _is_nav_chrome_heading(stripped)
     if strip_images and _is_standalone_image_line(stripped):
         return True
     low = " ".join(stripped.lower().split())
     if low in _NAV_EXACT_CHROME:
         return True
+    link_label = _single_markdown_link_label(stripped)
+    if link_label is not None and " ".join(link_label.lower().split()) in _NAV_EXACT_CHROME:
+        return True
     if len(low) <= 280 and any(phrase in low for phrase in _COOKIE_CHROME_PHRASES):
+        return True
+    if len(low) <= 600 and any(phrase in low for phrase in _SESSION_CHROME_PHRASES):
         return True
     if len(low) <= 180 and (
         low.startswith(("©", "copyright "))
@@ -547,7 +597,7 @@ def _strip_page_chrome(
             fenced[idx] = True
             scan_fence = marker
             continue
-        if first_heading_idx is None and stripped.startswith("#"):
+        if first_heading_idx is None and stripped.startswith("#") and not _is_nav_chrome_heading(stripped):
             first_heading_idx = idx
 
     # Header chrome zone: strictly before the first heading (capped at 30 lines), or when
@@ -572,10 +622,18 @@ def _strip_page_chrome(
                 break
         header_end = i
 
+    # Preserve a trailing Hermes web_extract truncation notice verbatim while still
+    # cleaning trailing page chrome immediately above it.
+    preserved_tail_start = len(lines)
+    for idx in range(max(header_end, len(lines) - 8), len(lines)):
+        if not fenced[idx] and lines[idx].strip() == _HERMES_TRUNCATED_HEADER:
+            preserved_tail_start = idx
+            break
+
     # Trailing footer chrome zone: only contiguous explicit footer/banner/pipe-nav lines at the
     # very end (never strip trailing markdown link lists, which may be article references/bibliographies).
     floor = first_heading_idx + 1 if first_heading_idx is not None else header_end
-    j = len(lines) - 1
+    j = preserved_tail_start - 1
     while j >= floor and not fenced[j]:
         stripped = lines[j].strip()
         if not stripped or _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
@@ -612,34 +670,43 @@ def _strip_page_chrome(
             if blank_run <= 1 and out:
                 out.append("")
             continue
+        if _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
+            _flush_nav()
+            continue
         if _is_pure_nav_link_line(stripped):
             nav_buffer.append(raw_line)
             continue
         _flush_nav()
-        if _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
-            continue
         blank_run = 0
         out.append(raw_line)
     _flush_nav()
 
-    # 2. Preserve article body verbatim (only collapse multi-blank runs outside code fences).
+    # 2. Preserve article body verbatim (only drop unambiguous SPA reload-widget stubs
+    # and collapse multi-blank runs outside code fences).
     for idx in range(header_end, footer_start):
         raw_line = lines[idx]
         if fenced[idx]:
             blank_run = 0
             out.append(raw_line)
             continue
-        if not raw_line.strip():
+        stripped = raw_line.strip()
+        if not stripped:
             blank_run += 1
             if blank_run <= 1 and out:
                 out.append("")
             continue
+        if len(stripped) <= 220 and _INLINE_SPA_ERROR_PHRASE in " ".join(stripped.lower().split()):
+            continue
         blank_run = 0
         out.append(raw_line)
 
-    # 3. Trailing footer chrome zone [footer_start, len(lines)) is omitted by construction.
+    # 3. Trailing footer chrome zone [footer_start, preserved_tail_start) is omitted;
+    # re-attach any trailing Hermes truncation notice verbatim.
     while out and not out[-1].strip():
         out.pop()
+    if out and preserved_tail_start < len(lines):
+        out.append("")
+        out.extend(lines[preserved_tail_start:])
     return "\n".join(out)
 
 
@@ -745,6 +812,11 @@ class PredictiveProjector:
         self._eligible_turns: OrderedDict[tuple[str, ...], int] = OrderedDict()
         # session_scope -> (turn, call hashes projected this turn, call hashes projected the turn before).
         self._projected: OrderedDict[tuple[str, ...], tuple[str, dict[str, None], dict[str, None]]] = OrderedDict()
+        # Failed decision keys so concurrent calls sharing one failed job all record miss_error.
+        self._failed_decisions: OrderedDict[tuple[tuple[str, ...], str, str], None] = OrderedDict()
+        self._decision_gen: OrderedDict[tuple[tuple[str, ...], str, str], int] = OrderedDict()
+        self._next_decision_gen = 0
+        self._last_error_warn_at = 0.0
         self._counts = dict.fromkeys((
             "eligible_calls", "hits", "misses", "saved_bytes", "jev_calls", "jev_errors", "archives_written",
             "skipped_long_prompt", "policy_retain", "skipped_small", "repeat_bypass",
@@ -859,15 +931,45 @@ class PredictiveProjector:
         except Exception:  # noqa: BLE001 -- pre-warming is only an optimization
             pass
 
+    def _record_failed_decision(self, key: tuple[tuple[str, ...], str, str], *, gen: int | None = None) -> None:
+        with self._lock:
+            if gen is not None and self._decision_gen.get(key) != gen:
+                return
+            self._failed_decisions[key] = None
+            self._failed_decisions.move_to_end(key)
+            while len(self._failed_decisions) > 128:
+                self._failed_decisions.popitem(last=False)
+
+    def _warn_worker_error(self, exc: BaseException) -> None:
+        now = time.monotonic()
+        should_warn = False
+        with self._lock:
+            if self._last_error_warn_at == 0.0 or now - self._last_error_warn_at >= _WORKER_WARN_INTERVAL_SECONDS:
+                self._last_error_warn_at = now
+                should_warn = True
+        if should_warn:
+            logger.warning(
+                "predictive field projection background decision failed (%s)",
+                type(exc).__name__,
+            )
+
     def _submit(self, scope: tuple[str, ...], intent: tuple[str, str], version: str) -> None:
         """Submit one Jev decision per (scope, intent, schema) unless one is pending or fresh."""
         key = (scope, intent[1], version)
         with self._lock:
             if self.service.active(key) or self.service.active((scope, intent[1], PREWARM)):
                 return
+            self._failed_decisions.pop(key, None)
+            self._next_decision_gen += 1
+            gen = self._next_decision_gen
+            self._decision_gen[key] = gen
+            self._decision_gen.move_to_end(key)
+            while len(self._decision_gen) > 256:
+                self._decision_gen.popitem(last=False)
             state = {"intent": intent[0], "schema_version": version, "field_groups": _field_groups(version)}
             self.service.submit(
-                key, functools.partial(self._decide, state, version),
+                key,
+                functools.partial(self._decide, state, version, decision_key=key, decision_gen=gen),
                 metadata={"schema": version, "intent_hash": intent[1]},
             )
 
@@ -907,26 +1009,40 @@ class PredictiveProjector:
                         self._calls.popitem(last=False)
                 self._counts["eligible_calls"] += 1
             if intent is not None:
-                self._submit(scope, intent, version)
+                # Warm all schemas in one Jev call so follow-up tools on the same turn
+                # (for example web_search followed by web_extract) hit at zero extra latency.
+                self._submit(scope, intent, PREWARM)
         except Exception:  # noqa: BLE001 -- an observer must never affect the tool
             pass
         return None
 
-    def _decide(self, state: dict[str, Any], version: str) -> list[str] | dict[str, list[str]]:
+    def _decide(
+        self,
+        state: dict[str, Any],
+        version: str,
+        *,
+        decision_key: tuple[tuple[str, ...], str, str] | None = None,
+        decision_gen: int | None = None,
+    ) -> list[str] | dict[str, list[str]]:
         if not self.enabled():
             return {} if version == PREWARM else []
-        client = self.client_factory()
+        client: Any = None
         try:
+            client = self.client_factory()
             if not self.enabled():
                 return {} if version == PREWARM else []
             self._count("jev_calls")
             with request_budget_scope(client, max_requests=1, deadline_seconds=self.deadline_seconds):
                 response = client.decide(state, QUESTIONS[version], public_or_sanitized_data_ack=True)
-        except Exception:
+        except Exception as exc:
             self._count("jev_errors")
+            if decision_key is not None:
+                self._record_failed_decision(decision_key, gen=decision_gen)
+            self._warn_worker_error(exc)
             raise
         finally:
-            client.close()
+            if client is not None:
+                client.close()
         answers = response.get("answers")
         if version != PREWARM:
             return parse_policy(answers, version, self.omit_threshold)
@@ -936,14 +1052,37 @@ class PredictiveProjector:
             for v in SCHEMAS
         }
 
+    def _policy_with_status(
+        self, scope: tuple[str, ...], intent_hash: str, version: str
+    ) -> tuple[list[str] | None, str]:
+        """Return ``(policy, status)`` where status is ``ready``, ``miss_error``, or ``miss_not_ready``."""
+        saw_error = False
+        for key, is_prewarm in (
+            ((scope, intent_hash, version), False),
+            ((scope, intent_hash, PREWARM), True),
+        ):
+            status, value, _ = self.service.peek_ready_or_status(key)
+            if status == "ready":
+                policy = value.get(version) if is_prewarm and isinstance(value, dict) else value
+                if isinstance(policy, list):
+                    return policy, "ready"
+            elif status == "error":
+                saw_error = True
+                self._record_failed_decision(key)
+        if saw_error:
+            return None, "miss_error"
+        with self._lock:
+            if (
+                (scope, intent_hash, version) in self._failed_decisions
+                or (scope, intent_hash, PREWARM) in self._failed_decisions
+            ):
+                return None, "miss_error"
+        return None, "miss_not_ready"
+
     def _policy(self, scope: tuple[str, ...], intent_hash: str, version: str) -> list[str] | None:
         """A finished memoized decision for this schema, without waiting or consuming it."""
-        ready = self.service.peek_ready((scope, intent_hash, version))
-        if ready is not None:
-            return ready[0] if isinstance(ready[0], list) else None
-        ready = self.service.peek_ready((scope, intent_hash, PREWARM))
-        policy = ready[0].get(version) if ready is not None and isinstance(ready[0], dict) else None
-        return policy if isinstance(policy, list) else None
+        policy, _ = self._policy_with_status(scope, intent_hash, version)
+        return policy
 
     def _seen(self, scope: tuple[str, ...], turn_key: str, call_hash: str, *, record: bool = False) -> bool:
         """Whether this exact call was projected this turn or the turn before; optionally record it."""
@@ -1071,11 +1210,11 @@ class PredictiveProjector:
                 raw_bytes=size, session_id=session_id, turn_id=turn_id,
             )
             return None
-        policy = self._policy(scope, intent_hash, version)
+        policy, policy_status = self._policy_with_status(scope, intent_hash, version)
         if policy is None:
             self._count("misses")
             self._record_event(
-                tool_name=tool_name, schema_version=version, outcome="miss_not_ready",
+                tool_name=tool_name, schema_version=version, outcome=policy_status,
                 raw_bytes=size, session_id=session_id, turn_id=turn_id,
             )
             return None

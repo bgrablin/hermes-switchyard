@@ -8,6 +8,8 @@ are daemon threads so in-flight network calls never stall interpreter exit.
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import queue
 import threading
 import time
@@ -94,7 +96,8 @@ class AsyncDecisionService:
             self._in_flight += 1
             self._counts["submitted"] += 1
             self._evict(now)
-            self._queue.put((future, fn))
+            ctx = contextvars.copy_context()
+            self._queue.put((future, functools.partial(ctx.run, fn)))
             return True
 
     def pop_ready(self, key: Hashable) -> tuple[Any, dict[str, Any]] | None:
@@ -125,22 +128,39 @@ class AsyncDecisionService:
                 return False
             return not future.done() or future.exception() is None
 
-    def peek_ready(self, key: Hashable) -> tuple[Any, dict[str, Any]] | None:
-        """Like :meth:`pop_ready`, but leaves a finished decision for later readers."""
+    def peek_ready_or_status(
+        self, key: Hashable
+    ) -> tuple[str, Any, dict[str, Any] | None]:
+        """Inspect ``key`` without waiting or consuming a ready decision.
+
+        Returns ``(status, value, metadata)`` where ``status`` is one of
+        ``"ready"``, ``"pending"``, ``"error"``, ``"expired"``, or ``"absent"``.
+        """
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
-                return None
+                return "absent", None, None
             future, at, metadata = entry
             if not future.done():
                 self._counts["not_ready_misses"] += 1
-                return None
-            if future.cancelled() or future.exception() is not None or time.monotonic() - at > self._ttl:
+                return "pending", None, None
+            if future.cancelled() or future.exception() is not None:
                 self._entries.pop(key)
                 self._counts["errors"] += 1
-                return None
+                return "error", None, None
+            if time.monotonic() - at > self._ttl:
+                self._entries.pop(key)
+                self._counts["errors"] += 1
+                return "expired", None, None
             self._counts["ready_hits"] += 1
-            return future.result(), metadata
+            return "ready", future.result(), metadata
+
+    def peek_ready(self, key: Hashable) -> tuple[Any, dict[str, Any]] | None:
+        """Like :meth:`pop_ready`, but leaves a finished decision for later readers."""
+        status, value, metadata = self.peek_ready_or_status(key)
+        if status == "ready" and metadata is not None:
+            return value, metadata
+        return None
 
     def stats(self) -> dict[str, int]:
         with self._lock:
