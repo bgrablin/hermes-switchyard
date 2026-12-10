@@ -60,9 +60,11 @@ representative at an online or offline event.
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported to the repository maintainer via GitHub Issues (for non-sensitive
-reports) or via the repository's private security advisory channel under the
-**Security** tab when confidentiality is needed. All complaints will be reviewed
-and investigated promptly and fairly.
+reports) or by contacting the maintainer directly via their GitHub profile
+([https://github.com/bgrablin](https://github.com/bgrablin)) when
+confidentiality is needed. Security vulnerabilities should continue to follow
+[SECURITY.md](SECURITY.md). All complaints will be reviewed and investigated
+promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the
 reporter of any incident.
@@ -110,7 +112,7 @@ Violating these terms may lead to a permanent ban.
 standards, including sustained inappropriate behavior, harassment of an
 individual, or aggression toward or disparagement of classes of individuals.
 
-**Consequence**: A permanent ban from any sort of public interaction within the
+**Consequence**: A permanent ban from any sort of interaction within the
 community.
 
 ## Attribution

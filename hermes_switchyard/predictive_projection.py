@@ -184,7 +184,7 @@ _FOOTER_CHROME_PHRASES = (
 )
 _NAV_CHROME_HEADINGS = frozenset({
     "repository navigation", "navigation", "navigation menu", "site navigation",
-    "table of contents", "breadcrumb", "breadcrumbs", "collapse file tree",
+    "table of contents", "breadcrumb", "breadcrumbs",
 })
 _NAV_EXACT_CHROME = frozenset({
     "skip to main content", "skip to content", "back to top", "table of contents",
@@ -536,12 +536,16 @@ def _is_session_chrome_banner(stripped: str, low: str) -> bool:
     return False
 
 
-def _is_nav_chrome_heading(stripped: str) -> bool:
+def _is_nav_chrome_heading(stripped: str, *, include_header_controls: bool = False) -> bool:
     """Return True only for explicit navigation-chrome headings (never content headings)."""
     if not stripped.startswith("#"):
         return False
+    hashes = len(stripped) - len(stripped.lstrip("#"))
     heading_text = " ".join(stripped.lstrip("#").strip().lower().split())
-    return heading_text in _NAV_CHROME_HEADINGS
+    if heading_text in _NAV_CHROME_HEADINGS:
+        return True
+    # Sub-headings like `## Collapse file tree` are GitHub UI controls; level-1 `# ...` stays an article title.
+    return include_header_controls and hashes >= 2 and heading_text in _HEADER_ONLY_CHROME
 
 
 def _is_inline_spa_error_widget(stripped: str) -> bool:
@@ -569,7 +573,7 @@ def _is_chrome_boilerplate_line(
     if not stripped:
         return False
     if stripped.startswith("#"):
-        return _is_nav_chrome_heading(stripped)
+        return _is_nav_chrome_heading(stripped, include_header_controls=include_header_controls)
     if strip_images and _is_standalone_image_line(stripped):
         return True
     low = " ".join(stripped.lower().split())
@@ -643,7 +647,11 @@ def _strip_page_chrome(
             fenced[idx] = True
             scan_fence = marker
             continue
-        if first_heading_idx is None and stripped.startswith("#") and not _is_nav_chrome_heading(stripped):
+        if (
+            first_heading_idx is None
+            and stripped.startswith("#")
+            and not _is_nav_chrome_heading(stripped, include_header_controls=True)
+        ):
             first_heading_idx = idx
 
     # Header chrome zone: strictly before the first heading (capped at 30 lines), or when

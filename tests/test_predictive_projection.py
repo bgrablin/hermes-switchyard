@@ -1307,6 +1307,11 @@ class ProjectorTests(unittest.TestCase):
             "Copy path"
         )
         self.assertEqual(pp._strip_page_chrome(article_ending_with_copy_path), article_ending_with_copy_path)
+        article_titled_collapse = (
+            "# Collapse file tree\n\n"
+            "Use the sidebar shortcut to toggle the file tree."
+        )
+        self.assertEqual(pp._strip_page_chrome(article_titled_collapse), article_titled_collapse)
 
 
 if __name__ == "__main__":
