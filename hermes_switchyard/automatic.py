@@ -125,8 +125,8 @@ SHORTLIST_POLICY_FULL_FAN_OUT = "full_partition_fan_out"
 # Re-export for callers; kept below the typical Hermes ~30s callback budget.
 DEFAULT_AUTOMATIC_DEADLINE_SECONDS = DEFAULT_AUTOMATIC_ROUTING_DEADLINE_SECONDS
 
-# Catalog token-feature cache keyed by catalog hash (names + descriptions).
-_CATALOG_FEATURE_CACHE: OrderedDict[str, tuple[frozenset[str], ...]] = OrderedDict()
+# Catalog match terms and IDF weights, keyed by names and descriptions.
+_CATALOG_FEATURE_CACHE: OrderedDict[str, tuple[tuple[frozenset[str], ...], dict[str, float]]] = OrderedDict()
 _CATALOG_FEATURE_LOCK = threading.Lock()
 
 # In-process skill registry discovery cache. skills_list() is fail-open and can
@@ -738,17 +738,38 @@ def _catalog_identity(candidates: tuple[dict[str, str], ...]) -> str:
 
 
 def _cached_candidate_tokens(candidates: tuple[dict[str, str], ...]) -> tuple[frozenset[str], ...]:
-    """Cache catalog match terms (:func:`_match_terms`) by catalog hash."""
+    """Return cached catalog match terms (:func:`_match_terms`)."""
+    candidate_tokens, _ = _cached_catalog_features(candidates)
+    return candidate_tokens
+
+
+def _cached_catalog_features(
+    candidates: tuple[dict[str, str], ...],
+) -> tuple[tuple[frozenset[str], ...], dict[str, float]]:
     key = _catalog_identity(candidates)
     with _CATALOG_FEATURE_LOCK:
         hit = _CATALOG_FEATURE_CACHE.get(key)
         if hit is not None:
             _CATALOG_FEATURE_CACHE.move_to_end(key)
             return hit
-    features = tuple(
+    candidate_tokens = tuple(
         _match_terms(f"{candidate['name']} {candidate['description']}")
         for candidate in candidates
     )
+    weights: dict[str, float] = {}
+    if len(candidates) > 3:
+        document_frequency: dict[str, int] = {}
+        for tokens in candidate_tokens:
+            for token in tokens:
+                document_frequency[token] = document_frequency.get(token, 0) + 1
+        if document_frequency:
+            raw_idf = {
+                token: 1.0 + math.log((len(candidates) + 1) / (frequency + 1))
+                for token, frequency in document_frequency.items()
+            }
+            mean_idf = math.fsum(raw_idf.values()) / len(raw_idf)
+            weights = {token: idf / mean_idf for token, idf in raw_idf.items()}
+    features = candidate_tokens, weights
     with _CATALOG_FEATURE_LOCK:
         _CATALOG_FEATURE_CACHE[key] = features
         _CATALOG_FEATURE_CACHE.move_to_end(key)
@@ -759,15 +780,18 @@ def _cached_candidate_tokens(candidates: tuple[dict[str, str], ...]) -> tuple[fr
 
 def _rank_candidates(task: str, candidates: tuple[dict[str, str], ...]) -> list[tuple[float, int, dict[str, str]]]:
     task_tokens = _match_terms(task)
-    candidate_token_sets = _cached_candidate_tokens(candidates)
+    candidate_token_sets, weights = _cached_catalog_features(candidates)
+    # Out-of-catalog prompt terms and small catalogs use unit weights.
+    task_weight = math.fsum(weights.get(token, 1.0) for token in task_tokens)
     ranked: list[tuple[float, int, dict[str, str]]] = []
     for position, (candidate, candidate_tokens) in enumerate(zip(candidates, candidate_token_sets)):
         overlap = task_tokens & candidate_tokens
-        if not task_tokens or not candidate_tokens:
-            score = 0.0
-        else:
-            task_coverage = len(overlap) / len(task_tokens)
-            candidate_coverage = len(overlap) / len(candidate_tokens)
+        score = 0.0
+        if overlap:
+            overlap_weight = math.fsum(weights.get(token, 1.0) for token in overlap)
+            candidate_weight = math.fsum(weights.get(token, 1.0) for token in candidate_tokens)
+            task_coverage = overlap_weight / task_weight
+            candidate_coverage = overlap_weight / candidate_weight
             score = round((task_coverage * 0.6) + (candidate_coverage * 0.4), 6)
         ranked.append((score, position, candidate))
     ranked.sort(key=lambda item: (-item[0], item[1]))
