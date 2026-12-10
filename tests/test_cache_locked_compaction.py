@@ -1307,6 +1307,44 @@ class CompactionHistoryEngineTests(unittest.TestCase):
         self.assertEqual(records[0]["jev_errors"], 1)
         self.assertEqual(records[0]["session_id"], "fixture-bad-answer")
 
+    def test_close_drains_queued_history_writes_before_shutdown(self):
+        started = threading.Event()
+        release = threading.Event()
+        real_append = clc.append_compaction_record
+
+        def delayed_append(record, **kwargs):
+            started.set()
+            release.wait(timeout=2.0)
+            return real_append(record, **kwargs)
+
+        engine = clc.CacheLockedContextEngine(
+            StubClient,
+            service=InlineService(),
+            clock=self.clock,
+            history_path=self.path,
+        )
+        engine.context_length, engine.threshold_tokens = 100_000, 75_000
+        engine.on_session_start("fixture-drain")
+        engine.update_from_response({"prompt_tokens": 80_000, "cache_read_tokens": 70_000})
+
+        with mock.patch.object(clc, "append_compaction_record", side_effect=delayed_append):
+            self.assertFalse(engine.should_compress(80_000))
+            self.assertTrue(started.wait(timeout=1.0))
+            # Queue a second event behind the in-flight first write so it stays queued until release.
+            self.assertFalse(engine.should_compress(81_000))
+            timer = threading.Timer(0.05, release.set)
+            timer.start()
+            try:
+                engine.close()
+            finally:
+                timer.cancel()
+
+        records = self.history()
+        self.assertEqual([(r["event"], r["session_id"]) for r in records], [
+            ("warm_deferral", "fixture-drain"),
+            ("warm_deferral", "fixture-drain"),
+        ])
+
 
 _WRITER_SCRIPT = """
 import json

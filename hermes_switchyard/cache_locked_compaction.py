@@ -444,7 +444,10 @@ class _SharedScorer:
             max_workers=1, max_pending=32, ttl_seconds=60.0
         )
         self.lock = threading.Lock()
+        self._history_cond = threading.Condition(self.lock)
         self._history_seq = 0
+        self._history_pending = 0
+        self._history_closing = False
         # block_id -> (kind, retention), or None for a block that must stay local.
         self.scores: OrderedDict[str, tuple[str, int] | None] = OrderedDict()
         self.in_flight: set[str] = set()
@@ -476,10 +479,31 @@ class _SharedScorer:
         """Queue one history write off the live turn path; drops silently if busy."""
         try:
             record = build_compaction_record(event, session_id=session_id, **counts)
-            with self.lock:
+            with self._history_cond:
+                if self._history_closing:
+                    return
                 self._history_seq += 1
                 seq = self._history_seq
-            self.history_service.submit(("compaction_history", seq), functools.partial(self._write_record, record))
+                self._history_pending += 1
+
+            def _run() -> None:
+                try:
+                    self._write_record(record)
+                finally:
+                    with self._history_cond:
+                        self._history_pending = max(0, self._history_pending - 1)
+                        if self._history_pending == 0:
+                            self._history_cond.notify_all()
+
+            submitted = False
+            try:
+                submitted = self.history_service.submit(("compaction_history", seq), _run)
+            finally:
+                if not submitted:
+                    with self._history_cond:
+                        self._history_pending = max(0, self._history_pending - 1)
+                        if self._history_pending == 0:
+                            self._history_cond.notify_all()
         except Exception:  # noqa: BLE001
             pass
 
@@ -568,8 +592,16 @@ class _SharedScorer:
             if event is not None:  # after release: a slow history write never holds blocks in flight
                 self.record(event[0], session_id=session_id, **event[1])
 
-    def close(self) -> None:
+    def close(self, *, drain_timeout: float = 1.5) -> None:
         self.service.shutdown()
+        deadline = time.monotonic() + max(0.0, float(drain_timeout))
+        with self._history_cond:
+            self._history_closing = True
+            while self._history_pending > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._history_cond.wait(timeout=remaining)
         self.history_service.shutdown()
 
 

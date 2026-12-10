@@ -692,7 +692,11 @@ class ValidationReasonWarningTests(unittest.TestCase):
         self.assertIsNone(client_module._JevValidationError("x", reason="free text").reason)
 
     def test_automatic_routing_deferred_warning_propagates_validation_reason(self):
+        from hermes_switchyard import egress_redaction
         from hermes_switchyard.automatic import AutomaticSkillRecommender
+
+        egress_redaction._reset_for_tests(lambda text: text, loaded=True)
+        self.addCleanup(egress_redaction._reset_for_tests)
 
         def bad_transport(_payload):
             return {
