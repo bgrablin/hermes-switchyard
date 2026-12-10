@@ -117,7 +117,7 @@ class StubClient:
 
 
 def make_engine(client=None, *, enabled=lambda: True, service=None, clock=None, ttl=300.0, send_excerpts=False,
-                history_path=None):
+                history_path=None, history_service=None):
     clients: list[StubClient] = []
 
     def factory():
@@ -128,6 +128,7 @@ def make_engine(client=None, *, enabled=lambda: True, service=None, clock=None, 
     engine = clc.CacheLockedContextEngine(
         factory, enabled=enabled, service=service or InlineService(), clock=clock or Clock(), cache_ttl_seconds=ttl,
         send_excerpts=send_excerpts, history_path=history_path or scratch_history(),
+        history_service=history_service or InlineService(),
     )
     engine.context_length = 100_000
     engine.threshold_tokens = 75_000
@@ -1261,6 +1262,36 @@ class CompactionHistoryEngineTests(unittest.TestCase):
         self.assertFalse(clone.should_compress(80_000))
         self.assertIsNone(self.history()[-1]["session_id"])
 
+    def test_should_compress_history_write_is_nonblocking_under_lock_contention(self):
+        from hermes_switchyard import receipt_history
+
+        # Use the real default background history_service (not InlineService).
+        engine = clc.CacheLockedContextEngine(
+            StubClient,
+            service=InlineService(),
+            clock=self.clock,
+            history_path=self.path,
+        )
+        self.addCleanup(engine.close)
+        engine.context_length, engine.threshold_tokens = 100_000, 75_000
+        engine.on_session_start("fixture-async")
+        engine.update_from_response({"prompt_tokens": 80_000, "cache_read_tokens": 70_000})
+
+        lock_path = self.path.parent / clc.COMPACTION_HISTORY_LOCK
+        with receipt_history._HistoryLock(lock_path) as locked:
+            self.assertTrue(locked)
+            started = time.monotonic()
+            self.assertFalse(engine.should_compress(80_000))
+            elapsed = time.monotonic() - started
+            # Must return immediately instead of waiting on the 1-second _HistoryLock timeout.
+            self.assertLess(elapsed, 0.25)
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not self.history():
+            time.sleep(0.01)
+        records = self.history()
+        self.assertEqual([(r["event"], r["session_id"]) for r in records], [("warm_deferral", "fixture-async")])
+
 
 _WRITER_SCRIPT = """
 import json
@@ -1288,7 +1319,7 @@ class Client:
         pass
 
 
-engine = clc.CacheLockedContextEngine(Client, service=Service())
+engine = clc.CacheLockedContextEngine(Client, service=Service(), history_service=Service())
 engine.context_length, engine.threshold_tokens = 100_000, 75_000
 engine.on_session_start("fixture-session")
 call = {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}

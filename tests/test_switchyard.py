@@ -691,6 +691,38 @@ class ValidationReasonWarningTests(unittest.TestCase):
         self.assertIsNone(client_module.hosted_error_reason(None))
         self.assertIsNone(client_module._JevValidationError("x", reason="free text").reason)
 
+    def test_automatic_routing_deferred_warning_propagates_validation_reason(self):
+        from hermes_switchyard.automatic import AutomaticSkillRecommender
+
+        def bad_transport(_payload):
+            return {
+                "model": "typesafe/jev-1.13",
+                "answers": {
+                    "skill": {
+                        "choice": "docker-management",
+                        "probabilities": {"docker-management": 1.0},
+                        "confidence": 1.0,
+                        "extra": "PROVIDER_PRIVATE_MARKER",
+                    },
+                    "needs_skill": {"noul": 0.9},
+                },
+            }
+
+        recommender = AutomaticSkillRecommender(
+            configured_candidates=[{"name": "docker-management", "description": "Docker Compose operations"}],
+            routing_mode="hosted_sanitized",
+            hosted_mode="always",
+            client_factory=lambda: DecisionClient(api_key="test-key", transport=bad_transport),
+        )
+        with self.assertLogs(client_module.logger, level="WARNING") as logs:
+            result = recommender.recommend("Inspect Docker Compose container restarts")
+        self.assertEqual(result["hosted_error_detail"], "validation_failure")
+        self.assertTrue(
+            any("(validation_failure:choice_unexpected_fields)" in line for line in logs.output),
+            logs.output,
+        )
+        self.assertNotIn("PROVIDER_PRIVATE_MARKER", "\n".join(logs.output))
+
 
 class ClientTests(unittest.TestCase):
     def test_score_answers_are_supported_and_validated(self):

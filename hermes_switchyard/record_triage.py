@@ -231,11 +231,23 @@ def _parse_answers(
     confidence = _unit(choice_answer.get("confidence"), "confidence")
     if parsed[choice] < max(parsed.values()) - 1e-6:
         raise ValueError("disposition is not the winning choice")
+    raw_score = score_answer.get("score")
+    if (
+        type(raw_score) not in (int, float)
+        or not math.isfinite(float(raw_score))
+        or not (0.0 <= float(raw_score) <= len(SEVERITY_LEVELS) - 1)
+    ):
+        raise ValueError("severity score")
     expected_keys = {str(index) for index in range(len(SEVERITY_LEVELS))}
-    severity_parsed = _bounded_distribution(score_answer.get("probabilities"), expected_keys, "severity")
-    winner = max(expected_keys, key=lambda key: (severity_parsed[key], -int(key)))
-    severity_probability = severity_parsed[winner]
-    level = SEVERITY_LEVELS[int(winner)]
+    raw_severity_probs = score_answer.get("probabilities")
+    if raw_severity_probs is None:
+        severity_probability: float | None = None
+        level: str | None = None
+    else:
+        severity_parsed = _bounded_distribution(raw_severity_probs, expected_keys, "severity")
+        winner = max(expected_keys, key=lambda key: (severity_parsed[key], -int(key)))
+        severity_probability = severity_parsed[winner]
+        level = SEVERITY_LEVELS[int(winner)]
     if parsed[choice] < disposition_threshold or confidence < disposition_threshold:
         return _decision(
             "abstained", source="jev", disposition=choice, confidence=confidence,
@@ -247,7 +259,11 @@ def _parse_answers(
     }
     if choice == "qualified":
         fields["severity_probability"] = severity_probability
-        fields["severity"] = level if severity_probability >= severity_threshold else None
+        fields["severity"] = (
+            level
+            if level is not None and severity_probability is not None and severity_probability >= severity_threshold
+            else None
+        )
     return _decision("accepted", **fields)
 
 

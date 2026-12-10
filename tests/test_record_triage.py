@@ -205,6 +205,40 @@ class SuccessTests(TriageCase):
         self.assertEqual(action["priority"], "unrated")
         self.assertTrue(verify_artifact(self.out, [_record("rec-001")])["verified"])
 
+    def test_score_only_severity_answer_keeps_valid_disposition_unrated(self):
+        def transport(payload):
+            answers = {}
+            for name, question in payload["questions"].items():
+                if name.startswith("disposition__"):
+                    answers[name] = _choice_answer(question["criteria"], "qualified", 0.95)
+                else:
+                    answers[name] = {"score": 2.0}
+            return {"model": MODEL, "answers": answers, "usage": {"prompt_tokens": 10, "completion_tokens": 2}}
+
+        client = DecisionClient(api_key="test-key", transport=transport)
+        result = run_record_triage([_record("rec-001")], client=client, out_dir=self.out)
+        item = result["records"][0]
+        self.assertEqual(item["decision"]["status"], "accepted")
+        self.assertEqual(item["decision"]["disposition"], "qualified")
+        self.assertIsNone(item["decision"]["severity"])
+        self.assertIsNone(item["decision"]["severity_probability"])
+        self.assertEqual(item["consumer"]["action"], "queue_qualified")
+        action = json.loads((self.out / "actions" / "rec-001.json").read_text(encoding="utf-8"))
+        self.assertEqual(action["priority"], "unrated")
+        self.assertTrue(verify_artifact(self.out, [_record("rec-001")])["verified"])
+
+        # A malformed score answer bypassing client validation still fails closed.
+        with self.assertRaises(ValueError):
+            record_triage._parse_answers(
+                "rec-001",
+                {
+                    "disposition__rec-001": _choice_answer(record_triage.DISPOSITIONS, "qualified", 0.95),
+                    "severity__rec-001": {},
+                },
+                0.80,
+                0.80,
+            )
+
 
 class AbstentionTests(TriageCase):
     def test_low_confidence_disposition_abstains_and_takes_no_action(self):

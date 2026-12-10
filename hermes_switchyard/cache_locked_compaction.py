@@ -431,14 +431,20 @@ class _SharedScorer:
 
     def __init__(self, client_factory: Callable[[], Any], enabled: Callable[[], bool],
                  service: AsyncDecisionService | None, clock: Callable[[], float],
-                 history_path: Path | str | None = None) -> None:
+                 history_path: Path | str | None = None,
+                 history_service: AsyncDecisionService | None = None) -> None:
         self.client_factory = client_factory
         self.enabled = enabled
         self.clock = clock
         # None resolves compaction_history_path() at each write, so the active profile is followed.
         self.history_path = Path(history_path) if history_path is not None else None
         self.service = service or AsyncDecisionService(max_workers=1, max_pending=4, ttl_seconds=3600.0)
+        # Dedicated nonblocking writer so history locks/fsync never stall live hooks or compete with Jev batches.
+        self.history_service = history_service or AsyncDecisionService(
+            max_workers=1, max_pending=32, ttl_seconds=60.0
+        )
         self.lock = threading.Lock()
+        self._history_seq = 0
         # block_id -> (kind, retention), or None for a block that must stay local.
         self.scores: OrderedDict[str, tuple[str, int] | None] = OrderedDict()
         self.in_flight: set[str] = set()
@@ -451,12 +457,29 @@ class _SharedScorer:
         with self.lock:
             self.counts[key] += amount
 
-    def record(self, event: str, *, session_id: str | None = None, **counts: int) -> None:
-        """Append one closed-set event to the local history; telemetry never affects compaction."""
+    def _write_record(self, record: Mapping[str, Any]) -> None:
         try:
             path = self.history_path if self.history_path is not None else compaction_history_path()
             if path is not None:
-                append_compaction_record(build_compaction_record(event, session_id=session_id, **counts), path=path)
+                append_compaction_record(record, path=path)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def record(self, event: str, *, session_id: str | None = None, **counts: int) -> None:
+        """Append one closed-set event to the local history; telemetry never affects compaction."""
+        try:
+            self._write_record(build_compaction_record(event, session_id=session_id, **counts))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def record_async(self, event: str, *, session_id: str | None = None, **counts: int) -> None:
+        """Queue one history write off the live turn path; drops silently if busy."""
+        try:
+            record = build_compaction_record(event, session_id=session_id, **counts)
+            with self.lock:
+                self._history_seq += 1
+                seq = self._history_seq
+            self.history_service.submit(("compaction_history", seq), functools.partial(self._write_record, record))
         except Exception:  # noqa: BLE001
             pass
 
@@ -536,6 +559,7 @@ class _SharedScorer:
 
     def close(self) -> None:
         self.service.shutdown()
+        self.history_service.shutdown()
 
 
 class CacheLockedContextEngine(_ContextEngineBase):
@@ -556,12 +580,15 @@ class CacheLockedContextEngine(_ContextEngineBase):
         cold_proactive_ratio: float = COLD_PROACTIVE_RATIO,
         send_excerpts: bool = False,
         history_path: Path | str | None = None,
+        history_service: AsyncDecisionService | None = None,
         _shared: _SharedScorer | None = None,
     ) -> None:
         if _shared is None:
             if client_factory is None:
                 raise ValueError("client_factory is required")
-            _shared = _SharedScorer(client_factory, enabled, service, clock, history_path)
+            _shared = _SharedScorer(
+                client_factory, enabled, service, clock, history_path, history_service=history_service
+            )
         if _INHERITS_COMPRESSOR:
             # Model and window arrive later through update_model(); quiet keeps construction silent.
             super().__init__(model="", threshold_percent=0.75, protect_first_n=3, protect_last_n=6,
@@ -751,7 +778,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
         return self.should_compress_info(prompt_tokens)[0]
 
     def _record(self, event: str, **counts: int) -> None:
-        self._shared.record(event, session_id=self._history_session_id, **counts)
+        self._shared.record_async(event, session_id=self._history_session_id, **counts)
 
     def update_model(self, model: str, context_length: int, base_url: str = "", api_key: str = "",
                      provider: str = "", api_mode: str = "", **kwargs: Any) -> None:
