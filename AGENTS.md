@@ -39,11 +39,14 @@ receipts.
   Plugin runtime code uses Python stdlib and Hermes host surfaces only. Do not add
   `pyproject.toml`, `requirements.txt`, or `python_dependencies` unless Brian asks.
 - **Local state & privacy boundaries:**
-  Keep all runtime state outside the plugin source checkout (under Hermes plugin
-  data dirs with `0700` dirs, `0600` files / Windows private DACLs, atomic
-  `O_NOFOLLOW` writes, symlink/hardlink rejection, and closed-set JSONL schemas
-  with zero prompt or tool-result content). Note that `plugin_data_dir()` creates
-  the directory on every call, so read-only checks must avoid triggering creation
+  Keep all runtime state outside the plugin source checkout. Store persistent
+  state (receipts, JSONL histories, skill facet caches, and `projected-artifacts/`)
+  under Hermes plugin data dirs (`0700` dirs, `0600` files / Windows private
+  DACLs, atomic `O_NOFOLLOW` writes, symlink/hardlink rejection, and closed-set
+  JSONL schemas with zero prompt or tool-result content); ephemeral browser
+  profiles and speculative-verification snapshots use private temporary
+  directories outside the checkout. Note that `plugin_data_dir()` creates the
+  directory on every call, so read-only checks must avoid triggering creation
   when the directory does not exist.
 - **Desktop renderer boundary (`desktop/plugin.js`):**
   Import only `@hermes/plugin-sdk` and `react/jsx-runtime`, remove any injected
@@ -103,7 +106,9 @@ unless Brian asks. When preparing a catalog PR:
   `requires_env`), `requires_hermes`, and `version` aligned with `plugin.yaml`;
   pin `sha`, `docs_url`, `image`, and `screenshots` to the exact signed release
   commit SHA; never commit binaries, `.pyc`/`.pyo`, or archives; run
-  `hermes plugins validate --json` and `scripts/validate_plugin_catalog.py`.
+  `hermes plugins validate --json` against this checkout and
+  `scripts/validate_plugin_catalog.py` inside the upstream
+  `NousResearch/hermes-agent` checkout.
   Display-only catalog keys (`description`, `title`, `docs_url`, `image`,
   `screenshots`, `readme`, `known_issues`) can be updated via a catalog-only PR
   without cutting a new Switchyard release.
@@ -111,12 +116,14 @@ unless Brian asks. When preparing a catalog PR:
 ## CI, workflows, and Dependabot
 
 - **Immutable and consistent Action pins (`tests/test_ci_contracts.py`):**
-  Pin every remote `uses:` in `.github/workflows/*.{yml,yaml}` to a full 40-char
-  commit SHA (plus `# vX.Y.Z` version comment on `astral-sh/setup-uv`), and keep
-  every shared action on one identical SHA across all workflows. **Never hardcode
-  specific GitHub Action commit SHAs inside tests** — enforce immutability and
-  cross-workflow consistency dynamically so Dependabot updates pass CI without
-  manual test commits.
+  Pin every remote GitHub Action or reusable-workflow `uses:` in
+  `.github/workflows/*.{yml,yaml}` to a full 40-char commit SHA (plus `# vX.Y.Z`
+  version comment on `astral-sh/setup-uv`), and pin any `docker://` action to a
+  full 64-char `sha256:` image digest (local `./` references are allowed). Keep
+  every shared remote action or image on one identical pin across all workflows.
+  **Never hardcode specific GitHub Action commit SHAs inside tests** — enforce
+  immutability and cross-workflow consistency dynamically so Dependabot updates
+  pass CI without manual test commits.
 - **Least-privilege workflows (`docs/CI.md`):**
   Keep workflows at `contents: read` with no `pull_request_target` write path and
   no secrets exposed to PR runs.
