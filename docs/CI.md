@@ -139,9 +139,14 @@ fixtures exercise mutable tags, branches, abbreviated SHAs, reusable workflows,
 and Docker tags, plus accepted immutable and local references. The contract
 runs offline inside the existing test suite: no extra runner job, API request,
 dependency installation, scheduled scan, model call, or permission is added.
-Workflow lint still validates syntax and embedded shell; the existing exact
-`setup-uv` version contract still checks consistency across jobs. Dependabot
-continues to propose GitHub Actions updates weekly, with at most five open PRs.
+Workflow lint still validates syntax and embedded shell; the workflow
+pin-consistency contracts verify that every shared action stays on one
+consistent full-SHA pin across jobs (including `setup-uv`'s version label)
+without hardcoding specific commit SHAs in tests, so uniform Dependabot updates
+pass required checks without manual test edits. Dependabot proposes GitHub Actions version updates weekly after a 7-day
+cooldown (security updates bypass cooldown), grouping routine minor and patch
+updates while keeping major updates separate. The five-PR cap applies to
+version updates; GitHub manages up to 10 open security-update PRs separately.
 
 A pin prevents a referenced tag or branch from moving underneath CI. It does
 not prove that the selected commit is trustworthy or vulnerability-free, inspect
