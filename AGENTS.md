@@ -37,7 +37,7 @@ receipts.
   workers never retain credential scopes.
 - **Zero third-party Python dependencies:**
   Plugin runtime code uses Python stdlib and Hermes host surfaces only. Do not add
-  `pyproject.toml`, `requirements.txt`, or `python_dependencies` unless Brian asks.
+  `pyproject.toml`, `requirements.txt`, or `python_dependencies` unless explicitly requested.
 - **Local state & privacy boundaries:**
   Keep all runtime state outside the plugin source checkout. Store persistent
   state (receipts, JSONL histories, skill facet caches, and `projected-artifacts/`)
@@ -88,7 +88,7 @@ receipts.
 
 The catalog listing lives upstream in `NousResearch/hermes-agent` at
 `plugin-catalog/hermes-switchyard.yaml`. Do not bump or edit the upstream catalog
-unless Brian asks. When preparing a catalog PR:
+unless explicitly requested. When preparing a catalog PR:
 
 - **Marketplace "About" comes from the catalog YAML, not `plugin.yaml`:**
   `https://hermesagent.com/marketplace/hermes-switchyard` renders its hero
@@ -155,7 +155,7 @@ signature alone is not enough; replace any unverified commit immediately.
 ## Pull requests
 
 - Open a ready-for-review pull request against `main` using
-  `.github/PULL_REQUEST_TEMPLATE.md`. Do not open a draft unless Brian asks.
+  `.github/PULL_REQUEST_TEMPLATE.md`. Do not open a draft unless requested.
 - After opening a PR, comment exactly `@coderabbitai review` so CodeRabbit runs.
   CodeRabbit is incremental on new commits; `@coderabbitai full review` only
   applies when automatic reviews are paused.
@@ -165,8 +165,9 @@ signature alone is not enough; replace any unverified commit immediately.
 - Watch CI checks (`Switchyard compatibility`, `Workflow lint`, `CodeQL`) and fix
   failures this change caused. Do not shrink or disable existing workflows to get
   green. Do not treat a bot review as the merge decision.
-- Do not tag, release, or bump the Hermes catalog unless Brian asks. Do not merge
-  your own pull request unless Brian asks (and never without required approvals).
+- Do not tag, release, or bump the Hermes catalog unless explicitly requested.
+  Do not merge your own pull request unless explicitly asked (and never without
+  required approvals).
 
 ## Prove value before a release candidate
 
