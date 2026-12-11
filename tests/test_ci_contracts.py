@@ -662,7 +662,7 @@ class CiContractTests(unittest.TestCase):
         cooldown = rule.get("cooldown", {})
         self.assertIsInstance(cooldown.get("default-days"), int)
         self.assertNotIsInstance(cooldown.get("default-days"), bool)
-        self.assertGreaterEqual(cooldown["default-days"], 3)
+        self.assertEqual(cooldown["default-days"], 7)
         for unsupported in ("semver-major-days", "semver-minor-days", "semver-patch-days"):
             self.assertNotIn(unsupported, cooldown)
         groups = rule.get("groups", {})
