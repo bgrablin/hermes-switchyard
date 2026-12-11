@@ -172,17 +172,18 @@ class CiContractTests(unittest.TestCase):
         (?P=quote)[ \t]*(?:\#[ \t]*(?P<note>[^\r\n]*))?[ \t]*$""",
         re.VERBOSE,
     )
+    SETUP_UV_PIN = re.compile(
+        r"^astral-sh/setup-uv@[0-9a-f]{40} # v[0-9]+(?:\.[0-9]+)*(?:-[0-9A-Za-z.-]+)?$"
+    )
+    EXPECTED_SETUP_UV_COUNTS = {
+        "live-jev.yml": 1,
+        "release-candidate.yml": 2,
+        "switchyard-compatibility.yml": 3,
+    }
 
-    def _assert_setup_uv_pins(self, workflows: Path) -> None:
-        expected_pin = (
-            "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0"
-        )
-        expected = {
-            "live-jev.yml": [expected_pin],
-            "release-candidate.yml": [expected_pin, expected_pin],
-            "switchyard-compatibility.yml": [expected_pin, expected_pin, expected_pin],
-        }
-        actual = {}
+    def _assert_setup_uv_pins(self, workflows: Path) -> str:
+        """Require every setup-uv use to share one immutable SHA and version label."""
+        actual: dict[str, list[str]] = {}
         for path in sorted(workflows.iterdir()):
             if path.suffix not in {".yml", ".yaml"}:
                 continue
@@ -194,46 +195,151 @@ class CiContractTests(unittest.TestCase):
                 uses.append(use)
             if uses:
                 actual[path.name] = uses
-        self.assertEqual(actual, expected)
+        parsed_counts: dict[str, int] = {}
+        for filename, _location, ref in self._workflow_uses_entries(workflows):
+            if isinstance(ref, str) and ref.startswith("astral-sh/setup-uv@"):
+                parsed_counts[filename] = parsed_counts.get(filename, 0) + 1
+        regex_counts = {name: len(uses) for name, uses in actual.items()}
+        self.assertEqual(
+            regex_counts,
+            parsed_counts,
+            f"setup-uv YAML uses do not match line-level pin annotations: regex={actual} yaml={parsed_counts}",
+        )
+        self.assertEqual(
+            regex_counts,
+            self.EXPECTED_SETUP_UV_COUNTS,
+            f"unexpected setup-uv call-site counts across workflows: {actual}",
+        )
+        unique_pins = sorted({use for uses in actual.values() for use in uses})
+        self.assertEqual(
+            len(unique_pins),
+            1,
+            f"setup-uv pins diverged across workflows: {actual}",
+        )
+        pin = unique_pins[0]
+        self.assertRegex(
+            pin,
+            self.SETUP_UV_PIN,
+            f"setup-uv pin must use a 40-char SHA and version comment: {pin!r}",
+        )
+        return pin
 
     def test_setup_uv_is_pinned_consistently_in_all_workflows(self):
-        """Keep each setup-uv use on the reviewed SHA and matching version label."""
+        """Keep every setup-uv use on one immutable SHA and matching version label."""
         workflows = Path(__file__).resolve().parent.parent / ".github" / "workflows"
         self._assert_setup_uv_pins(workflows)
 
     @staticmethod
-    def _unpinned_workflow_dependencies(workflows: Path) -> list[str]:
-        """Inspect YAML uses fields, including reusable workflows, without network access."""
+    def _workflow_uses_entries(workflows: Path) -> list[tuple[str, str, object]]:
+        """Return (filename, location, uses_value) tuples across every workflow YAML file."""
         from ruamel.yaml import YAML
 
-        failures = []
+        entries: list[tuple[str, str, object]] = []
         for path in sorted(workflows.iterdir()):
             if path.suffix not in {".yml", ".yaml"}:
                 continue
             workflow = YAML(typ="safe", pure=True).load(path.read_text(encoding="utf-8"))
-            for job_name, job in workflow["jobs"].items():
+            if not isinstance(workflow, dict):
+                continue
+            jobs = workflow.get("jobs")
+            if not isinstance(jobs, dict):
+                continue
+            for job_name, job in jobs.items():
+                if not isinstance(job, dict):
+                    continue
                 locations = [(f"jobs.{job_name}", job)]
                 locations.extend(
                     (f"jobs.{job_name}.steps[{index}]", step)
                     for index, step in enumerate(job.get("steps", []))
+                    if isinstance(step, dict)
                 )
                 for location, entry in locations:
-                    if "uses" not in entry:
-                        continue
-                    ref = entry["uses"]
-                    if isinstance(ref, str) and (
-                        ref.startswith("./")
-                        or re.fullmatch(r"docker://[^\s@]+@sha256:[0-9a-f]{64}", ref)
-                        or re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref)
-                    ):
-                        continue
-                    failures.append(f"{path.name}: {location}.uses must be immutable: {ref!r}")
+                    if "uses" in entry:
+                        entries.append((path.name, location, entry["uses"]))
+        return entries
+
+    @classmethod
+    def _unpinned_workflow_dependencies(cls, workflows: Path) -> list[str]:
+        """Inspect YAML uses fields, including reusable workflows, without network access."""
+        failures = []
+        for filename, location, ref in cls._workflow_uses_entries(workflows):
+            if isinstance(ref, str) and (
+                ref.startswith("./")
+                or re.fullmatch(r"docker://[^\s@]+@sha256:[0-9a-f]{64}", ref)
+                or re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref)
+            ):
+                continue
+            failures.append(f"{filename}: {location}.uses must be immutable: {ref!r}")
+        return failures
+
+    @classmethod
+    def _divergent_workflow_action_pins(cls, workflows: Path) -> list[str]:
+        """Report any remote GitHub Action or Docker reference pinned to multiple digests."""
+        pins_by_target: dict[str, dict[str, list[str]]] = {}
+        for filename, location, ref in cls._workflow_uses_entries(workflows):
+            if not isinstance(ref, str) or ref.startswith("./") or "@" not in ref:
+                continue
+            target, pin = ref.rsplit("@", 1)
+            pins_by_target.setdefault(target, {}).setdefault(pin, []).append(
+                f"{filename}:{location}"
+            )
+        failures = []
+        for target, pins in sorted(pins_by_target.items()):
+            if len(pins) > 1:
+                summary = ", ".join(
+                    f"{pin} ({', '.join(locs)})" for pin, locs in sorted(pins.items())
+                )
+                failures.append(f"{target} has divergent workflow pins: {summary}")
         return failures
 
     def test_all_workflow_dependencies_use_immutable_references(self):
         """Reject mutable dependency references in every current workflow."""
         workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows"
         self.assertEqual(self._unpinned_workflow_dependencies(workflows), [])
+
+    def test_shared_workflow_actions_use_consistent_pins(self):
+        """Every shared remote action across workflows must stay on a single commit SHA."""
+        workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        self.assertEqual(self._divergent_workflow_action_pins(workflows), [])
+
+    def test_shared_action_pin_guard_rejects_drift_and_accepts_uniform_bumps(self):
+        """Uniform Dependabot SHA bumps pass while partial pin drift fails."""
+        source = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        bumped_checkout = "f" * 40
+        drifted_checkout = "e" * 40
+        bumped_download = "d" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            workflows = Path(temp)
+            for path in source.iterdir():
+                if path.suffix in {".yml", ".yaml"}:
+                    text = path.read_text(encoding="utf-8")
+                    text = re.sub(
+                        r"actions/checkout@[0-9a-f]{40}",
+                        f"actions/checkout@{bumped_checkout}",
+                        text,
+                    )
+                    text = re.sub(
+                        r"actions/download-artifact@[0-9a-f]{40}",
+                        f"actions/download-artifact@{bumped_download}",
+                        text,
+                    )
+                    (workflows / path.name).write_text(text, encoding="utf-8")
+            self.assertEqual(self._unpinned_workflow_dependencies(workflows), [])
+            self.assertEqual(self._divergent_workflow_action_pins(workflows), [])
+
+            lint_workflow = workflows / "workflow-lint.yml"
+            lint_workflow.write_text(
+                lint_workflow.read_text(encoding="utf-8").replace(
+                    f"actions/checkout@{bumped_checkout}",
+                    f"actions/checkout@{drifted_checkout}",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            failures = self._divergent_workflow_action_pins(workflows)
+            self.assertEqual(len(failures), 1)
+            self.assertIn("actions/checkout", failures[0])
+            self.assertIn("workflow-lint.yml", failures[0])
 
     def test_dependency_guard_rejects_mutable_actions_and_reusable_workflows(self):
         """A future tag/branch/short-SHA regression must fail the existing native CI gate."""
@@ -343,9 +449,10 @@ class CiContractTests(unittest.TestCase):
         self.assertNotIn("secrets.", path.read_text(encoding="utf-8"))
 
     def test_setup_uv_guard_covers_quoted_new_jobs_and_yaml_files(self):
+        """Verify setup-uv consistency allows uniform bumps and rejects drift or unpinned refs."""
         source = Path(__file__).resolve().parent.parent / ".github" / "workflows"
-        current = "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"
         old = "astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9"
+        bumped = "astral-sh/setup-uv@" + ("b" * 40)
         with tempfile.TemporaryDirectory() as temp:
             workflows = Path(temp)
             for path in source.iterdir():
@@ -353,6 +460,9 @@ class CiContractTests(unittest.TestCase):
                     (workflows / path.name).write_text(
                         path.read_text(encoding="utf-8"), encoding="utf-8"
                     )
+
+            current_pin = self._assert_setup_uv_pins(workflows)
+            current_ref, current_label = current_pin.split(" # ", 1)
 
             extra = workflows / "extra.yaml"
             extra.write_text(
@@ -367,16 +477,56 @@ class CiContractTests(unittest.TestCase):
 
             live = workflows / "live-jev.yml"
             original = live.read_text(encoding="utf-8")
-            self.assertIn(f"uses: {current} # v10.4.0", original)
+            self.assertIn(f"uses: {current_ref} # {current_label}", original)
             for quote in ("'", '"'):
                 live.write_text(
                     original.replace(
-                        f"uses: {current} # v10.4.0",
-                        f"uses: {quote}{current}{quote} # v10.4.0",
+                        f"uses: {current_ref} # {current_label}",
+                        f"uses: {quote}{current_ref}{quote} # {current_label}",
                         1,
                     ),
                     encoding="utf-8",
                 )
+                self._assert_setup_uv_pins(workflows)
+
+            # Divergent SHA in an existing workflow must fail even when call counts match.
+            live.write_text(
+                original.replace(
+                    f"uses: {current_ref} # {current_label}",
+                    f"uses: {old} # v9.0.0",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError):
+                self._assert_setup_uv_pins(workflows)
+
+            # Divergent version label for the same SHA must fail.
+            live.write_text(
+                original.replace(
+                    f"uses: {current_ref} # {current_label}",
+                    f"uses: {current_ref} # v9.0.0",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError):
+                self._assert_setup_uv_pins(workflows)
+
+            # Inline flow-mapping syntax cannot bypass line-level pin comment validation.
+            live.write_text(
+                original.replace(
+                    f"      - name: Set up uv\n"
+                    f"        uses: {current_ref} # {current_label}\n"
+                    f"        with:\n"
+                    f"          enable-cache: false",
+                    f"      - {{name: Set up uv, uses: '{current_ref}', with: {{enable-cache: false}}}}",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            self.assertNotIn(f"uses: {current_ref} # {current_label}", live.read_text(encoding="utf-8"))
+            with self.assertRaises(AssertionError):
                 self._assert_setup_uv_pins(workflows)
             live.write_text(original, encoding="utf-8")
 
@@ -391,6 +541,35 @@ class CiContractTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._assert_setup_uv_pins(workflows)
                 extra.unlink()
+
+            # A uniform Dependabot SHA + version bump across every workflow must pass.
+            originals = {
+                path.name: path.read_text(encoding="utf-8")
+                for path in workflows.iterdir()
+                if path.suffix in {".yml", ".yaml"}
+            }
+            for name, text in originals.items():
+                (workflows / name).write_text(
+                    text.replace(
+                        f"{current_ref} # {current_label}",
+                        f"{bumped} # v10.99.0",
+                    ),
+                    encoding="utf-8",
+                )
+            self.assertEqual(
+                self._assert_setup_uv_pins(workflows),
+                f"{bumped} # v10.99.0",
+            )
+
+            # Dropping the version label or using a mutable tag uniformly must still fail.
+            for bad_pin in (bumped, "astral-sh/setup-uv@v10.99.0 # v10.99.0"):
+                for name, text in originals.items():
+                    (workflows / name).write_text(
+                        text.replace(f"{current_ref} # {current_label}", bad_pin),
+                        encoding="utf-8",
+                    )
+                with self.assertRaises(AssertionError):
+                    self._assert_setup_uv_pins(workflows)
 
     def test_compatibility_step_sequence_is_not_duplicated_across_lanes(self):
         """Guard against a second copy of the compatibility steps (the
@@ -418,9 +597,12 @@ class CiContractTests(unittest.TestCase):
 
     def test_release_candidate_windows_job_consumes_the_ubuntu_artifact(self):
         """The Windows release job installs the Ubuntu-built archive."""
+        from ruamel.yaml import YAML
+
         workflow = (
             Path(__file__).resolve().parent.parent / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
+        parsed = YAML(typ="safe", pure=True).load(workflow)
         ubuntu, windows = workflow.split("\n  windows-installed-archive:\n", 1)
         for job in (ubuntu, windows):
             self.assertIn('uv sync --project "$hermes_root" --frozen --python 3.14 --extra all --extra anthropic', job)
@@ -433,10 +615,23 @@ class CiContractTests(unittest.TestCase):
         self.assertIn("runs-on: windows-latest", windows)
         self.assertIn("timeout-minutes: 30", windows)
         self.assertIn("python-version: '3.14'", windows)
-        self.assertIn(
-            "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", windows
+        windows_steps = parsed["jobs"]["windows-installed-archive"]["steps"]
+        download_steps = [
+            step
+            for step in windows_steps
+            if isinstance(step, dict)
+            and isinstance(step.get("uses"), str)
+            and re.fullmatch(r"actions/download-artifact@[0-9a-f]{40}", step["uses"])
+        ]
+        self.assertEqual(
+            len(download_steps),
+            1,
+            "windows-installed-archive must download the candidate with a SHA-pinned actions/download-artifact",
         )
-        self.assertIn("hermes-switchyard-candidate-${{ github.sha }}", windows)
+        self.assertEqual(
+            download_steps[0].get("with", {}).get("name"),
+            "hermes-switchyard-candidate-${{ github.sha }}",
+        )
         self.assertIn('test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"', windows)
         self.assertIn('test "$(git -C "$hermes_root" rev-parse --verify HEAD)" = "$HERMES_UPSTREAM_SHA"', windows)
         self.assertIn("check_windows_installed_archive.py", windows)
@@ -446,6 +641,38 @@ class CiContractTests(unittest.TestCase):
         self.assertIn("if: always()", windows)
         self.assertIn("if-no-files-found: error", windows)
         self.assertNotIn("continue-on-error", windows)
+
+    def test_dependabot_config_groups_routine_actions_with_cooldown(self):
+        """Keep Dependabot github-actions updates batched with a cooldown and separate majors."""
+        from ruamel.yaml import YAML
+
+        config_path = Path(__file__).resolve().parents[1] / ".github" / "dependabot.yml"
+        config = YAML(typ="safe", pure=True).load(config_path.read_text(encoding="utf-8"))
+        self.assertEqual(config.get("version"), 2)
+        updates = config.get("updates", [])
+        actions_rules = [
+            rule
+            for rule in updates
+            if isinstance(rule, dict) and rule.get("package-ecosystem") == "github-actions"
+        ]
+        self.assertEqual(len(actions_rules), 1)
+        rule = actions_rules[0]
+        self.assertEqual(rule.get("directory"), "/")
+        self.assertEqual(rule.get("schedule", {}).get("interval"), "weekly")
+        cooldown = rule.get("cooldown", {})
+        self.assertIsInstance(cooldown.get("default-days"), int)
+        self.assertNotIsInstance(cooldown.get("default-days"), bool)
+        self.assertGreaterEqual(cooldown["default-days"], 3)
+        for unsupported in ("semver-major-days", "semver-minor-days", "semver-patch-days"):
+            self.assertNotIn(unsupported, cooldown)
+        groups = rule.get("groups", {})
+        self.assertIn("github-actions-minor-and-patch", groups)
+        group = groups["github-actions-minor-and-patch"]
+        self.assertEqual(group.get("applies-to"), "version-updates")
+        self.assertEqual(group.get("patterns"), ["*"])
+        self.assertEqual(sorted(group.get("update-types", [])), ["minor", "patch"])
+        self.assertEqual(rule.get("commit-message", {}).get("prefix"), "chore(deps)")
+        self.assertEqual(rule.get("labels"), ["dependencies", "github_actions"])
 
     PINNED_WORKFLOWS = (
         "switchyard-compatibility.yml",
