@@ -239,7 +239,7 @@ VALID_DELIVERY_ADOPTION_PAIRS = frozenset({
 # only a pointer was delivered. ``already_loaded``: an unchanged SKILL.md is
 # already present in live session context (cross-turn dedup or opt-in repeat-view record).
 _CONSUMER_STATUSES = frozenset({
-    "loaded", "load_failed", "load_deferred", "already_loaded", "explicit_override", "mandatory_conflict",
+    "loaded", "load_failed", "load_deferred", "already_loaded", "explicit_override", "mandatory_conflict", "setup_needed",
 })
 REFETCH_STATUSES = frozenset({"loaded", "already_loaded"})
 # When both a consumer record and a consumption contract are present, the
@@ -251,6 +251,7 @@ _CONSUMER_CONTRACT_EXPECTATIONS = {
     "already_loaded": ("delivered", "adopted"),
     "explicit_override": ("skipped", "suppressed"),
     "mandatory_conflict": ("skipped", "suppressed"),
+    "setup_needed": ("skipped", "suppressed"),
 }
 
 
@@ -1107,7 +1108,7 @@ def validate_receipt(receipt: Any) -> bool:
         else:
             if receipt.get("loaded_skill") is not None or receipt.get("loaded_source") is not None:
                 return False
-            if status in {"load_failed", "load_deferred", "already_loaded"} and (
+            if status in {"load_failed", "load_deferred", "already_loaded", "setup_needed"} and (
                 receipt.get("skill_load_verified") is not False
             ):
                 return False

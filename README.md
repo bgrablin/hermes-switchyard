@@ -143,12 +143,14 @@ Notice how your Hermes status bar still displays your `/reasoning` setting (`hig
 | `/switchyard effort status` | Inside `hermes chat` | Shows your current cap, the last effort level sent, and why |
 | `/switchyard effort summary` | Inside `hermes chat` | Counts lowered, kept, local, cached, and cloud effort decisions this session |
 | `/switchyard effort pin` / `auto` | Inside `hermes chat` | Pins effort to your exact `/reasoning` level, or returns to automatic lowering |
-| `hermes switchyard wow` (or `/switchyard wow`) | Terminal or chat | Read-only 7-day local summary of turns, pre-loaded skills, staged hits, re-fetches (`skills_refetched`), field-projection bytes omitted, explicit `jev_*` tool history, and provider-reported `recorded_cost` across retained local histories |
+| `hermes switchyard wow` (or `/switchyard wow`) | Terminal or chat | Read-only activity report with per-source UTC coverage, compaction scoring, routing outcomes, staged hits, re-fetches (`skills_refetched`), local bytes omitted, explicit `jev_*` tool timing and provider-reported `recorded_cost`. Requests seven days by default. |
 | `hermes switchyard receipt --human` | Terminal | Plain-English breakdown of the latest skill-routing decision, load status, shortlist/candidate counts, staging mode, provider-reported cost, and any `hosted_gate` reasons (also works with `--last N` or `--session ID`) |
 | `hermes switchyard receipt` / `--json` | Terminal | Latest skill-routing receipt as formatted JSON (default) or compact single-line JSON (`--json`) |
 | `hermes switchyard compaction status\|enable\|disable` | Terminal | Inspects `switchyard-cache-locked` host activation and persisted `retained_history` totals, or toggles `context.engine` cleanly |
-| `hermes switchyard stats [--since 24h]` | Terminal | Aggregated routing and adaptive-effort counts, latencies, `hosted_gate_reasons`, `skill_refetched` rates, and known vs. unknown Jev costs |
+| `hermes switchyard stats [--since 24h] [--human]` | Terminal | Aggregated routing and adaptive-effort counts, latencies, `hosted_gate_reasons`, `skill_refetched` rates, and known vs. unknown Jev costs |
 | `hermes switchyard guide` | Terminal | Prints the local post-install cheat sheet without network access |
+
+Interactive terminals use Switchyard’s rail mark, section headings and bars with exact counts. Narrow screens keep the numbers. Set `NO_COLOR=1` for monochrome. Redirected output and `TERM=dumb` use plain text. Commands that normally return JSON keep that default. Use `--human` with `receipt`, `stats`, `scan-catalog` or the explicitly billed connectivity `test` for a readable summary. The test still requires both confirmations.
 
 *(Remember: a receipt proves what Switchyard decided locally — not that Hermes' final answer was right or that a browser task completed.)* Guides: [Adaptive effort](docs/ADAPTIVE-REASONING-EFFORT.md) · [Automatic skill routing](docs/AUTOMATIC-INTEGRATION.md).
 

@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from . import receipt_history, receipt_state, schemas, tool_history
-from .automatic import _config_float, build_pre_llm_call_hook, discover_mandatory_skills
+from .automatic import SkillSetupNeeded, _config_float, build_pre_llm_call_hook, discover_mandatory_skills, skill_needs_setup
 from .client import (
     DEFAULT_AUTOMATIC_ROUTING_DEADLINE_SECONDS,
     DEFAULT_ENDPOINT,
@@ -1250,10 +1250,22 @@ def _exposure_lines(exposure: dict[str, Any]) -> list[str]:
 
 def _cli_handler(args):
     command = getattr(args, "switchyard_command", None) or getattr(args, "jev_command", None)
+    from .receipt_output import Display, command_printer
+
+    machine = getattr(args, "json_output", False) or (
+        command in {"receipt", "stats", "test", "scan-catalog"} and not getattr(args, "human_output", False)
+    )
+    display = None if machine else Display.terminal()
+    emit = command_printer(command, display)
     if command == "scan-catalog":
         from .catalog_scan import scan_catalog
         report = scan_catalog(args.path)
-        print(json.dumps(report, sort_keys=True))
+        if getattr(args, "human_output", False):
+            from .receipt_output import format_scan
+
+            emit(format_scan(report))
+        else:
+            print(json.dumps(report, sort_keys=True))
         return 0 if report["coverage_complete"] and not report["findings"] else 1
     if command == "lint-skills":
         from .skill_lint import CatalogError, SCHEMA, discover_report, exit_code, format_report
@@ -1270,13 +1282,13 @@ def _cli_handler(args):
             if getattr(args, "json_output", False):
                 print(json.dumps(failure, sort_keys=True))
             else:
-                print(f"Skill catalog unavailable ({reason}).")
+                emit(f"Skill catalog unavailable ({reason}).")
             return 1
         if getattr(args, "json_output", False):
             print(json.dumps(report, sort_keys=True))
         else:
             limit = None if getattr(args, "all_findings", False) else getattr(args, "limit", 20)
-            print(format_report(report, limit=limit))
+            emit(format_report(report, limit=limit))
         return exit_code(report, getattr(args, "fail_on", None))
     if command == "status":
         credential_presence = {}
@@ -1357,35 +1369,46 @@ def _cli_handler(args):
                 f"Run: hermes switchyard setup --provider {effective_provider}, "
                 "or point jev_provider at the provider whose key exists."
             )
-        if status == "credential_required":
-            print(f"Hermes Switchyard: credential_required (local status only). {setup_hint}")
+        if display:
+            emit("Readiness: " + status.replace("_", " "))
+            if status == "credential_required":
+                emit(setup_hint)
+            states = list(exposure["tools"].values())
+            if states and all(item["callable"] is not None for item in states):
+                available = sum(item["callable"] is True for item in states)
+                print(display.rate("Callable tools", available, len(states)))
+            print(display.section("Session tools"))
+        elif status == "credential_required":
+            emit(f"Hermes Switchyard: credential_required (local status only). {setup_hint}")
         else:
-            print(f"Hermes Switchyard: {status} (local status only)")
+            emit(f"Hermes Switchyard: {status} (local status only)")
         for line in _exposure_lines(exposure):
-            print(line)
+            emit(line)
         composition = _toolset_composition()
-        print(
+        emit(
             "Toolset composition: full surface needs "
             + " + ".join(composition["required_for_full_surface"])
             + "; jev_computer_use also requires computer_use_enabled: true."
         )
-        print(composition["plugin_doctor"])
+        emit(composition["plugin_doctor"])
         if status != "credential_required" and credential_missing:
-            print(f"Credential: credential_required. {setup_hint}")
+            emit(f"Credential: credential_required. {setup_hint}")
         if browser_diagnostic is not None:
+            if display:
+                print(display.section("Browser"))
             for line in _browser_status_lines(browser_diagnostic):
-                print(line)
+                emit(line)
         for line in legacy_warnings:
-            print(line)
+            emit(line)
         if cwd_shadow:
-            print(f"Warning: {cwd_shadow}")
+            emit(f"Warning: {cwd_shadow}")
         if (
             isinstance(cache_status, dict)
             and cache_status.get("registered") is True
             and cache_status.get("active_in_host") is False
         ):
             host_engine = cache_status.get("host_context_engine") or "unknown"
-            print(
+            emit(
                 f"Cache-locked compaction: registered but inactive (host context.engine: {host_engine}); "
                 "run 'hermes switchyard compaction enable' to activate."
             )
@@ -1428,26 +1451,34 @@ def _cli_handler(args):
             if json_out:
                 print(json.dumps(report, sort_keys=True))
             elif active_in_host is True:
-                print(f"Cache-locked compaction: active (context.engine: {CACHE_LOCKED_ENGINE_NAME}).")
+                emit(f"Cache-locked compaction: active (context.engine: {CACHE_LOCKED_ENGINE_NAME}).")
             elif host_engine == CACHE_LOCKED_ENGINE_NAME and registered is False:
-                print(
+                emit(
                     f"Cache-locked compaction: configured in Hermes ({CACHE_LOCKED_ENGINE_NAME}), "
                     "but not registered in this session (check cache_locked_compaction and "
                     "public_or_sanitized_data_ack settings)."
                 )
             elif host_engine == CACHE_LOCKED_ENGINE_NAME:
-                print(
+                emit(
                     f"Cache-locked compaction: configured in Hermes ({CACHE_LOCKED_ENGINE_NAME}), "
                     "but runtime registration status is unavailable."
                 )
             else:
-                print(
+                emit(
                     f"Cache-locked compaction: inactive (host context.engine: {host_engine or 'unknown'}). "
                     "Run 'hermes switchyard compaction enable' to activate."
                 )
+            history = report["retained_history"]
+            if display and history and history.get("scoring", {}).get("attempts"):
+                scoring = history["scoring"]
+                print(display.section("Retained scoring"))
+                print(display.rate("Scoring failures", scoring["failures"], scoring["attempts"],
+                                   tone="33" if scoring["failures"] else "32"))
+                emit("Extractive: " + str(history["extractive_compactions"]) +
+                     "  ·  Fallback: " + str(history["fallback_compactions"]))
             return 0
         if action not in {"enable", "disable"}:
-            print("Usage: hermes switchyard compaction <enable|disable|status> [--force] [--json]")
+            emit("Usage: hermes switchyard compaction <enable|disable|status> [--force] [--json]")
             return 2
         res = configure_cache_locked_compaction(
             enable=(action == "enable"),
@@ -1457,53 +1488,66 @@ def _cli_handler(args):
             print(json.dumps(res, sort_keys=True))
         elif res["ok"]:
             if res["changed"]:
-                print(f"Set Hermes context.engine to {res['engine']}. Start a fresh session.")
+                emit(f"Set Hermes context.engine to {res['engine']}. Start a fresh session.")
             elif action == "enable":
-                print(f"Hermes context.engine is already set to {CACHE_LOCKED_ENGINE_NAME}.")
+                emit(f"Hermes context.engine is already set to {CACHE_LOCKED_ENGINE_NAME}.")
             else:
-                print(f"Hermes context.engine is already set to {DEFAULT_HERMES_CONTEXT_ENGINE}.")
+                emit(f"Hermes context.engine is already set to {DEFAULT_HERMES_CONTEXT_ENGINE}.")
         elif res["reason"] == "custom_engine_configured":
-            print(
+            emit(
                 f"Refused to overwrite custom Hermes context.engine ({res['engine']}). "
                 f"Pass --force to switch to {CACHE_LOCKED_ENGINE_NAME if action == 'enable' else DEFAULT_HERMES_CONTEXT_ENGINE}."
             )
         elif res["reason"] == "compaction_disabled_in_settings":
-            print(
+            emit(
                 "Cache-locked compaction is disabled in Switchyard settings (cache_locked_compaction: false). "
                 "Enable it first with: hermes config set plugins.entries.hermes-switchyard.settings.cache_locked_compaction true"
             )
         elif res["reason"] == "consent_disabled":
-            print(
+            emit(
                 "Cannot enable cache-locked compaction while public_or_sanitized_data_ack is false. "
                 "Switchyard will not change your consent setting automatically."
             )
         else:
             detail = f": {res['detail']}" if res.get("detail") else ""
-            print(f"Could not update Hermes context.engine ({res['reason']}{detail}).")
+            emit(f"Could not update Hermes context.engine ({res['reason']}{detail}).")
         return 0 if res["ok"] else 1
     if command == "cleanup":
         try:
             result = legacy_cleanup.cleanup_legacy_artifacts(apply=getattr(args, "apply", False) is True)
         except Exception:  # noqa: BLE001 -- never expose raw config or filesystem errors
-            print("Legacy cleanup failed before a report could be prepared.")
+            emit("Legacy cleanup failed before a report could be prepared.")
             return 1
         for line in legacy_cleanup.format_cleanup_report(result):
-            print(line)
+            emit(line)
         return 0 if result["status"] in {"clean", "planned", "applied"} else 1
     if command == "guide":
-        print(_after_install_text())
+        emit(_after_install_text())
         return 0
     if command == "test":
         if getattr(args, "live", False) is not True or getattr(args, "public_or_sanitized_data_ack", False) is not True:
-            print("Refusing live test: pass --live and --public-or-sanitized-data-ack.")
+            emit("Refusing live test: pass --live and --public-or-sanitized-data-ack.")
             return 2
+        def connectivity_result(payload):
+            if getattr(args, "human_output", False):
+                emit("Connectivity: " + payload["status"])
+                if "reason" in payload:
+                    emit("Reason: " + payload["reason"])
+                else:
+                    emit("Provider: " + payload["provider"])
+                    latency = payload.get("latency_ms")
+                    if type(latency) in (float, int):
+                        emit(f"Elapsed: {latency:g} ms")
+            else:
+                print(json.dumps(payload, sort_keys=True))
+
         requested_provider = getattr(args, "provider", "auto")
         provider = requested_provider
         if provider == "auto":
             provider = "typesafe" if _secret("typesafe") else "openrouter"
         key = _secret(provider)
         if not key:
-            print(json.dumps({"status": "failed", "reason": "credential_required"}, sort_keys=True))
+            connectivity_result({"status": "failed", "reason": "credential_required"})
             return 1
         endpoint = TYPESAFE_ENDPOINT if provider == "typesafe" else DEFAULT_ENDPOINT
         model = "jev-latest" if provider == "typesafe" else EXPECTED_MODEL
@@ -1523,18 +1567,18 @@ def _cli_handler(args):
                 public_or_sanitized_data_ack=True,
             )
         except Exception:  # provider and transport text must not reach CLI output
-            print(json.dumps({"status": "failed", "reason": "provider_request_failed"}, sort_keys=True))
+            connectivity_result({"status": "failed", "reason": "provider_request_failed"})
             return 1
         finally:
             active_client.close()
-        print(json.dumps({
+        connectivity_result({
             "status": "passed",
             "provider": provider,
             "model": result.get("model"),
             "request_id": result.get("request_id"),
             "latency_ms": result.get("latency_ms"),
             "usage": result.get("usage") or {},
-        }, sort_keys=True))
+        })
         return 0
     if command == "receipt":
         indent = None if getattr(args, "json_output", False) else 2
@@ -1545,37 +1589,37 @@ def _cli_handler(args):
             receipt = receipt_state.read_latest_receipt()
             if receipt is None:
                 if human_output:
-                    print("No automatic skill-routing receipt is available.")
+                    emit("No automatic skill-routing receipt is available.")
                 else:
                     print(json.dumps({"status": "unavailable", "reason": "no_receipt"}, sort_keys=True))
                 return 1
             if human_output:
                 from .receipt_output import format_routing_receipt
 
-                print(format_routing_receipt(receipt))
+                emit(format_routing_receipt(receipt))
             else:
                 print(json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=indent))
             return 0
         # History mode: per-session lookup and/or the newest N turn records.
         if last is not None and (type(last) is not int or last <= 0):
-            print("--last requires a positive integer.")
+            emit("--last requires a positive integer.")
             return 2
         if session is not None and receipt_history.sanitize_session_id(session) is None:
-            print("--session requires a bounded ASCII session identifier.")
+            emit("--session requires a bounded ASCII session identifier.")
             return 2
         records = receipt_history.read_history(session_id=session, last=last)
         if not records:
             reason = "no_matching_receipts" if session is not None else "no_receipt_history"
             if human_output:
                 message = "No routing receipts match these filters." if session is not None else "No routing receipt history is available."
-                print(message)
+                emit(message)
             else:
                 print(json.dumps({"status": "unavailable", "reason": reason}, sort_keys=True))
             return 1
         if human_output:
             from .receipt_output import format_routing_history
 
-            print(format_routing_history(records))
+            emit(format_routing_history(records))
         else:
             print(json.dumps(records, ensure_ascii=False, sort_keys=True, indent=indent))
         return 0
@@ -1585,7 +1629,7 @@ def _cli_handler(args):
         if since_value is not None:
             since = receipt_history.parse_since(since_value)
             if since is None:
-                print("--since requires a window such as 30m, 24h, 7d, or 2w.")
+                emit("--since requires a window such as 30m, 24h, 7d, or 2w.")
                 return 2
         from .predictive_projection import projection_stats
 
@@ -1594,17 +1638,33 @@ def _cli_handler(args):
         stats["field_projection"] = projection_stats(since=since)
         stats["explicit_tools"] = tool_history.tool_stats(since=since)
         indent = None if getattr(args, "json_output", False) else 2
-        print(json.dumps(stats, ensure_ascii=False, sort_keys=True, indent=indent, allow_nan=False))
+        if getattr(args, "human_output", False):
+            from .receipt_output import format_stats
+
+            emit(format_stats(stats))
+        else:
+            print(json.dumps(stats, ensure_ascii=False, sort_keys=True, indent=indent, allow_nan=False))
         return 0
     if command == "wow":
         from .wow import build_report, format_text
 
         days = args.days
         if days <= 0 or days > 3650:
-            print("--days requires an integer between 1 and 3650.")
+            emit("--days requires an integer between 1 and 3650.")
             return 2
-        report = build_report(days=days, plugin_registered=_RUNTIME_STATUS["plugin_loaded"])
-        print(json.dumps(report, sort_keys=True, allow_nan=False) if args.json_output else format_text(report))
+        effort = _RUNTIME_STATUS.get("reasoning_effort_adapter") or {}
+        adapter = "unknown"
+        if effort.get("enabled") is False:
+            adapter = "disabled"
+        elif effort.get("enabled") is True:
+            adapter = "enabled" if effort.get("can_apply") else "unavailable"
+        report = build_report(days=days, plugin_registered=_RUNTIME_STATUS["plugin_loaded"], effort_adapter=adapter)
+        if args.json_output:
+            print(json.dumps(report, sort_keys=True, allow_nan=False))
+        elif display:
+            print(format_text(report, display=display))
+        else:
+            emit(format_text(report))
         return 0
     if command == "ensure-toolsets":
         result = ensure_platform_toolsets()
@@ -1613,41 +1673,41 @@ def _cli_handler(args):
             return 0 if result.get("ok") else 1
         elif result.get("ok"):
             if result.get("added"):
-                print(
+                emit(
                     "Ensured session toolsets "
                     + ", ".join(result["toolsets"])
                     + f" on platforms {', '.join(result['platforms'])}. "
                     "Added: " + ", ".join(result["added"]) + ". Start a fresh session."
                 )
             else:
-                print(
+                emit(
                     "Required session toolsets already present: "
                     + ", ".join(result["toolsets"])
                     + "."
                 )
             if result.get("seeded_platforms"):
-                print(
+                emit(
                     "Seeded platform-default composites for: "
                     + ", ".join(result["seeded_platforms"])
                     + " before adding required toolsets."
                 )
             focus = result.get("focus_override") or {}
             if focus.get("active"):
-                print(focus.get("note") or "Coding focus posture overrides platform_toolsets for no-pin sessions.")
+                emit(focus.get("note") or "Coding focus posture overrides platform_toolsets for no-pin sessions.")
         else:
             reason = result.get("reason")
             detail = result.get("detail")
             suppressed = result.get("suppressed_required_toolsets") or []
             suffix = f": {detail}" if detail else ""
-            print(f"Could not ensure toolsets ({reason}{suffix}).")
+            emit(f"Could not ensure toolsets ({reason}{suffix}).")
             if suppressed:
-                print(
+                emit(
                     "Required toolsets remain in agent.disabled_toolsets: "
                     + ", ".join(suppressed)
                     + ". Remove them in `hermes tools` or clear the suppression list."
                 )
             else:
-                print(
+                emit(
                     "Enable Hermes Switchyard in `hermes tools`, "
                     'or pin it: hermes -t "hermes_switchyard" chat'
                 )
@@ -1655,7 +1715,7 @@ def _cli_handler(args):
         return 0
     if command != "setup":
 
-        print(
+        emit(
             "Usage: hermes switchyard <status|cleanup|compaction|guide|setup|ensure-toolsets|receipt|stats|wow|lint-skills|scan-catalog|test> "
             "[--provider ...|--json]"
         )
@@ -1667,17 +1727,17 @@ def _cli_handler(args):
 
     value = masked_secret_prompt(f"{key_name}: ").strip()
     if not value:
-        print("No credential saved.")
+        emit("No credential saved.")
         return 1
     save_env_value(key_name, value)
     ensure_result = ensure_platform_toolsets()
-    print(f"Saved {key_name} to the active Hermes profile secret store.")
-    print(
+    emit(f"Saved {key_name} to the active Hermes profile secret store.")
+    emit(
         "Automatic skill routing is on by default for auto-discovered catalogs of 40 or more skills; opt out with "
         "`plugins.entries.hermes-switchyard.settings.automatic_skill_recommendation: false`."
     )
     if ensure_result.get("ok") and ensure_result.get("added"):
-        print(
+        emit(
             "Also ensured toolsets "
             + ", ".join(ensure_result["toolsets"])
             + " for CLI sessions (added "
@@ -1685,49 +1745,50 @@ def _cli_handler(args):
             + ")."
         )
     elif ensure_result.get("ok"):
-        print("Required CLI toolset hermes_switchyard is already configured.")
+        emit("Required CLI toolset hermes_switchyard is already configured.")
     else:
-        print(
+        emit(
             "Could not auto-ensure toolsets; enable Hermes Switchyard in `hermes tools` "
             'or pin: hermes -t "hermes_switchyard" chat'
         )
     focus = ensure_result.get("focus_override") or {}
     if focus.get("active"):
-        print(focus.get("note") or "Coding focus posture overrides platform_toolsets for no-pin sessions.")
+        emit(focus.get("note") or "Coding focus posture overrides platform_toolsets for no-pin sessions.")
     if getattr(args, "enable_cache_locked_compaction", True) is not False:
         compaction_result = configure_cache_locked_compaction(enable=True, force=False)
         if compaction_result.get("ok") and compaction_result.get("changed"):
-            print(
+            emit(
                 f"Activated Hermes context.engine: {CACHE_LOCKED_ENGINE_NAME} "
                 "(revert anytime with `hermes switchyard compaction disable`)."
             )
         elif compaction_result.get("ok"):
-            print(f"Hermes context.engine is already set to {CACHE_LOCKED_ENGINE_NAME}.")
+            emit(f"Hermes context.engine is already set to {CACHE_LOCKED_ENGINE_NAME}.")
         elif compaction_result.get("reason") == "custom_engine_configured":
-            print(
+            emit(
                 f"Kept custom Hermes context.engine ({compaction_result.get('engine')}); "
                 "run `hermes switchyard compaction enable --force` to switch."
             )
         elif compaction_result.get("reason") == "compaction_disabled_in_settings":
-            print(
+            emit(
                 "Skipped cache-locked compaction activation because cache_locked_compaction is false in Switchyard settings."
             )
         elif compaction_result.get("reason") == "consent_disabled":
-            print(
+            emit(
                 "Skipped cache-locked compaction activation because public_or_sanitized_data_ack is false."
             )
         else:
-            print(
+            emit(
                 "Could not activate cache-locked compaction automatically; "
                 "run `hermes switchyard compaction enable`."
             )
-    print("Start a fresh session.")
+    emit("Start a fresh session.")
     return 0
 
 
 def _setup_cli(parser):
     commands = parser.add_subparsers(dest="switchyard_command")
     scan = commands.add_parser("scan-catalog", help="Read-only package/MCP review with content hashes and coverage gaps")
+    scan.add_argument("--human", action="store_true", dest="human_output", help="Show a local review summary")
     scan.add_argument("path", help="Local package directory to inspect without executing it")
     lint = commands.add_parser("lint-skills", help="Report local skill-description routability hints")
     from .skill_lint import positive_limit
@@ -1782,7 +1843,9 @@ def _setup_cli(parser):
         metavar="WINDOW",
         help="Only count records newer than this window, e.g. 30m, 24h, 7d, or 2w",
     )
-    stats.add_argument("--json", action="store_true", dest="json_output", help="Emit compact JSON")
+    stats_output = stats.add_mutually_exclusive_group()
+    stats_output.add_argument("--json", action="store_true", dest="json_output", help="Emit compact JSON")
+    stats_output.add_argument("--human", action="store_true", dest="human_output", help="Show a readable summary")
     wow = commands.add_parser("wow", help="Summarize retained local observations only")
     wow.add_argument("--days", type=int, default=7, metavar="N", help="Trailing whole days (default: 7)")
     wow.add_argument("--json", action="store_true", dest="json_output", help="Emit schema-versioned JSON")
@@ -1821,6 +1884,7 @@ def _setup_cli(parser):
     ensure.add_argument("--json", action="store_true", dest="json_output")
     commands.add_parser("guide", help="Show local usage guidance")
     test = commands.add_parser("test", help="Run the explicitly billed live provider test")
+    test.add_argument("--human", action="store_true", dest="human_output", help="Show a brief connectivity result")
     test.add_argument("--live", action="store_true", help="Confirm that this may make a billed request")
     test.add_argument("--public-or-sanitized-data-ack", action="store_true", dest="public_or_sanitized_data_ack")
     test.add_argument("--provider", choices=("auto", "typesafe", "openrouter"), default="auto")
@@ -1955,8 +2019,8 @@ def _load_skill_context(name: str, *, task_id: str | None = None) -> str:
         else skill_view(name=name)
     )
     payload = _skill_view_payload(response)
-    if payload.get("setup_needed") or payload.get("readiness_status") == "setup_needed":
-        raise RuntimeError("skill needs setup before it can be pre-loaded")
+    if skill_needs_setup(payload):
+        raise SkillSetupNeeded("skill needs setup before it can be pre-loaded")
     content = payload.get("content")
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("skill loader returned no content")
@@ -1972,6 +2036,8 @@ def _record_skill_view(name: str, *, task_id: str, dispatch: Callable[..., Any])
     from .automatic import SkillAlreadyLoaded
 
     payload = _skill_view_payload(dispatch("skill_view", {"name": name}, task_id=task_id))
+    if skill_needs_setup(payload):
+        raise SkillSetupNeeded("skill needs setup before it can be pre-loaded")
     if payload.get("dedup") is True or payload.get("status") == "unchanged":
         raise SkillAlreadyLoaded(name)
 
@@ -2211,6 +2277,7 @@ def register(ctx):
             engine = engine_type(
                 client, cache_ttl_seconds=ttl,
                 send_excerpts=setting_bool("cache_locked_compaction_send_excerpts", False),
+                excerpts_allowed=lambda: setting_bool("cache_locked_compaction_send_excerpts", False),
                 enabled=lambda: setting_bool("cache_locked_compaction", True)
                 and setting_bool("public_or_sanitized_data_ack", True),
             )

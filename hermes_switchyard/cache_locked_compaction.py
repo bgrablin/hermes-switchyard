@@ -15,17 +15,17 @@ stay active; offline it falls back to the plain ``ContextEngine`` base.
 Scoring is off the live path: at turn end one background Jev batch labels completed
 middle messages (kind and retention). By default only structural metadata is sent
 (role, tool name, size, age, error marker), never message text. With
-``send_excerpts`` on, redacted excerpts are sent instead: the first 800 characters of a
-user message, or 400 head and 400 tail characters of a tool or assistant message;
-restricted or unredactable blocks stay local. ``compress()`` then replaces low-value
+``send_excerpts`` on, a redacted excerpt includes up to 400 head and 400 tail
+characters of a tool or assistant message. User messages, restricted blocks and
+unredactable blocks stay local. ``compress()`` then replaces low-value
 scored tool results and superseded assistant text with a one-line tombstone, without
 an auxiliary LLM call, and keeps every message, so tool_call pairing stays valid.
 The inherited LLM summarizer runs only for a forced ``/compress`` or at or above the
 stock threshold; a cold-cache pass below it never calls an LLM.
 
 Each scored batch, deferral, trigger and compaction also appends one closed-set record
-to a bounded local ``compaction-history.jsonl`` (event name, counts, sanitized session id;
-never message text), so a separate ``status`` process can report retained totals.
+to a bounded local ``compaction-history.jsonl`` (event name, counts, sanitized session id,
+payload mode and typed error code, never message text).
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ from typing import Any
 
 from . import receipt_history, receipt_state
 from .async_decisions import AsyncDecisionService
-from .client import request_budget_scope
+from .client import hosted_error_detail, request_budget_scope
 from .egress_redaction import redact_for_jev
 from .host_compat import context_compressor_base, host_cache_phase
 from .reasoning_effort_adapter import _effort_scan_reason
@@ -99,6 +99,8 @@ COMPACTION_EVENTS = frozenset({
 })
 _HISTORY_COUNT_FIELDS = ("blocks_scored", "tombstones_written", "reclaimed_bytes", "jev_calls", "jev_errors")
 _HISTORY_RECORD_FIELDS = frozenset({"schema", "recorded_at", "event", "session_id", *_HISTORY_COUNT_FIELDS})
+_BATCH_FIELDS = frozenset({"payload_mode", "hosted_error_detail"})
+_PAYLOAD_MODES = frozenset({"metadata_only", "excerpts"})
 # should_compress() decision -> (shared counter, history event).
 _PHASE_EVENTS = {
     "warm_cache_deferred": ("warm_deferrals", "warm_deferral"),
@@ -250,30 +252,48 @@ def compaction_history_path() -> Path | None:
 def build_compaction_record(
     event: Any, *, blocks_scored: Any = 0, tombstones_written: Any = 0, reclaimed_bytes: Any = 0,
     jev_calls: Any = 0, jev_errors: Any = 0, session_id: Any = None, now: datetime | None = None,
+    payload_mode: str | None = None, hosted_error_detail: str | None = None,
 ) -> dict[str, Any] | None:
     """One closed-set record (event, counts, sanitized session id), or None for an unknown event."""
     if type(event) is not str or event not in COMPACTION_EVENTS:
         return None
     counts = {"blocks_scored": blocks_scored, "tombstones_written": tombstones_written,
               "reclaimed_bytes": reclaimed_bytes, "jev_calls": jev_calls, "jev_errors": jev_errors}
-    return {
+    record = {
         "schema": COMPACTION_HISTORY_SCHEMA,
         "recorded_at": receipt_history.format_timestamp(now or datetime.now(timezone.utc)),
         "event": event,
         "session_id": receipt_history.sanitize_session_id(session_id),
         **{key: value if type(value) is int and value >= 0 else 0 for key, value in counts.items()},
     }
+    if payload_mode is not None:
+        record["payload_mode"] = payload_mode
+    if hosted_error_detail is not None:
+        record["hosted_error_detail"] = hosted_error_detail
+    return record if validate_compaction_record(record) else None
 
 
 def validate_compaction_record(record: Any) -> bool:
     """True only when ``record`` matches the closed compaction-history schema exactly."""
-    if not isinstance(record, dict) or set(record) != _HISTORY_RECORD_FIELDS:
+    if not isinstance(record, dict) or not _HISTORY_RECORD_FIELDS <= record.keys() <= _HISTORY_RECORD_FIELDS | _BATCH_FIELDS:
         return False
     if type(record["schema"]) is not int or record["schema"] != COMPACTION_HISTORY_SCHEMA:
         return False
     if receipt_history.parse_timestamp(record["recorded_at"]) is None:
         return False
     if type(record["event"]) is not str or record["event"] not in COMPACTION_EVENTS:
+        return False
+    # Older rows have neither field. Only attempted batches have a payload.
+    if "payload_mode" in record and (
+        record["event"] not in {"batch_scored", "batch_error"} or record["jev_calls"] != 1
+        or type(record["payload_mode"]) is not str or record["payload_mode"] not in _PAYLOAD_MODES
+    ):
+        return False
+    if "hosted_error_detail" in record and (
+        record["event"] != "batch_error" or record["jev_errors"] != 1
+        or type(record["hosted_error_detail"]) is not str
+        or record["hosted_error_detail"] not in receipt_state.HOSTED_ERROR_DETAILS
+    ):
         return False
     session = record["session_id"]
     if session is not None and receipt_history.sanitize_session_id(session) != session:
@@ -408,13 +428,31 @@ def compaction_stats(
     ``should_compress()`` check repeated for the same prompt size is recorded once.
     ``reclaimed_bytes`` counts only the UTF-8 bytes extractive tombstones removed.
     """
-    records = read_compaction_history(path, since, now=now)
+    return compute_compaction_stats(read_compaction_history(path, since, now=now))
+
+
+def compute_compaction_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate validated rows. A client setup failure is not a scoring attempt."""
     by_event = Counter(record["event"] for record in records)
+    attempts = [r for r in records if r["event"] in {"batch_error", "batch_scored"} and r["jev_calls"]]
+    failures = [r for r in attempts if r["event"] == "batch_error"]
+    errors = Counter(r.get("hosted_error_detail", "unknown") for r in failures)
+    modes = Counter(r.get("payload_mode", "unknown") for r in attempts)
+    failed_modes = Counter(r.get("payload_mode", "unknown") for r in failures)
     stamps = sorted(record["recorded_at"] for record in records)
     return {
         "records": len(records),
         "sessions": len({record["session_id"] for record in records if record["session_id"]}),
         "by_event": dict(sorted(by_event.items())),
+        "scoring": {
+            "attempts": len(attempts),
+            "failures": len(failures),
+            "preflight_errors": by_event["batch_error"] - len(failures),
+            "by_error_detail": dict(sorted(errors.items())),
+            "by_payload_mode": {
+                mode: {"attempts": count, "failures": failed_modes[mode]} for mode, count in sorted(modes.items())
+            },
+        },
         **{key: sum(record[key] for record in records) for key in _HISTORY_COUNT_FIELDS},
         "warm_deferrals": by_event["warm_deferral"],
         "cold_proactive_triggers": by_event["cold_proactive_trigger"],
@@ -431,11 +469,14 @@ class _SharedScorer:
 
     def __init__(self, client_factory: Callable[[], Any], enabled: Callable[[], bool],
                  service: AsyncDecisionService | None, clock: Callable[[], float],
+                 send_excerpts: bool, excerpts_allowed: Callable[[], bool] | None,
                  history_path: Path | str | None = None,
                  history_service: AsyncDecisionService | None = None) -> None:
         self.client_factory = client_factory
         self.enabled = enabled
         self.clock = clock
+        self._send_excerpts = send_excerpts is True
+        self._excerpts_allowed = excerpts_allowed
         # None resolves compaction_history_path() at each write, so the active profile is followed.
         self.history_path = Path(history_path) if history_path is not None else None
         self.service = service or AsyncDecisionService(max_workers=1, max_pending=4, ttl_seconds=3600.0)
@@ -456,6 +497,17 @@ class _SharedScorer:
             "blocks_scored", "tombstones_written", "jev_calls", "jev_errors", "batches_dropped",
         ), 0)
 
+    def can_send_excerpts(self) -> bool:
+        """The host can revoke the registration's opt-in, never enable it mid-session."""
+        if self._send_excerpts and self._excerpts_allowed is not None:
+            try:
+                allowed = self._excerpts_allowed() is True
+            except Exception:  # noqa: BLE001 -- unreadable opt-in keeps text local
+                allowed = False
+            if not allowed:
+                self._send_excerpts = False
+        return self._send_excerpts
+
     def count(self, key: str, amount: int = 1) -> None:
         with self.lock:
             self.counts[key] += amount
@@ -468,10 +520,10 @@ class _SharedScorer:
         except Exception:  # noqa: BLE001
             pass
 
-    def record(self, event: str, *, session_id: str | None = None, **counts: int) -> None:
+    def record(self, event: str, *, session_id: str | None = None, **fields: Any) -> None:
         """Append one closed-set event to the local history; telemetry never affects compaction."""
         try:
-            self._write_record(build_compaction_record(event, session_id=session_id, **counts))
+            self._write_record(build_compaction_record(event, session_id=session_id, **fields))
         except Exception:  # noqa: BLE001
             pass
 
@@ -532,7 +584,7 @@ class _SharedScorer:
 
     def score_batch(self, blocks: list[dict[str, Any]], block_ids: list[str],
                     session_id: str | None = None) -> None:
-        event: tuple[str, dict[str, int]] | None = None
+        event: tuple[str, dict[str, Any]] | None = None
         try:
             if not self.enabled():
                 return
@@ -550,43 +602,51 @@ class _SharedScorer:
                 "purpose": "Label completed conversation blocks for local context compaction.",
                 "blocks": [{"block": i, **block} for i, block in enumerate(blocks)],
             }
+            payload_mode = "excerpts" if any("excerpt" in block for block in blocks) else "metadata_only"
             called = False
             try:
                 with contextlib.closing(self.client_factory()) as client:
                     if not self.enabled():
                         return
-                    self.count("jev_calls")
-                    called = True
+                    if payload_mode == "excerpts" and not self.can_send_excerpts():
+                        self.count("batches_dropped")
+                        event = ("batch_dropped", {})
+                        return
                     with request_budget_scope(client, max_requests=1, deadline_seconds=JEV_DEADLINE_SECONDS):
+                        self.count("jev_calls")
+                        called = True
                         response = client.decide(state, questions, public_or_sanitized_data_ack=True)
                 answers = response.get("answers") if isinstance(response, dict) else None
-                if not isinstance(answers, dict):
-                    raise TypeError("Jev response has no answers object")
-            except Exception:  # noqa: BLE001 -- timeout, transport, or malformed answers: stay unscored
-                self.count("jev_errors")
-                event = ("batch_error", {"jev_calls": int(called), "jev_errors": 1})
-                return
-            try:
-                scored = 0
+                if not isinstance(answers, dict) or answers.keys() != questions.keys():
+                    raise TypeError("Incomplete Jev batch")
+                scores = []
                 for i, block_id in enumerate(block_ids):
                     kind_entry = answers.get(f"b{i}_kind")
                     retention_entry = answers.get(f"b{i}_retention")
-                    if kind_entry is not None and not isinstance(kind_entry, dict):
+                    if not isinstance(kind_entry, dict) or not isinstance(retention_entry, dict):
                         raise TypeError("Jev answer entry must be an object")
-                    if retention_entry is not None and not isinstance(retention_entry, dict):
-                        raise TypeError("Jev answer entry must be an object")
-                    kind = (kind_entry or {}).get("choice")
-                    retention = (retention_entry or {}).get("score")
-                    if (kind in KINDS and isinstance(retention, (int, float)) and not isinstance(retention, bool)
-                            and 0 <= retention <= 3):
-                        self.remember(block_id, (kind, int(round(retention))))
-                        self.count("blocks_scored")
-                        scored += 1
-            except Exception:  # noqa: BLE001 -- malformed answer entries fail closed and record batch_error
+                    kind = kind_entry.get("choice")
+                    retention = retention_entry.get("score")
+                    if (type(kind) is not str or kind not in KINDS or type(retention) not in (int, float)
+                            or not 0 <= retention <= 3):
+                        raise TypeError("Invalid Jev compaction score")
+                    scores.append((block_id, (kind, round(retention))))
+            except Exception as exc:  # noqa: BLE001 -- fail open without persisting provider text
+                detail = hosted_error_detail(exc)
+                if called and detail in {"http_403_policy", "http_403_moderation"}:
+                    # Do not keep resubmitting the same rejected prefix on every turn.
+                    # A local-only entry is never eligible for a tombstone.
+                    for block_id in block_ids:
+                        self.remember(block_id, None)
                 self.count("jev_errors")
-                event = ("batch_error", {"jev_calls": 1, "jev_errors": 1})
+                event = ("batch_error", {"jev_calls": int(called), "jev_errors": 1,
+                                         "payload_mode": payload_mode if called else None,
+                                         "hosted_error_detail": detail})
                 return
-            event = ("batch_scored", {"blocks_scored": scored, "jev_calls": 1})
+            for block_id, score in scores:
+                self.remember(block_id, score)
+            self.count("blocks_scored", len(scores))
+            event = ("batch_scored", {"blocks_scored": len(scores), "jev_calls": 1, "payload_mode": payload_mode})
         finally:
             self.release(block_ids)
             if event is not None:  # after release: a slow history write never holds blocks in flight
@@ -622,6 +682,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
         hard_ceiling_ratio: float = HARD_CEILING_RATIO,
         cold_proactive_ratio: float = COLD_PROACTIVE_RATIO,
         send_excerpts: bool = False,
+        excerpts_allowed: Callable[[], bool] | None = None,
         history_path: Path | str | None = None,
         history_service: AsyncDecisionService | None = None,
         _shared: _SharedScorer | None = None,
@@ -630,7 +691,8 @@ class CacheLockedContextEngine(_ContextEngineBase):
             if client_factory is None:
                 raise ValueError("client_factory is required")
             _shared = _SharedScorer(
-                client_factory, enabled, service, clock, history_path, history_service=history_service
+                client_factory, enabled, service, clock, send_excerpts, excerpts_allowed,
+                history_path, history_service=history_service,
             )
         if _INHERITS_COMPRESSOR:
             # Model and window arrive later through update_model(); quiet keeps construction silent.
@@ -641,7 +703,6 @@ class CacheLockedContextEngine(_ContextEngineBase):
         self.warm_cache_tokens = int(warm_cache_tokens)
         self.hard_ceiling_ratio = hard_ceiling_ratio
         self.cold_proactive_ratio = cold_proactive_ratio
-        self.send_excerpts = bool(send_excerpts)
         # A CacheWindow, its payload, or an agent Hermes' prompt-cache clock can read; None = own estimate.
         self.cache_clock_source: Any = None
         self.last_prompt_tokens = 0
@@ -675,12 +736,16 @@ class CacheLockedContextEngine(_ContextEngineBase):
         self._last_phase_key: tuple[str, Any, int] | None = None
 
     # -- per-agent copies -------------------------------------------------
+    @property
+    def send_excerpts(self) -> bool:
+        return self._shared.can_send_excerpts()
+
     def clone_for_agent(self) -> CacheLockedContextEngine:
         """Fresh token/cache state; the scorer, worker pool, scores and counters stay shared."""
         clone = type(self)(
             cache_ttl_seconds=self.cache_ttl_seconds, warm_cache_tokens=self.warm_cache_tokens,
             hard_ceiling_ratio=self.hard_ceiling_ratio, cold_proactive_ratio=self.cold_proactive_ratio,
-            send_excerpts=self.send_excerpts, _shared=self._shared,
+            _shared=self._shared,
         )
         for attr in ("model_thresholds", "_config_threshold_percent", "_base_threshold_percent"):
             if attr in self.__dict__:
@@ -854,6 +919,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
                 return None
             names = _tool_names(messages)
             ages = _users_after(messages)
+            send_excerpts = self.send_excerpts
             blocks: list[dict[str, Any]] = []
             block_ids: list[str] = []
             for index in _middle_indices(messages, self.protect_first_n, self.protect_last_n):
@@ -876,7 +942,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
                 block: dict[str, Any] = {"role": role}
                 if role == "tool":
                     block["tool_name"] = _tool_name(message, names)
-                if self.send_excerpts:
+                if send_excerpts:
                     excerpt = self._excerpt(text, head_tail=role != "user")
                     if excerpt is None:
                         shared.remember(block_id, None)  # restricted or unredactable: keep local, never resend

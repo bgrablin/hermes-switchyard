@@ -56,10 +56,10 @@ class ActivityNoticeTests(HermesHomeTestCase):
                    return_value="x"):
             self.assertEqual(transform(result="éé", **scope), "x")
             self.assertTrue(ctx.sent.wait(1))
-            self.assertEqual(ctx.posted, ["Switchyard: trimmed 3 B · 1 tool result · /switchyard wow"])
+            self.assertEqual(ctx.posted, ["─╱ Switchyard: trimmed 3 B · 1 tool result · /switchyard wow"])
             self.assertEqual(transform(result="ééé", **scope), "x")
             self.assertTrue(ctx.handle.changed.wait(1))
-            self.assertEqual(ctx.handle.lines, ["Switchyard: trimmed 8 B · 2 tool results · /switchyard wow"])
+            self.assertEqual(ctx.handle.lines, ["─╱ Switchyard: trimmed 8 B · 2 tool results · /switchyard wow"])
 
     def test_registered_local_skill_then_projection_share_one_notice(self):
         ctx = _Context({
@@ -79,7 +79,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
                 result = callback(**scope, user_message="Help with docker management", conversation_history=[])
         self.assertEqual(result["metadata"]["skill_recommendation"]["status"], "loaded")
         self.assertTrue(ctx.sent.wait(2))
-        self.assertRegex(ctx.posted[0], r"^Switchyard: preloaded skill · docker-management · \d+ ms · /switchyard wow$")
+        self.assertRegex(ctx.posted[0], r"^─╱ Switchyard: preloaded skill · docker-management · \d+ ms · /switchyard wow$")
         with patch("hermes_switchyard.predictive_projection.PredictiveProjector.transform_tool_result",
                    return_value="y"):
             transform, = ctx.callbacks["transform_tool_result"]
@@ -116,7 +116,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         # The allowed event drains any earlier queued posts before it.
         tracker.projection(scope, "x")
         self.assertTrue(ctx.sent.wait(2))
-        self.assertEqual(ctx.posted, ["Switchyard: trimmed 5 B · 1 tool result · /switchyard wow"])
+        self.assertEqual(ctx.posted, ["─╱ Switchyard: trimmed 5 B · 1 tool result · /switchyard wow"])
 
     def test_event_loop_never_uses_sync_delivery(self):
         ctx = _Context({})
@@ -157,9 +157,9 @@ class ActivityNoticeTests(HermesHomeTestCase):
             session.reset(token)
         self.assertTrue(calls.empty())
         release.set()
-        self.assertEqual(calls.get(timeout=2), ("first", "Switchyard: trimmed 3 B · 1 tool result · /switchyard wow"))
-        self.assertEqual(calls.get(timeout=2), ("first", "Switchyard: trimmed 5 B · 2 tool results · /switchyard wow"))
-        self.assertEqual(calls.get(timeout=2), ("second", "Switchyard: trimmed 1 B · 1 tool result · /switchyard wow"))
+        self.assertEqual(calls.get(timeout=2), ("first", "─╱ Switchyard: trimmed 3 B · 1 tool result · /switchyard wow"))
+        self.assertEqual(calls.get(timeout=2), ("first", "─╱ Switchyard: trimmed 5 B · 2 tool results · /switchyard wow"))
+        self.assertEqual(calls.get(timeout=2), ("second", "─╱ Switchyard: trimmed 1 B · 1 tool result · /switchyard wow"))
 
     def test_refusals_and_raised_errors_do_not_repost(self):
         for refusal in ({"ok": False}, SimpleNamespace(ok=False), RuntimeError()):
@@ -192,7 +192,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         self.assertFalse(tracker.turns)
         tracker.show_effort(**scope)
         self.assertTrue(ctx.sent.wait(2))
-        self.assertEqual(ctx.posted, ["Switchyard: effort low · /switchyard wow"])
+        self.assertEqual(ctx.posted, ["─╱ Switchyard: effort low · /switchyard wow"])
 
     def test_only_turn_scoped_extractive_compaction_can_report_tombstones(self):
         from hermes_switchyard.cache_locked_compaction import TOMBSTONE_PREFIX
@@ -221,7 +221,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         self.assertFalse(tracker.turns)
         self.assertIs(engine.compress(original, 10, **scope), result)
         self.assertTrue(ctx.sent.wait(2))
-        self.assertEqual(ctx.posted, ["Switchyard: compacted 5 B · 1 tombstone · /switchyard wow"])
+        self.assertEqual(ctx.posted, ["─╱ Switchyard: compacted 5 B · 1 tombstone · /switchyard wow"])
 
     def test_only_128_turns_and_pending_deliveries_are_retained(self):
         release = threading.Event()
@@ -266,8 +266,8 @@ class ActivityNoticeTests(HermesHomeTestCase):
         tracker.projection({**scope, "turn_id": "next"}, "xy")
         self.assertTrue(ctx.sent.wait(2))
         self.assertEqual(ctx.posted, [
-            "Switchyard: trimmed 3 B · 1 tool result · /switchyard wow",
-            "Switchyard: trimmed 1 B · 1 tool result · /switchyard wow",
+            "─╱ Switchyard: trimmed 3 B · 1 tool result · /switchyard wow",
+            "─╱ Switchyard: trimmed 1 B · 1 tool result · /switchyard wow",
         ])
 
     def test_live_surface_can_veto_a_local_looking_session(self):
@@ -284,7 +284,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         finally:
             surface.reset(token)
         self.assertTrue(ctx.sent.wait(2))
-        self.assertEqual(ctx.posted, ["Switchyard: trimmed 1 B · 1 tool result · /switchyard wow"])
+        self.assertEqual(ctx.posted, ["─╱ Switchyard: trimmed 1 B · 1 tool result · /switchyard wow"])
 
     def test_namespaced_skill_labels_render_while_malformed_colons_are_rejected(self):
         ctx = _Context({})
@@ -305,7 +305,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         self.assertTrue(ctx.sent.wait(2))
         self.assertEqual(
             ctx.posted,
-            ["Switchyard: preloaded 2 skills · hermes-security:security-audit, data:reports · 42 ms · /switchyard wow"],
+            ["─╱ Switchyard: preloaded 2 skills · hermes-security:security-audit, data:reports · 42 ms · /switchyard wow"],
         )
 
     def test_later_turns_in_same_session_edit_one_handle_in_place(self):
@@ -332,7 +332,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         tracker.projection({"session_id": "local-s1", "turn_id": "t2", "result": "xy"}, "")
         self.assertTrue(first_handle.changed.wait(2))
         self.assertEqual(len(ctx.posted), 1)
-        self.assertEqual(first_handle.lines, ["Switchyard: trimmed 2 B · 1 tool result · /switchyard wow"])
+        self.assertEqual(first_handle.lines, ["─╱ Switchyard: trimmed 2 B · 1 tool result · /switchyard wow"])
 
         # A different session gets its own independent handle.
         ctx.sent.clear()
@@ -367,9 +367,9 @@ class ActivityNoticeTests(HermesHomeTestCase):
         tracker.projection({"session_id": "local-order", "turn_id": "t2", "result": "wxyz"}, "")
         release.set()
 
-        self.assertEqual(events.get(timeout=2), ("post", "Switchyard: trimmed 3 B · 1 tool result · /switchyard wow"))
-        self.assertEqual(events.get(timeout=2), ("edit", "Switchyard: trimmed 5 B · 2 tool results · /switchyard wow"))
-        self.assertEqual(events.get(timeout=2), ("edit", "Switchyard: trimmed 4 B · 1 tool result · /switchyard wow"))
+        self.assertEqual(events.get(timeout=2), ("post", "─╱ Switchyard: trimmed 3 B · 1 tool result · /switchyard wow"))
+        self.assertEqual(events.get(timeout=2), ("edit", "─╱ Switchyard: trimmed 5 B · 2 tool results · /switchyard wow"))
+        self.assertEqual(events.get(timeout=2), ("edit", "─╱ Switchyard: trimmed 4 B · 1 tool result · /switchyard wow"))
 
     def test_only_128_session_handles_are_retained(self):
         posted = threading.Event()
@@ -439,7 +439,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         tracker.projection({"session_id": "local-resume", "turn_id": "t3", "result": "xy"}, "")
         self.assertTrue(second.changed.wait(2))
         self.assertEqual(len(posted), 2)
-        self.assertEqual(second.lines, ["Switchyard: trimmed 2 B · 1 tool result · /switchyard wow"])
+        self.assertEqual(second.lines, ["─╱ Switchyard: trimmed 2 B · 1 tool result · /switchyard wow"])
 
     def test_detached_session_mutes_turn_instead_of_looping_fresh_posts(self):
         posted = []
@@ -524,7 +524,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         self.assertRegex(card["id"], r"^sy-[0-9a-f]{24}$")
         self.assertRegex(
             card["text"],
-            r"^Switchyard: preloaded skill · docker-management · \d+ ms · trimmed 6\.3 KB \(1 tool result\) · /switchyard wow$",
+            r"^─╱ Switchyard: preloaded skill · docker-management · \d+ ms · trimmed 6\.3 KB \(1 tool result\) · /switchyard wow$",
         )
         directive = card["directive"]
         self.assertEqual(directive["name"], INLINE_CARD_DIRECTIVE)
@@ -568,7 +568,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         tracker.projection(scope1, "")
         tracker.flush_turn(**scope1)
         self.assertTrue(ctx.sent.wait(2))
-        self.assertEqual(ctx.posted, ["Switchyard: trimmed 6 B · 1 tool result · /switchyard wow"])
+        self.assertEqual(ctx.posted, ["─╱ Switchyard: trimmed 6 B · 1 tool result · /switchyard wow"])
 
         # Turns 2-4: rate_limited / timeout / post_failed stay silent (no fallback toast spam).
         for idx in (2, 3, 4):
@@ -603,7 +603,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         self.assertTrue(ctx.sent.wait(2))
         tracker.flush_turn(**scope)
         self.assertEqual(cards, [])
-        self.assertEqual(ctx.posted, ["Switchyard: trimmed 3 B · 1 tool result · /switchyard wow"])
+        self.assertEqual(ctx.posted, ["─╱ Switchyard: trimmed 3 B · 1 tool result · /switchyard wow"])
 
     def test_inline_mode_preserves_contextvars_and_guards_event_loop_and_nonlocal(self):
         marker = contextvars.ContextVar("inline_notice_marker", default="unset")
@@ -665,6 +665,11 @@ class ActivityNoticeTests(HermesHomeTestCase):
         # Anti-spoof guard: prose `::switchyard-notice{...}` carries non-empty `source`.
         self.assertRegex(source, r"source\.length\s*>\s*0[\s\S]{0,60}return\s+source")
         self.assertNotIn("dangerouslySetInnerHTML", source)
+        self.assertIn("source !== ''", source)
+        self.assertIn("@container sy-notice", source)
+        self.assertIn("prefers-reduced-motion: reduce", source)
+        self.assertIn("forced-colors: active", source)
+        self.assertIn("ctx.onDispose(removeStyle)", source)
 
     def test_desktop_plugin_passes_hermes_desktop_lint_when_hermes_available(self):
         plugin_js = Path(__file__).resolve().parent.parent / "desktop" / "plugin.js"

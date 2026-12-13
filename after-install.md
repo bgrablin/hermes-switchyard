@@ -15,7 +15,7 @@
 
 - **On by default (zero middleware):** 6 explicit Jev tools (`jev_model_route*` only recommends), background **predictive field projection** for bulky GitHub/web/MCP JSON (`0 B` tool-result egress), **automatic skill routing + predictive staging** on large auto-discovered catalogs (`>= 40` skills, `descriptions` detail; smaller auto-discovered catalogs skip with zero Jev calls unless explicit `automatic_skill_candidates` are set), and `switchyard-cache-locked` engine registration (inactive unless `context.engine: switchyard-cache-locked` is set).
 - **Opt-in (default off):** `adaptive_reasoning_effort` (can bust warm prompt caches), `computer_use_enabled`, `speculative_verification`, `cohort_delegation_routing`, and `expose_operations_skill`.
-- **What goes to Jev:** Explicit `jev_*` tools send caller inputs (`jev_session_search_rerank` redacts cards/query). Field projection sends up to 1,600 scrubbed current-message chars plus fixed field-group labels (never tool args/results). Skill routing + staging (on `>= 40`-skill auto-discovered catalogs or explicit candidate lists) send up to 4,000 scrubbed current-message chars (or the host allow-envelope payload), skill names, bounded scanned descriptions, and post-turn ≤500-char redacted summaries with up to 8 generic `tool:` / `ext:` signals. Public or sanitized inputs only; Hermes owns data classification.
+- **What goes to Jev:** Explicit `jev_*` tools send caller inputs (`jev_session_search_rerank` redacts cards/query). Field projection sends up to 4,000 scrubbed current-message characters plus fixed field-group labels (never tool arguments or results). Longer scrubbed messages skip projection. Skill routing + staging (on `>= 40`-skill auto-discovered catalogs or explicit candidate lists) send up to 4,000 scrubbed current-message chars (or the host allow-envelope payload), skill names, bounded scanned descriptions, and post-turn ≤500-char redacted summaries with up to 8 generic `tool:` / `ext:` signals. Public or sanitized inputs only; Hermes owns data classification.
 - **Privacy controls (start a fresh session after changing):**
 
   ```text
@@ -31,6 +31,7 @@
 ## Handy commands
 
 - `hermes switchyard status --json` — local readiness (if another plugin claims `switchyard`, use `hermes hermes-switchyard ...`)
-- `hermes switchyard wow` / `hermes switchyard receipt --human` — 7-day local summary and readable routing receipt
+- `hermes switchyard wow` / `hermes switchyard receipt --human` — retained activity, scoring failures and readable routing receipts
+- `hermes switchyard stats --human` — readable local counts. Set `NO_COLOR=1` for monochrome terminal output.
 - `/switchyard effort status | pin | auto` — inspect or pin session effort (when adaptive effort is opted in)
 - `hermes switchyard guide` — show this guide again (`README.md`, `docs/SETUP.md`, `docs/README.md` in the plugin folder)

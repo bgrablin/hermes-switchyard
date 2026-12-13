@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import types
 import unittest
 from unittest import mock
@@ -313,6 +314,47 @@ class SkillViewDispatchTests(HermesHomeTestCase):
             ), self.assertRaises((RuntimeError, ValueError)):
                 hermes_switchyard._load_skill_context(SKILL, task_id="task-1")
 
+    def test_discovery_excludes_setup_only_from_automatic_routing(self):
+        from hermes_switchyard import automatic
+
+        for flag in ({"setup_needed": True}, {"readiness_status": "setup_needed"}):
+            rows = [dict(CANDIDATES[0], **flag), CANDIDATES[1]]
+            calls = []
+            hook = _hook(configured_candidates=None, min_catalog_size=0, skill_loader=_loader(calls))
+            automatic.clear_skill_discovery_cache()
+            self.addCleanup(automatic.clear_skill_discovery_cache)
+            with self.subTest(flag=flag), mock.patch.object(
+                automatic, "require_host_attr", return_value=lambda: {"skills": rows}
+            ):
+                hook(user_message=TASK, session_id="s1", turn_id="t1")
+                self.assertEqual(calls, [])
+                self.assertEqual(hook.last_receipt["candidate_count"], 1)
+                explicit = hook(user_message=f"Use {SKILL}", session_id="s1", turn_id="t2")
+                self.assertEqual(explicit["metadata"]["skill_recommendation"]["status"], "explicit_override")
+
+    def test_setup_known_only_at_view_suppresses_reselection_in_this_session_until_expiry(self):
+        api = self._skills_api()
+        setup = {"success": True, "name": SKILL, "content": BODY, "setup_needed": True}
+        ready = dict(setup, setup_needed=False)
+        hook = _hook(skill_loader=self._real_skill_loader)
+        with (
+            mock.patch("hermes_switchyard.automatic.discover_available_skill_candidates", return_value=()),
+            mock.patch.object(api, "skill_view", side_effect=[setup, ready, ready]) as view,
+        ):
+            first = hook(user_message=TASK, session_id="s1", turn_id="t1")
+            self.assertEqual(first["metadata"]["skill_recommendation"]["status"], "setup_needed")
+            self.assertNotIn("context", first)
+            self.assertEqual(_history()[0]["receipt"]["consumer_status"], "setup_needed")
+            hook(user_message=TASK, session_id="s1", turn_id="t2")
+            self.assertIsNone(hook.last_receipt["selected"])
+            self.assertEqual(view.call_count, 1)
+            hook(user_message=TASK, session_id="s2", turn_id="t3")
+            self.assertEqual(hook.last_receipt["consumer_status"], "loaded")
+            with mock.patch("hermes_switchyard.automatic.time.monotonic", return_value=time.monotonic() + 301):
+                hook(user_message=TASK, session_id="s1", turn_id="t4")
+            self.assertEqual(hook.last_receipt["consumer_status"], "loaded")
+            self.assertEqual(view.call_count, 3)
+
     def test_record_raises_on_the_unchanged_stub(self):
         stub = json.dumps({"success": True, "status": "unchanged", "name": SKILL, "dedup": True})
         dispatch = mock.Mock(return_value=stub)
@@ -384,6 +426,13 @@ class RegisterWiringTests(HermesHomeTestCase):
         result = hook(user_message=TASK, session_id="s1", turn_id="t2", task_id="task-1")
         self.assertEqual(result["metadata"]["skill_recommendation"]["status"], "already_loaded")
 
+    def test_opt_in_record_can_report_setup_after_plain_view(self):
+        dispatch = mock.Mock(return_value=json.dumps({"success": True, "name": SKILL, "setup_needed": True}))
+        hook = self._automatic_hook(self._register(dict(self.SETTINGS, automatic_skill_record_skill_view=True), dispatch))
+        result = hook(user_message=TASK, session_id="s1", turn_id="t1", task_id="task-1")
+        self.assertNotIn("context", result)
+        self.assertEqual(hook.last_receipt["consumer_status"], "setup_needed")
+
 
 class RefetchObservationTests(HermesHomeTestCase):
     def _view(self, hook, name, *, result=None, session="s1", turn="t1", file_path=None):
@@ -402,6 +451,17 @@ class RefetchObservationTests(HermesHomeTestCase):
         self.assertIs(receipt["skill_refetched"], False)
         # The latest-receipt file carries no observation.
         self.assertNotIn("model_skill_views", hook.last_receipt)
+
+    def test_setup_response_is_not_a_model_load_and_a_ready_view_unblocks_routing(self):
+        hook = _hook()
+        hook(user_message=f"Use {SKILL}", session_id="s1", turn_id="t1")
+        self._view(hook, SKILL, result=json.dumps({"success": True, "setup_needed": True}))
+        self.assertEqual(_history()[0]["receipt"]["model_skill_views"], [])
+        hook(user_message=TASK, session_id="s1", turn_id="t2")
+        self.assertIsNone(hook.last_receipt["selected"])
+        self._view(hook, SKILL, turn="t2", result={"success": True, "readiness_status": "available"})
+        hook(user_message=TASK, session_id="s1", turn_id="t3")
+        self.assertEqual(hook.last_receipt["consumer_status"], "loaded")
 
     def test_repeat_view_of_the_pre_loaded_skill_is_a_refetch(self):
         hook = _hook()

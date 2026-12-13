@@ -129,7 +129,7 @@ class _Turn:
         if not primary:
             return ""
         meta.append("/switchyard wow")
-        return "Switchyard: " + " · ".join([primary, *meta])
+        return "─╱ Switchyard: " + " · ".join([primary, *meta])
 
     def card_payload(self, session_id, turn_id):
         # Inline transcript cards span the full chat column, so lead with the

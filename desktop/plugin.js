@@ -35,91 +35,115 @@ const NOTICE_CSS = `
 }
 
 .sy-notice-row {
-  display: flex;
+  --sy-accent: #69dfd2;
+  --sy-ink: var(--ui-text-primary, #e6edf4);
+  --sy-note: var(--ui-text-secondary, #b6c5d2);
+  --sy-amber: #ffb874;
+  container: sy-notice / inline-size;
   width: 100%;
   min-width: 0;
-  max-width: 100%;
-  align-items: flex-start;
-  gap: 0.375rem;
-  padding: 0.125rem 0;
-  font-size: 0.8125rem;
-  line-height: var(--conversation-line-height, 1.375rem);
-  animation: sy-notice-reveal 360ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  margin-block: 0.25rem;
+  font-size: max(13px, 0.8125rem);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  color: var(--sy-ink);
+  animation: sy-notice-reveal 240ms ease-out both;
 }
 
-.sy-notice-glyph {
+:root:not(.dark) .sy-notice-row {
+  --sy-accent: #08665f;
+  --sy-ink: var(--ui-text-primary, #162b37);
+  --sy-note: var(--ui-text-secondary, #475569);
+  --sy-amber: #96430b;
+}
+
+.sy-notice-content {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "brand primary hint" ". detail detail";
+  align-items: center;
+  gap: 0 0.875rem;
+  padding: 0.625rem 0.75rem 0.625rem 1rem;
+  border-radius: 0.45rem;
+  background: linear-gradient(105deg, color-mix(in srgb, var(--sy-accent) 9%, transparent), transparent 90%);
+}
+
+.sy-notice-content::before {
+  position: absolute;
+  content: '';
+  inset: 0.35rem auto 0.35rem 0;
+  width: 3px;
+  border-radius: 3px;
+  background: linear-gradient(#20bea8, #2ebbdc 62%, #ef9a46);
+}
+
+.sy-notice-brand {
+  grid-area: brand;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 0.875rem;
-  height: var(--conversation-line-height, 1.375rem);
-  flex-shrink: 0;
-  color: color-mix(in srgb, var(--ui-cyan, #22d3ee) 72%, #2dd4bf);
-  filter: drop-shadow(0 0 0.26rem color-mix(in srgb, var(--ui-cyan, #22d3ee) 40%, transparent));
+  gap: 0.375rem;
+  color: var(--sy-accent);
+  font-weight: 700;
+  letter-spacing: -0.015em;
 }
 
 .sy-notice-title {
-  flex-shrink: 0;
-  font-weight: 600;
-  letter-spacing: -0.005em;
-  background-image: linear-gradient(
-    105deg,
-    color-mix(in srgb, var(--ui-cyan, #2dd4bf) 75%, #14b8a6) 0%,
-    color-mix(in srgb, var(--ui-cyan, #38bdf8) 78%, var(--ui-green, #34d399)) 38%,
-    color-mix(in srgb, var(--ui-orange, #f59e0b) 82%, #fb923c) 72%,
-    color-mix(in srgb, var(--ui-cyan, #2dd4bf) 75%, #14b8a6) 100%
-  );
-  background-size: 200% 100%;
-  background-position: 0% 50%;
+  background: linear-gradient(105deg, var(--sy-accent) 12%, var(--sy-ink) 48%,
+    var(--sy-amber) 72%, var(--sy-accent) 92%) 0% 50% / 200% 100%;
   -webkit-background-clip: text;
   background-clip: text;
-  color: transparent;
-  animation: sy-notice-sheen 900ms cubic-bezier(0.2, 0.8, 0.2, 1) 1;
-}
-
-.sy-notice-body {
-  min-width: 0;
-  overflow-wrap: anywhere;
-  color: color-mix(in srgb, var(--ui-cyan, #38bdf8) 44%, var(--ui-text-tertiary, #94a3b8));
+  -webkit-text-fill-color: transparent;
+  animation: sy-notice-sheen 850ms ease-out 1;
 }
 
 .sy-notice-primary {
-  font-weight: 500;
-  color: color-mix(in srgb, var(--ui-cyan, #67e8f9) 56%, var(--ui-text-secondary, #cbd5e1));
+  grid-area: primary;
+  overflow-wrap: anywhere;
+  font-weight: 550;
 }
 
-.sy-notice-sep {
-  opacity: 0.55;
-  padding: 0 0.28rem;
+.sy-notice-detail {
+  grid-area: detail;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.125rem 1rem;
+  margin-top: 0.22rem;
+  color: var(--sy-note);
+}
+
+.sy-notice-detail > span {
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .sy-notice-hint {
-  opacity: 0.72;
+  grid-area: hint;
+  color: var(--sy-note);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.75rem;
+  font-size: inherit;
+  overflow-wrap: anywhere;
 }
 
-:root:not(.dark) .sy-notice-glyph {
-  color: color-mix(in srgb, var(--ui-cyan, #0891b2) 76%, #0f766e);
-  filter: drop-shadow(0 0 0.2rem color-mix(in srgb, var(--ui-cyan, #0891b2) 24%, transparent));
+@container sy-notice (max-width: 32rem) {
+  .sy-notice-content {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "brand hint" "primary primary" "detail detail";
+  }
+  .sy-notice-primary { margin-top: 0.25rem; }
 }
 
-:root:not(.dark) .sy-notice-title {
-  background-image: linear-gradient(
-    105deg,
-    color-mix(in srgb, var(--ui-cyan, #0f766e) 65%, #0d9488) 0%,
-    color-mix(in srgb, var(--ui-cyan, #0284c7) 75%, #0e7490) 38%,
-    color-mix(in srgb, var(--ui-orange, #d97706) 85%, #c2410c) 72%,
-    color-mix(in srgb, var(--ui-cyan, #0f766e) 65%, #0d9488) 100%
-  );
+@container sy-notice (max-width: 17rem) {
+  .sy-notice-content {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "brand" "primary" "detail" "hint";
+  }
+  .sy-notice-hint { margin-top: 0.25rem; }
 }
 
-:root:not(.dark) .sy-notice-body {
-  color: color-mix(in srgb, var(--ui-cyan, #0e7490) 46%, var(--ui-text-tertiary, #475569));
-}
-
-:root:not(.dark) .sy-notice-primary {
-  color: color-mix(in srgb, var(--ui-cyan, #0f766e) 60%, var(--ui-text-secondary, #334155));
+@media (forced-colors: active) {
+  .sy-notice-content { border-inline-start: 3px solid CanvasText; }
+  .sy-notice-title { background: none; -webkit-text-fill-color: currentColor; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -178,7 +202,7 @@ function RailSwitchGlyph() {
         cx: 13.2,
         cy: 4.5,
         r: 1.4,
-        fill: 'var(--ui-orange, #f59e0b)'
+        fill: 'var(--sy-amber)'
       }),
       jsx('circle', {
         cx: 3,
@@ -197,6 +221,7 @@ export function SwitchyardNoticeRow({ attrs, source }) {
   if (typeof source === 'string' && source.length > 0) {
     return source
   }
+  if (source !== '') return null
   const safe = attrs && typeof attrs === 'object' ? attrs : {}
   const primary = sanitizeField(safe.primary, 280)
   const detail = sanitizeField(safe.detail, 320)
@@ -204,31 +229,29 @@ export function SwitchyardNoticeRow({ attrs, source }) {
   if (!primary && !detail) {
     return null
   }
-  const bodyChildren = []
-  if (primary) {
-    bodyChildren.push(jsx('span', { className: 'sy-notice-primary', children: primary }, 'p'))
-  }
-  if (detail) {
-    if (bodyChildren.length) {
-      bodyChildren.push(jsx('span', { className: 'sy-notice-sep', 'aria-hidden': 'true', children: '\u00b7' }, 's1'))
-    }
-    bodyChildren.push(jsx('span', { children: detail }, 'd'))
-  }
-  if (hint) {
-    if (bodyChildren.length) {
-      bodyChildren.push(jsx('span', { className: 'sy-notice-sep', 'aria-hidden': 'true', children: '\u00b7' }, 's2'))
-    }
-    bodyChildren.push(jsx('span', { className: 'sy-notice-hint', children: hint }, 'h'))
-  }
-  return jsxs('div', {
+  const facts = detail.split(' · ').filter(Boolean)
+  return jsx('div', {
     className: 'sy-notice-row',
     role: 'status',
     'aria-label': `Switchyard: ${[primary, detail].filter(Boolean).join(' \u00b7 ')}`,
-    children: [
-      jsx('span', { className: 'sy-notice-glyph', children: jsx(RailSwitchGlyph, {}) }),
-      jsx('span', { className: 'sy-notice-title', children: 'Switchyard' }),
-      jsx('span', { className: 'sy-notice-body', children: bodyChildren })
-    ]
+    children: jsxs('div', {
+      className: 'sy-notice-content',
+      children: [
+        jsxs('span', {
+          className: 'sy-notice-brand',
+          children: [
+            jsx(RailSwitchGlyph, {}),
+            jsx('span', { className: 'sy-notice-title', children: 'Switchyard' })
+          ]
+        }),
+        jsx('span', { className: 'sy-notice-primary', children: primary || detail }),
+        primary && facts.length > 0 && jsx('span', {
+          className: 'sy-notice-detail',
+          children: facts.map((fact, i) => jsx('span', { children: fact }, i))
+        }),
+        hint && jsx('code', { className: 'sy-notice-hint', children: hint })
+      ]
+    })
   })
 }
 

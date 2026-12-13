@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import hermes_switchyard
+from hermes_switchyard import cache_locked_compaction as clc
 from hermes_switchyard import receipt_history, receipt_state
 from hermes_switchyard import wow
 from hermes_switchyard.automatic import build_routing_receipt
@@ -29,7 +30,7 @@ class WowCommandTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="wow-synthetic-")
         self.addCleanup(self.temp.cleanup)
         self.data = Path(self.temp.name)
-        self.data_patch = mock.patch.object(receipt_state, "_plugin_data_dir", return_value=self.data)
+        self.data_patch = mock.patch.object(wow, "_profile_data_dir", return_value=self.data)
         self.data_patch.start()
         self.addCleanup(self.data_patch.stop)
         hermes_switchyard.reset_runtime_status()
@@ -46,7 +47,18 @@ class WowCommandTests(unittest.TestCase):
     def assert_metric_pairs(self, report, expected):
         actual = {name: (metric.get("count", metric.get("value")), metric["n"])
                   for name, metric in report["metrics"].items()}
-        self.assertEqual(actual, expected)
+        # These local-only fixtures have no compaction or explicit-tool records.
+        self.assertEqual(actual, {
+            "compaction_scoring_failures": (None, 0), "compaction_preflight_errors": (None, 0),
+            "compaction_batches_dropped": (None, 0), "extractive_compactions": (None, 0),
+            "fallback_compactions": (None, 0), "costed_explicit_tool_median_latency_ms": (None, 0),
+            "hosted_attempts": (0, expected["observed_turns"][0]), "hosted_successes": (0, 0),
+            "hosted_abstentions_then_loaded": (None, 0), "loads_outside_shortlist": (None, 0),
+            "skills_deferred": (0, expected["skills_selected"][0]),
+            "skills_setup_needed": (0, expected["skills_selected"][0]),
+            "skill_load_failures": (0, expected["skills_selected"][0]),
+            **expected,
+        })
 
     def test_empty_valid_sources_report_observed_zero_without_population_claim(self):
         (self.data / "receipt-history.jsonl").write_text("")
@@ -71,6 +83,113 @@ class WowCommandTests(unittest.TestCase):
             "hosted_failures": (0, 0), "hosted_abstentions": (0, 0),
         })
         self.assertIn("retained", report["coverage"])
+
+    def test_compaction_attempts_exclude_preflight_drops_and_out_of_window_rows(self):
+        clock = datetime(2026, 9, 29, tzinfo=timezone.utc)
+        path = self.data / clc.COMPACTION_HISTORY_FILENAME
+        for event, fields in (
+            ("batch_scored", dict(jev_calls=1, payload_mode="metadata_only")),
+            ("batch_error", dict(jev_calls=1, jev_errors=1, payload_mode="excerpts",
+                                 hosted_error_detail="http_403_policy")),
+            ("batch_error", dict(jev_calls=1, jev_errors=1)),  # legacy
+            ("batch_error", dict(jev_errors=1)),
+            ("batch_dropped", {}),
+            ("extractive_compaction", {}),
+            ("fallback_compaction", {}),
+            ("batch_scored", dict(jev_calls=1, now=clock - timedelta(days=8))),
+            ("batch_error", dict(jev_calls=1, jev_errors=1, now=clock + timedelta(seconds=1))),
+        ):
+            record = clc.build_compaction_record(event, session_id="fixture-private", **{"now": clock, **fields})
+            self.assertTrue(clc.append_compaction_record(record, path=path))
+        with path.open("a") as handle:
+            handle.write('{"payload_mode":"fixture-private"}\n')
+        report = wow.build_report(data_dir=self.data, now=clock)
+        self.assertIn("compaction", report["sources"])
+        source = report["sources"]["compaction"]
+        self.assertEqual(source["state"], "partial")
+        self.assertEqual(source["first_recorded_at"], "2026-09-29T00:00:00Z")
+        self.assertEqual(source["last_recorded_at"], source["first_recorded_at"])
+        self.assertEqual(source["by_error_detail"], {"http_403_policy": 1, "unknown": 1})
+        self.assertEqual(source["by_payload_mode"]["metadata_only"], {"attempts": 1, "failures": 0})
+        metrics = report["metrics"]
+        self.assertEqual(metrics["compaction_scoring_failures"], {"count": 2, "n": 3, "status": "partial"})
+        for name in ("compaction_preflight_errors", "compaction_batches_dropped",
+                     "extractive_compactions", "fallback_compactions"):
+            self.assertEqual(metrics[name], {"count": 1, "n": 7, "status": "partial"})
+        text = wow.format_text(report)
+        self.assertIn("2/3 failed (66.7%)", text)
+        self.assertIn("http_403_policy", text)
+        self.assertIn("metadata_only", text)
+        self.assertNotIn("fixture-private", text + json.dumps(report))
+
+    def test_reading_a_fresh_profile_creates_no_plugin_data(self):
+        self.data_patch.stop()
+        with (mock.patch.object(wow, "_active_hermes_home", return_value=self.data),
+              mock.patch.object(receipt_state, "_plugin_data_dir", side_effect=AssertionError("creating accessor"))):
+            report = wow.build_report()
+        self.assertEqual(list(self.data.iterdir()), [])
+        self.assertEqual(report["sources"]["compaction"]["state"], "unavailable")
+        self.assertIsNone(report["metrics"]["compaction_scoring_failures"]["count"])
+
+    def test_hosted_abstention_followup_uses_observed_turns_and_complete_shortlists_only(self):
+        gate = dict(reasons=["needs_skill_below_threshold"], top_candidate="fixture-top",
+                    needs_skill=0.7, confidence=0.9, winning_probability=0.9, runner_up_probability=0.1)
+        for index, (views, offered) in enumerate((
+            (["fixture-other"], ["fixture-top", "fixture-next"]),
+            (["fixture-top"], ["category/fixture-top", "fixture-next"]),
+            (["fixture-other"], ["fixture-top"]),  # incomplete
+            ([], None),
+            (None, None),  # unobserved
+        )):
+            receipt = build_routing_receipt(dict(
+                hosted_attempted=True, request_count=1, hosted_gate=gate, candidate_count=252,
+                shortlist_policy="local_prefilter_shortlist", offered_count=2, excluded_count=250,
+                offered_names=offered,
+            ))
+            if views is not None:
+                receipt["model_skill_views"] = views
+            self.assertTrue(receipt_history.append_receipt_history(
+                receipt, data_dir=self.data, session_id="s1", turn_id=f"t{index}"))
+        for status in ("loaded", "load_deferred", "load_failed", "setup_needed"):
+            receipt = build_routing_receipt({"selected": "fixture-local", "source": "local"})
+            receipt.update(consumer_status=status, skill_load_verified=status == "loaded",
+                           loaded_skill="fixture-local" if status == "loaded" else None,
+                           loaded_source="local" if status == "loaded" else None)
+            self.assertTrue(receipt_history.append_receipt_history(
+                receipt, data_dir=self.data, session_id="s1", turn_id=status))
+        report = wow.build_report(data_dir=self.data)
+        metrics = report["metrics"]
+        self.assertIn("hosted_attempts", metrics)
+        for key, count, n in (
+            ("hosted_attempts", 5, 9), ("hosted_successes", 5, 5),
+            ("hosted_abstentions_then_loaded", 3, 4), ("loads_outside_shortlist", 1, 2),
+            ("skills_deferred", 1, 4), ("skill_load_failures", 1, 4), ("skills_setup_needed", 1, 4),
+        ):
+            self.assertEqual(metrics[key], {"count": count, "n": n, "status": "observed"})
+        self.assertEqual(report["sources"]["routing"]["abstention_gate_reasons"], {"needs_skill_below_threshold": 5})
+        text = wow.format_text(report)
+        self.assertIn("5/5 abstained (100.0%)", text)
+        self.assertIn("3/4", text)
+        self.assertIn("1/2", text)
+        self.assertIn("1/9 turns (11.1%)", text)
+        self.assertIn("deferred 1, setup needed 1, failed 1", text)
+        self.assertNotIn("fixture-", text + json.dumps(report))
+
+    def test_tool_latency_separates_costed_samples_from_elapsed_times_and_partial_subtotals(self):
+        from hermes_switchyard import tool_history
+
+        for ms, cost, incomplete, requests in (
+            (0.06, None, False, 1), (0.07, 0.001, True, 1), (100, 0.0, False, 1),
+            (255, 0.001, False, 1), (1000, 0.01, False, 2),
+        ):
+            record = tool_history.build_tool_record(tool_name="jev_assess", latency_ms=ms,
+                request_count=requests, cost=cost, cost_incomplete=incomplete)
+            self.assertTrue(tool_history.append_tool_record(record, data_dir=self.data))
+        report = wow.build_report(data_dir=self.data)
+        self.assertEqual(report["metrics"]["explicit_tool_median_latency_ms"]["n"], 4)
+        self.assertEqual(report["metrics"].get("costed_explicit_tool_median_latency_ms"),
+                         {"value": 177.5, "n": 2, "status": "observed"})
+        self.assertIn("177.5", wow.format_text(report))
 
     def test_mixed_receipts_have_exact_counts_denominators_and_one_call_median(self):
         clock = datetime.now(timezone.utc).replace(microsecond=0)
@@ -126,9 +245,10 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["median_latency_ms"],
                          {"value": 25.5, "n": 4, "status": "observed"})
         self.assertEqual(len(receipt_history.read_history(data_dir=self.data)), 6)
-        self.assertEqual(set(report["sources"]["routing"]), {"state"})
+        self.assertEqual(set(report["sources"]["routing"]),
+                         {"state", "first_recorded_at", "last_recorded_at", "abstention_gate_reasons"})
         self.assertEqual(set(report["sources"]["effort"]),
-                         {"state", "first_recorded_at", "last_recorded_at", "truncated"})
+                         {"state", "first_recorded_at", "last_recorded_at", "truncated", "adapter_here"})
         self.assertIs(report["sources"]["effort"]["truncated"], False)
         self.assertNotIn("skill-a", text)
         self.assertNotIn("skill-e", text)
@@ -247,6 +367,8 @@ class WowCommandTests(unittest.TestCase):
                               commands.setdefault(name, handler))
         receipt = register_reasoning_effort_adapter(ctx, enabled=False)
         self.assertEqual(receipt["mode"], "disabled")
+        self.assertEqual(json.loads(commands["switchyard"]("wow --json"))["sources"]["effort"].get("adapter_here"),
+                         "disabled")
         self.assertIn("switchyard", commands)
         self.assertEqual(json.loads(commands["switchyard"]("wow --json"))["plugin_state"],
                          "registered_here")
@@ -298,7 +420,7 @@ class WowCommandTests(unittest.TestCase):
         }, data_dir=self.data))
         path = self.data / "effort-history.jsonl"
         original = json.loads(path.read_text())
-        for key, invalid in (("schema", True), ("mode", "private-content")):
+        for key, invalid in (("schema", True), ("mode", "private-content"), ("jev_provider", ["private-content"])):
             with self.subTest(field=key):
                 path.write_text(json.dumps({**original, key: invalid}) + "\n")
                 code, output = self.command("wow", "--json")
@@ -337,13 +459,15 @@ class WowCommandTests(unittest.TestCase):
         report = wow.build_report(data_dir=self.data, now=clock)
         self.assertEqual(report["window"], {"days": 7, "from": "2026-09-22T17:00:00Z",
                                             "to": "2026-09-29T17:00:00Z"})
-        self.assertEqual(report["sources"], {"routing": {"state": "available"},
-                                             "effort": {"state": "available",
-                                                        "first_recorded_at": "2026-09-22T17:00:00Z",
-                                                        "last_recorded_at": "2026-09-29T17:00:00Z",
-                                                        "truncated": False},
-                                             "projection": {"state": "unavailable"},
-                                             "tools": {"state": "unavailable"}})
+        available = {"state": "available", "first_recorded_at": "2026-09-22T17:00:00Z",
+                     "last_recorded_at": "2026-09-29T17:00:00Z"}
+        missing = {"state": "unavailable", "first_recorded_at": None, "last_recorded_at": None}
+        self.assertEqual(report["sources"], {
+            "routing": {**available, "abstention_gate_reasons": {}},
+            "effort": {**available, "truncated": False, "adapter_here": "unknown"},
+            "projection": missing, "tools": missing,
+            "compaction": {**missing, "by_error_detail": {}, "by_payload_mode": {}},
+        })
         self.assert_metric_pairs(report, {
             "observed_turns": (2, 2), "skills_selected": (1, 2), "skills_loaded": (1, 2),
             "staged_skill_hits": (None, 0), "skills_refetched": (None, 0),
@@ -976,7 +1100,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(rc["uncosted_explicit_tool_calls"], 1)
         self.assertEqual(rc["uncosted_explicit_tool_calls_status"], "observed")
         text = wow.format_text(report)
-        self.assertIn("Explicit-tool Jev latency p50 (one-call samples, ms): 258.15 (n=2, 7d, observed)", text)
+        self.assertIn("Explicit-tool elapsed p50 (all one-request records, ms): 258.15 (n=2, 7d, observed)", text)
         self.assertIn("Recorded explicit-tool Jev cost (provider-reported): 0.000043 (2 calls costed)", text)
         self.assertIn("1 uncosted explicit Jev tool calls", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)

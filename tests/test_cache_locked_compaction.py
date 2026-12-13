@@ -25,6 +25,7 @@ import hermes_switchyard as plugin
 from hermes_switchyard import cache_locked_compaction as clc
 from hermes_switchyard import egress_redaction, host_compat
 from hermes_switchyard.async_decisions import AsyncDecisionService
+from hermes_switchyard.client import JevRequestError
 
 try:
     from test_support import HermesHomeTestCase
@@ -720,6 +721,31 @@ class RegistrationTests(HermesHomeTestCase):
             {"cache_locked_compaction": True, "cache_locked_compaction_send_excerpts": True})
         self.assertTrue(registered["engines"][0].send_excerpts)
 
+    def test_excerpt_revocation_reaches_clones_and_queued_work_without_enabling_new_sharing(self):
+        key = "cache_locked_compaction_send_excerpts"
+        registered, settings = self._register({key: True})
+        engine = registered["engines"][0].clone_for_agent()
+        service = InlineService(hold=True)
+        client = StubClient()
+        engine._shared.service = service
+        engine._shared.client_factory = lambda: client
+        engine._shared.history_path = scratch_history()
+        messages = transcript(tool_pair("c1", "terminal", "diagnostic " * 50))
+        engine.on_turn_complete(messages)
+        settings[key] = False
+        service.held.pop()()
+        self.assertFalse(client.calls)
+        self.assertFalse(engine.status()["send_excerpts"])
+        self.assertEqual(engine.status()["batches_dropped"], 1)
+        engine.on_turn_complete(messages)
+        service.held.pop()()
+        self.assertNotIn("excerpt", client.calls[0][0]["blocks"][0])
+        self.assertEqual(clc.read_compaction_history(engine._shared.history_path)[-1]["payload_mode"], "metadata_only")
+
+        registered, settings = self._register({key: False})
+        settings[key] = True
+        self.assertFalse(registered["engines"][0].send_excerpts)
+
     def test_ttl_setting_is_clamped(self):
         registered, _ = self._register({"cache_locked_compaction": True, "cache_locked_compaction_ttl_seconds": 1})
         self.assertEqual(registered["engines"][0].cache_ttl_seconds, 30.0)
@@ -1075,6 +1101,12 @@ class CompactionHistoryStoreTests(unittest.TestCase):
         for bad in (
             {**record, "excerpt": "PRIVATE_MESSAGE_TEXT"},
             {**record, "event": "excerpt_sent"},
+            {**record, "payload_mode": "PRIVATE_MESSAGE_TEXT"},
+            {**record, "payload_mode": []},
+            {**record, "hosted_error_detail": "timeout"},
+            {**record, "event": "batch_error", "jev_errors": 1, "hosted_error_detail": "PRIVATE_MESSAGE_TEXT"},
+            {**record, "event": "batch_error", "jev_errors": 1, "hosted_error_detail": {}},
+            {**record, "event": "batch_dropped", "payload_mode": "excerpts"},
             {**record, "jev_calls": -1},
             {**record, "jev_calls": True},
             {**record, "schema": 2},
@@ -1094,6 +1126,8 @@ class CompactionHistoryStoreTests(unittest.TestCase):
             "reclaimed_bytes": 0, "jev_calls": 0, "jev_errors": 0, "warm_deferrals": 0,
             "cold_proactive_triggers": 0, "extractive_compactions": 0, "fallback_compactions": 0,
             "batches_dropped": 0, "first_recorded_at": None, "last_recorded_at": None,
+            "scoring": {"attempts": 0, "failures": 0, "preflight_errors": 0,
+                        "by_error_detail": {}, "by_payload_mode": {}},
         })
         self.assertFalse(self.path.exists())  # reading never creates the file
         old = datetime.now(timezone.utc) - timedelta(days=3)
@@ -1117,6 +1151,9 @@ class CompactionHistoryStoreTests(unittest.TestCase):
             "blocks_scored": 4, "tombstones_written": 3, "reclaimed_bytes": 1_000, "jev_calls": 2,
             "jev_errors": 1, "warm_deferrals": 1, "cold_proactive_triggers": 1, "extractive_compactions": 1,
             "fallback_compactions": 1, "batches_dropped": 1,
+            "scoring": {"attempts": 2, "failures": 1, "preflight_errors": 0,
+                        "by_error_detail": {"unknown": 1},
+                        "by_payload_mode": {"unknown": {"attempts": 2, "failures": 1}}},
         })
         self.assertLess(stats["first_recorded_at"], stats["last_recorded_at"])
         recent = clc.compaction_stats(self.path, since=timedelta(days=1))
@@ -1183,6 +1220,45 @@ class CompactionHistoryEngineTests(unittest.TestCase):
     def history(self):
         return clc.read_compaction_history(self.path)
 
+    def test_policy_rejection_is_attributed_and_does_not_block_new_work(self):
+        marker = "PRIVATE_PROVIDER_TEXT"
+        client = StubClient(error=JevRequestError(marker, detail="http_403_policy"))
+        engine = make_engine(client, history_path=self.path, send_excerpts=True)
+        rejected = tool_pair("c1", "terminal", "first diagnostic " * 50)
+        engine.on_turn_complete(transcript(rejected))
+        self.assertEqual(self.history()[0].get("hosted_error_detail"), "http_403_policy")
+        self.assertEqual(self.history()[0]["payload_mode"], "excerpts")
+        client.error = None
+        engine.on_turn_complete(transcript(rejected))
+        engine.on_turn_complete(transcript(rejected + tool_pair("c2", "terminal", "new output " * 50)))
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual(len(client.calls[1][0]["blocks"]), 1)
+        self.assertIn("new output", client.calls[1][0]["blocks"][0]["excerpt"])
+        self.assertEqual(engine.compress(transcript(rejected), current_tokens=60_000), transcript(rejected))
+        self.assertNotIn(marker, self.path.read_text())
+
+    def test_transient_error_retries_on_later_turn_and_records_metadata_mode(self):
+        client = StubClient(error=TimeoutError("http_403_policy"))
+        engine = make_engine(client, history_path=self.path)
+        messages = transcript(tool_pair("c1", "terminal", "diagnostic " * 50))
+        engine.on_turn_complete(messages)
+        client.error = None
+        engine.on_turn_complete(messages)
+        failed, scored = self.history()
+        self.assertEqual(failed.get("hosted_error_detail"), "timeout")
+        self.assertEqual([r["payload_mode"] for r in (failed, scored)], ["metadata_only"] * 2)
+        self.assertEqual(scored["blocks_scored"], 1)
+        self.assertNotIn("hosted_error_detail", scored)
+
+    def test_invalid_batch_never_installs_partial_scores(self):
+        answers = {"b0_kind": {"choice": "superseded_diagnostic"}, "b0_retention": {"score": 0}}
+        engine = make_engine(StubClient(answers=answers), history_path=self.path)
+        middle = tool_pair("c1", "terminal", "first " * 100) + tool_pair("c2", "terminal", "second " * 100)
+        engine.on_turn_complete(transcript(middle))
+        self.assertEqual(engine.status()["blocks_scored"], 0)
+        self.assertEqual(self.history()[0]["hosted_error_detail"], "invalid_response")
+        self.assertEqual(engine.compress(transcript(middle), current_tokens=60_000), transcript(middle))
+
     def test_engine_events_are_recorded_with_counts_and_never_message_text(self):
         marker = "PRIVATE_TRANSCRIPT_MARKER"
         diagnostic = f"DEBUG {marker} trace — façade\n" * 120
@@ -1222,7 +1298,9 @@ class CompactionHistoryEngineTests(unittest.TestCase):
             "batch_scored", "batch_error", "batch_dropped", "warm_deferral", "warm_deferral",
             "cold_proactive_trigger", "extractive_compaction", "fallback_compaction",
         ])
-        self.assertTrue(all(set(record) == HISTORY_FIELDS for record in records))
+        self.assertEqual(set(records[0]), HISTORY_FIELDS | {"payload_mode"})
+        self.assertEqual(set(records[1]), HISTORY_FIELDS | {"payload_mode", "hosted_error_detail"})
+        self.assertTrue(all(set(record) == HISTORY_FIELDS for record in records[2:]))
         self.assertEqual([record["session_id"] for record in records],
                          ["fixture-session", "fixture-session", None, *["fixture-session"] * 5])
         self.assertEqual((records[0]["blocks_scored"], records[0]["jev_calls"]), (1, 1))

@@ -1,7 +1,11 @@
-"""Plain-text rendering for local routing receipts."""
+"""Human-readable terminal and chat displays for local Switchyard reports."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import os
+import shutil
+import sys
+import textwrap
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from . import receipt_history, receipt_state
@@ -69,6 +73,8 @@ def format_routing_receipt(
     if consumer_status == "loaded":
         source = _humanize_code(canonical["loaded_source"])
         lines.append(f"Skill load: Loaded {canonical['loaded_skill']} via {source} (verified)")
+    elif consumer_status == "setup_needed":
+        lines.append("Skill load: Setup needed (automatic preload skipped)")
     elif consumer_status == "load_failed":
         lines.append("Skill load: Failed (not verified)")
     elif consumer_status == "load_deferred":
@@ -150,3 +156,140 @@ def format_routing_history(records: Iterable[Mapping[str, Any]]) -> str:
         format_routing_receipt(record.get("receipt"), history_record=record)
         for record in records
     )
+
+
+class Display:
+    """Rail, labels and measured bars shared by interactive reports and chat."""
+
+    def __init__(self, width: int = 56, *, color: bool = False):
+        self.width = max(20, min(width, 96))
+        self.color = color
+        self.truecolor = color and os.getenv("COLORTERM") in ("truecolor", "24bit")
+
+    @classmethod
+    def terminal(cls) -> Display | None:
+        stream = sys.stdout
+        if not getattr(stream, "isatty", lambda: False)() or os.getenv("TERM") == "dumb":
+            return None
+        try:
+            "╭─╱│├╰█░".encode(getattr(stream, "encoding", None) or "ascii")
+        except (UnicodeError, LookupError):
+            return None
+        return cls(shutil.get_terminal_size().columns, color="NO_COLOR" not in os.environ)
+
+    def paint(self, text: str, code: str) -> str:
+        if not self.color or not text:
+            return text
+        if self.truecolor:
+            prefix, _, fg = code.rpartition(";")
+            rgb = {"36": "32;180;204", "33": "233;144;57", "32": "28;180;146"}.get(fg)
+            if rgb:
+                code = ("1;" if prefix else "") + "38;2;" + rgb
+        return f"\033[{code}m{text}\033[0m"
+
+    def title(self, name: str) -> str:
+        mark = self.paint("╭─", "36") + self.paint("╱", "1;33")
+        gap = "  " if len(name) + 16 <= self.width else "\n" + self.paint("│", "36") + "  "
+        return mark + self.paint(" Switchyard", "1;36") + gap + self.paint(name, "1")
+
+    def section(self, name: str) -> str:
+        if len(name) + 3 > self.width:
+            return self.row(name, tone="1")
+        rule = "─" * (min(self.width, 59) - len(name) - 5)
+        return self.paint("├─ ", "36") + self.paint(name, "1") + (self.paint("  " + rule, "2") if rule else "")
+
+    def row(self, value: str, *, tone: str = "", last: bool = False) -> str:
+        prefix = self.paint("╰─ " if last else "│  ", "36")
+        wrapped = textwrap.wrap(value, self.width - 3, break_on_hyphens=False) or [""]
+        continuation = "   " if last else self.paint("│  ", "36")
+        return prefix + ("\n" + continuation).join(
+            self.paint(line, tone) if tone else line for line in wrapped
+        )
+
+    def rate(self, label: str, count: int, total: int, *, tone: str = "36") -> str:
+        """Keep exact fractions alongside the approximate bar. Omit bars on narrow screens."""
+        fraction = f"{count}/{total}"
+        percent = f"{count / total:.1%}"
+        cells = min(16, self.width - 3 - 21 - max(9, len(fraction)) - 11)
+        if cells < 6:
+            return self.row(f"{label}  {fraction}  {percent}", tone=tone)
+        filled = round(cells * count / total)
+        bar = self.paint("█" * filled, tone) + self.paint("░" * (cells - filled), "2")
+        return (self.paint("│  ", "36") + f"{label:<21}" + bar + f"  {fraction:>9}  "
+                + self.paint(f"{percent:>6}", f"1;{tone}"))
+
+    def lines(self, text: str) -> str:
+        """Style human-readable lines only. Values cannot supply terminal controls."""
+        output = []
+        for raw in text.splitlines():
+            line = "".join(c for c in raw if c.isprintable())
+            if line.startswith(("# ", "## ")) or line == "Routing receipt":
+                output.append(self.section(line.lstrip("# ")))
+                continue
+            if line.strip().startswith("```"):
+                continue
+            label, sep, value = line.partition(": ")
+            if sep and len(label) <= min(30, self.width // 2):
+                tone = "1;33" if label in {"Warning", "Credential", "Reason", "Incomplete coverage"} else "1;36"
+                output.append(self.row(line).replace(label + sep, self.paint(label + sep, tone), 1))
+            else:
+                warn = line.startswith(("Could not", "Refusing", "[error]", "[warning]", "Warning"))
+                output.append(self.row(line, tone="33" if warn else ""))
+        return "\n".join(output)
+
+
+def command_printer(command: str, display: Display | None) -> Callable[[str], None]:
+    """Print the heading only once, even for a multi-step command."""
+    if display is None:
+        encoding = getattr(sys.stdout, "encoding", None)
+        if encoding and encoding.lower() not in ("utf-8", "utf8"):
+            return lambda text: print(text.encode(encoding, "replace").decode(encoding))
+        return print
+    heading = {
+        "receipt": "Routing", "status": "Local status", "stats": "Statistics", "test": "Connection",
+        "ensure-toolsets": "Toolsets", "lint-skills": "Skill catalog", "scan-catalog": "Catalog scan",
+    }.get(command, (command or "Help").capitalize())
+    started = False
+
+    def emit(text: str) -> None:
+        nonlocal started
+        if not started:
+            print(display.title(heading))
+            started = True
+        print(display.lines(text))
+
+    return emit
+
+
+def format_stats(stats: Mapping[str, Any]) -> str:
+    """Compact human companion to the complete stats JSON."""
+    effort = stats["reasoning_effort"]
+    projection = stats["field_projection"]
+    tools = stats["explicit_tools"]
+    return "\n".join([
+        "## Routing",
+        f"Retained: {stats['turns']} turns across {stats['sessions']} sessions",
+        f"Selected: {stats['selections']}   ·   Loaded: {stats['skill_loads']}   ·   Re-fetched: {stats['skill_refetched']}",
+        f"Hosted: {stats['hosted_attempts']} attempts   ·   {stats['hosted_failures']} failed",
+        f"Staging: {stats['staging']['shortlist_hits']} shortlist hits   ·   {stats['staging']['pivot_fallbacks']} pivots",
+        "## Effort and tools",
+        f"Effort: {effort['lowered']} lowered   ·   {effort['unchanged']} unchanged   ·   {effort['raised']} raised",
+        f"Projection: {projection['projected']} projected   ·   {projection['saved_bytes_total']:,} bytes omitted",
+        f"Explicit tools: {tools['records']} calls   ·   {tools['error_calls']} errors",
+        "Retained records only. Use stats --json for the full breakdown.",
+    ])
+
+
+def format_scan(report: Mapping[str, Any]) -> str:
+    """Keep arbitrary file names in the machine report, away from the terminal."""
+    coverage = "complete" if report["coverage_complete"] else "incomplete"
+    lines = [f"Coverage: {coverage}   ·   {len(report['files'])} files   ·   {report['bytes_read']:,} bytes",
+             f"Review: {len(report['findings'])} findings   ·   {len(report['skipped'])} skipped"]
+    if report["findings"] or report["skipped"]:
+        from collections import Counter
+
+        for group, field in (("findings", "rule"), ("skipped", "reason")):
+            counts = Counter(item[field] for item in report[group])
+            lines.extend(f"{key}: {n}" for key, n in sorted(counts.items()))
+        lines.append("Omit --human for individual paths and hashes.")
+    return "\n".join(lines)

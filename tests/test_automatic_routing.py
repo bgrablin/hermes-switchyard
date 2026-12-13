@@ -483,6 +483,11 @@ class SessionLoadedExclusionTests(HermesHomeTestCase):
         view = {"id": "call-view", "type": "function", "function": {"name": "skill_view", "arguments": "{}"}}
         search = {"id": "call-search", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}
         not_loaded = {
+            "needs setup despite content": [calls(view), {
+                "role": "tool", "tool_call_id": "call-view",
+                "content": _json.dumps({"success": True, "name": audit, "content": "Setup instructions",
+                                        "readiness_status": "setup_needed"}),
+            }],
             "no call id": [{"role": "tool", "content": payload}],
             "no matching skill_view call": [calls(view), answer("call-other")],
             "answers a web_search call": [calls(search), answer("call-search")],
