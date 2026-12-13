@@ -80,6 +80,17 @@ def _shard(refs):
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_installed_replay_finishes_before_parallel_work_and_runs_exactly_once(self):
+        replay = _refs("test_live_effort_replay", "Case", "test_wire", "test_environment")
+        others = _refs("test_a", "Case", "test_a") + _refs("test_b", "Case", "test_b")
+        refs = others + replay
+        first, rest = runner.execution_batches(refs, build_targets(refs), 2)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(list(first[0].tests), replay)
+        self.assertEqual(len(rest), 2)
+        self.assertCountEqual([ref for shard in first + rest for ref in shard.tests], refs)
+        self.assertEqual(len(runner.execution_batches(refs, build_targets(refs), 1)), 1)
+
     def test_every_collected_test_is_scheduled_once_and_heavy_targets_start_first(self):
         refs = (
             _refs("test_mod", "Heavy", "test_slow", "test_a", "test_b", "test_c")

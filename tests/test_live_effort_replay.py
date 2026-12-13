@@ -21,6 +21,25 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class LiveEffortReplayTests(unittest.TestCase):
+    def test_timing_excludes_request_build_and_keeps_the_middleware_deadline(self):
+        now = [0.0]
+
+        def prepare():
+            now[0] += 4.0  # deliberately slow request construction
+            return {"model": "synthetic"}
+
+        def apply(request, *, duration):
+            now[0] += duration
+            return request
+
+        with patch.object(replay.time, "monotonic", side_effect=lambda: now[0]):
+            payload, elapsed = replay._timed_middleware(
+                "codex/2-after-failure", 0.5, prepare, apply, duration=1.0)
+            self.assertEqual(payload, {"model": "synthetic"})
+            self.assertEqual(elapsed, 1.0)
+            with self.assertRaisesRegex(replay.ReplayError, r"codex/2-after-failure.*1001.*1000.*4000"):
+                replay._timed_middleware("codex/2-after-failure", 0.5, prepare, apply, duration=1.001)
+
     def test_manual_replay_child_keeps_only_actual_windows_systemroot(self):
         """The hosted entry point must not pass credentials with its Windows loader root."""
         source_sha = "a" * 40

@@ -29,6 +29,22 @@ class ReplayError(RuntimeError):
     """A replay prerequisite or acceptance check failed."""
 
 
+def _timed_middleware(step: str, deadline_seconds: float, prepare, apply, **context) -> tuple[object, float]:
+    """Measure only the middleware call. Report setup separately on a deadline miss."""
+    before = time.monotonic()
+    request = prepare()
+    start = time.monotonic()
+    result = apply(request, **context)
+    elapsed = time.monotonic() - start
+    limit = deadline_seconds + 0.5
+    if elapsed > limit:
+        raise ReplayError(
+            f"{step}: middleware exceeded deadline allowance (elapsed {elapsed * 1000:.1f} ms, "
+            f"limit {limit * 1000:.1f} ms, request build {(start - before) * 1000:.1f} ms)"
+        )
+    return result, elapsed
+
+
 def _git(root: Path, *args: str) -> str:
     result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=True, text=True)
     return result.stdout.strip()
@@ -176,11 +192,11 @@ def run_installed(plugin: Path, source_sha: str, tree: str, provider: str, secre
                         is_first_turn=True, model=model, platform="cli", sender_id="", parent_session_id="")
                     captured_turns.add(turn)
                 before = controller.session_status(session).get("jev_calls", 0)
-                start = time.monotonic()
-                original = request_for(effort)
-                result = apply_llm_request_middleware(original, provider=route, model=model,
-                    api_mode=api_mode, session_id=session, task_id=session, turn_id=turn)
-                elapsed = time.monotonic() - start
+                result, elapsed = _timed_middleware(
+                    f"{label}/{name}", controller.deadline_seconds, lambda: request_for(effort),
+                    apply_llm_request_middleware, provider=route, model=model,
+                    api_mode=api_mode, session_id=session, task_id=session, turn_id=turn,
+                )
                 payload = result.payload
                 sent = wire(payload)
                 decision = module.last_receipt()
@@ -188,8 +204,6 @@ def run_installed(plugin: Path, source_sha: str, tree: str, provider: str, secre
                 ladder = ["low", "medium", "high", "xhigh", "max"] if label == "codex" else ["low", "medium", "high", "max"]
                 if ladder.index(sent) > ladder.index(effort):
                     raise ReplayError(f"{label}/{name}: sent effort exceeded requested")
-                if elapsed > controller.deadline_seconds + 0.5:
-                    raise ReplayError(f"{label}/{name}: middleware exceeded deadline allowance")
                 return {"source_sha": source_sha, "source_tree": tree, "provider": route,
                     "step": name, "requested": effort, "sent": sent,
                     "reason": decision.get("reason_code"), "jev_called": after > before,
