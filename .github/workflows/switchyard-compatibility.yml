@@ -1,12 +1,7 @@
 name: Switchyard compatibility
 
-# CI coverage and retention:
-# - Every PR retains the required Ubuntu / Python 3.14 native Hermes check
-#   (upstream Hermes pins runtime dependencies to Python 3.14).
-# - Main pushes and weekly/manual runs test both Ubuntu and Windows on Python 3.14.
-# - Weekly and manual runs also execute the report-only upstream HEAD job.
-# - One compatibility job defines all checks; only the planned matrix varies.
-#   tests/test_ci_contracts.py protects the event -> matrix coverage contract.
+# All events share the pinned native matrix so Windows runs before and after merge.
+# Weekly and manual runs also execute the report-only upstream HEAD job.
 on:
   push:
     branches:
@@ -29,42 +24,15 @@ env:
   HERMES_SKIP_UPDATE_CHECK: "1"
 
 jobs:
-  plan:
-    name: Plan compatibility matrix
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-    steps:
-      - name: Compute event-dependent matrix
-        id: plan
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.14"}]}'
-          elif [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            matrix='{"include":[
-              {"os":"ubuntu-latest","python-version":"3.14"},
-              {"os":"windows-latest","python-version":"3.14"}
-            ]}'
-          else
-            matrix='{"include":[
-              {"os":"ubuntu-latest","python-version":"3.14"},
-              {"os":"windows-latest","python-version":"3.14"}
-            ]}'
-          fi
-          compact="$(printf '%s' "$matrix" | tr -d '\n ')"
-          printf 'matrix=%s\n' "$compact" >> "$GITHUB_OUTPUT"
-
   compatibility:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }} / native Hermes
-    needs: plan
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.14"]
     steps:
       - name: Check out candidate source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

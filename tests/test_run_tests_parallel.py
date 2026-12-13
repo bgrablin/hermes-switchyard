@@ -80,6 +80,17 @@ def _shard(refs):
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_installed_replay_finishes_before_parallel_work_and_runs_exactly_once(self):
+        replay = _refs("test_live_effort_replay", "Case", "test_wire", "test_environment")
+        others = _refs("test_a", "Case", "test_a") + _refs("test_b", "Case", "test_b")
+        refs = others + replay
+        first, rest = runner.execution_batches(refs, build_targets(refs), 2)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(list(first[0].tests), replay)
+        self.assertEqual(len(rest), 2)
+        self.assertCountEqual([ref for shard in first + rest for ref in shard.tests], refs)
+        self.assertEqual(len(runner.execution_batches(refs, build_targets(refs), 1)), 1)
+
     def test_every_collected_test_is_scheduled_once_and_heavy_targets_start_first(self):
         refs = (
             _refs("test_mod", "Heavy", "test_slow", "test_a", "test_b", "test_c")
@@ -226,6 +237,7 @@ class ScheduleTests(unittest.TestCase):
             (home / "skills" / "logs" / "SKILL.md").write_text("nested name kept", encoding="utf-8")
 
             environment = runner._child_environment({"HERMES_HOME": str(home)}, Path(tmp) / "child")
+            self.assertEqual(environment["PYTHONIOENCODING"], "utf-8")
             private = Path(environment["HERMES_HOME"])
             self.assertNotEqual(private, home)
             self.assertEqual((private / skill.relative_to(home)).read_text(encoding="utf-8"), "fixture skill")
@@ -260,6 +272,20 @@ class ScheduleTests(unittest.TestCase):
 
 class AccountingTests(unittest.TestCase):
     TARGET = _shard(_refs("test_mod", "A", "test_one", "test_two"))
+
+    def test_unicode_shard_output_keeps_failure_summary_on_redirected_windows_streams(self):
+        outcome = runner.Outcome(self.TARGET, 1, "╭─╱ Switchyard\n", "│  failure · marker\n", 1.0, errors=1)
+        for encoding in ("cp1252", "utf-8"):
+            with self.subTest(encoding=encoding), io.TextIOWrapper(io.BytesIO(), encoding=encoding) as stream:
+                with redirect_stdout(stream):
+                    runner._print_output(outcome)
+                    code = runner.summarize(list(self.TARGET.tests), [self.TARGET], [outcome], 1.0, 1)
+                stream.flush()
+                output = stream.buffer.getvalue().decode(encoding)
+                self.assertEqual(code, 1)
+                for line in (outcome.stdout, outcome.stderr):
+                    self.assertIn(line.strip().encode(encoding, "backslashreplace").decode(encoding), output)
+                self.assertIn("FAILED (errors=1)", output)
 
     def test_parse_counts_reads_ok_and_failed_summaries(self):
         self.assertEqual(parse_counts("Ran 3 tests in 0.1s\n\nOK (skipped=1)\n"),

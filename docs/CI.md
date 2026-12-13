@@ -2,7 +2,7 @@
 
 **In short:** there are three layers of checks.
 
-1. **Offline checks on every pull request:** fast, with no network calls to Jev. The full OS and Python matrix runs on `main`, weekly, and manually.
+1. **Offline checks** run on Ubuntu and Windows for every pull request without calling Jev.
 2. **Native compatibility:** loads the plugin into a pinned, real Hermes checkout.
 3. **Live Jev checks:** manual only, behind a protected environment.
 
@@ -12,7 +12,9 @@ This repository has three separate CI boundaries. Offline checks never call Open
 
 ## Offline compatibility
 
-`.github/workflows/switchyard-compatibility.yml` runs the pinned native Hermes suite on Python 3.14. The pinned Hermes range `>=3.11,<3.15` describes the package metadata. Its runtime dependencies require Python 3.14. Pull requests run on Ubuntu. Pushes to `main`, weekly scheduled runs and manual dispatches run on both Ubuntu and Windows.
+`.github/workflows/switchyard-compatibility.yml` runs the pinned native Hermes suite on Python 3.14. The pinned Hermes range `>=3.11,<3.15` describes the package metadata. Its runtime dependencies require Python 3.14. Pull requests, pushes to `main`, weekly scheduled runs and manual dispatches share the same Ubuntu and Windows matrix.
+
+The parallel runner runs the installed synthetic effort replay once before starting the other workers. The middleware deadline excludes request construction. A timeout reports the elapsed time, limit and request construction time in milliseconds. The job fails on a deadline miss.
 
 Every compatibility run also checks out current Hermes `main` on Ubuntu, records its SHA in the job summary, and runs the approval-review and OpenRouter model-alias suites against that checkout. A failing approval test fails the workflow.
 

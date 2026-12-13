@@ -2721,7 +2721,7 @@ class ReasoningEffortController:
             try:
                 from .wow import handle_slash
 
-                return handle_slash(str(raw_args))
+                return handle_slash(str(raw_args), effort_adapter="enabled" if self.enabled else "disabled")
             except Exception:  # noqa: BLE001 -- a diagnostic command must not crash Hermes
                 return "Switchyard wow: report unavailable."
         auto_limit = (
@@ -2771,15 +2771,22 @@ class ReasoningEffortController:
                 return "Reasoning receipt: auto." + no_append_note + legacy_note + persist_note
             if len(parts) > 2 or action not in {"status", "summary", "pin", "auto"}:
                 return usage
-            if action == "status":
+            if action in {"status", "summary"}:
                 status = self.session_status()
-                text = self._format_status(status)
-                if status.get("known") and status.get("enabled"):
-                    # Lead already printed by _format_status; omit it from the embedded summary.
-                    text += "\n" + self._format_summary(status, include_lead=False)
-                return text
-            if action == "summary":
-                return self._format_summary(self.session_status())
+                lines = []
+                if action == "status":
+                    lines.extend(self._format_status(status).splitlines())
+                if action == "summary" or (status.get("known") and status.get("enabled")):
+                    lines.extend(self._format_summary(status, include_lead=action == "summary").splitlines())
+                output = []
+                for index, line in enumerate(lines):
+                    if line.startswith("Switchyard "):
+                        output.append(("╭─╱ " if not output else "├─ ") + line)
+                    elif line.startswith("    "):
+                        output.append("│  " + line)
+                    else:
+                        output.append(("╰─ " if index == len(lines) - 1 else "│  ") + line.removeprefix("  "))
+                return "\n".join(output)
             if action in {"pin", "auto"}:
                 if not self.enabled:
                     return "Adaptive reasoning effort is disabled in the plugin settings."
@@ -3887,7 +3894,7 @@ def read_effort_history(*, data_dir: Any = None, since: Any = None, now: Any = N
             continue
         try:
             record = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(record, dict) or record.get("schema") != EFFORT_HISTORY_SCHEMA:
             continue
@@ -4031,7 +4038,7 @@ def _register_report_only_command(ctx: Any, reason: str) -> bool:
             try:
                 from .wow import handle_slash
 
-                return handle_slash(str(raw_args))
+                return handle_slash(str(raw_args), effort_adapter=reason)
             except Exception:  # noqa: BLE001 -- a report must not crash Hermes
                 return "Switchyard wow: report unavailable."
         return (

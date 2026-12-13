@@ -77,72 +77,26 @@ class CiContractTests(unittest.TestCase):
         )
         self.assertIn("  cancel-in-progress: true\n", workflow)
 
-    def test_pull_request_event_plans_exactly_one_matrix_cell(self):
-        """Pin event-dependent matrix behavior without duplicating the job steps.
+    def test_pull_requests_and_main_run_the_same_native_matrix(self):
+        """Windows failures must be visible before merge. Keep both jobs blocking."""
+        from ruamel.yaml import YAML
 
-        Pull requests use one fast combo, pushes to main use the full
-        six-cell matrix, and weekly/manual runs add one non-required
-        pre-qualification cell. Reads the exact JSON the `plan` job emits for
-        each branch of its event_name guard.
-        """
-        workflow = self._workflow_text()
-        guard = re.search(
-            r'if \[ "\$\{\{ github\.event_name \}\}" = "pull_request" \]; then\n'
-            r"(?P<pr_branch>(?:.*\n)*?)"
-            r"          elif .*schedule.*workflow_dispatch.*\n"
-            r"(?P<prequal_branch>(?:.*\n)*?)"
-            r"          else\n"
-            r"(?P<default_branch>(?:.*\n)*?)"
-            r"          fi\n",
-            workflow,
-        )
-        if guard is None:
-            self.fail(
-                "compatibility workflow's plan job is missing the "
-                "event-dependent matrix guard; the fast PR gate or the "
-                "pre-qualification lane may have regressed"
-            )
-
-        def matrix_cells(branch: str) -> list[tuple[str, str]]:
-            matrix = "".join(
-                re.findall(
-                    r'\{"os":"[^"]+","python-version":"[^"]+"\}',
-                    branch,
-                )
-            )
-            return re.findall(
-                r'\{"os":"([^"]+)","python-version":"([^"]+)"\}',
-                matrix,
-            )
-
-        pr_cells = matrix_cells(guard.group("pr_branch"))
-        prequal_cells = matrix_cells(guard.group("prequal_branch"))
-        default_cells = matrix_cells(guard.group("default_branch"))
-        required_cells = [
-            ("ubuntu-latest", "3.14"),
-            ("windows-latest", "3.14"),
-        ]
-
-        self.assertEqual(
-            pr_cells,
-            [("ubuntu-latest", "3.14")],
-            "pull_request events must plan exactly one fast combo",
-        )
-        self.assertEqual(
-            sorted(default_cells),
-            sorted(required_cells),
-            "push events must plan the Ubuntu and Windows Python 3.14 matrix",
-        )
-        self.assertEqual(
-            sorted(prequal_cells),
-            sorted(required_cells),
-            "schedule and workflow_dispatch events must plan the Ubuntu and Windows Python 3.14 matrix",
-        )
-        self.assertNotIn(
-            "continue-on-error: ${{ matrix.python-version == '3.14' }}",
-            workflow,
-            "Python 3.14 is now the required native Hermes runtime",
-        )
+        workflow = YAML(typ="safe", pure=True).load(self._workflow_text())
+        self.assertIsNone(workflow["on"]["pull_request"])
+        self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
+        job = workflow["jobs"]["compatibility"]
+        self.assertNotIn("if", job)
+        self.assertFalse(job.get("continue-on-error"))
+        self.assertEqual(job["runs-on"], "${{ matrix.os }}")
+        self.assertIs(job["strategy"]["fail-fast"], False)
+        self.assertEqual(job["strategy"]["matrix"], {
+            "os": ["ubuntu-latest", "windows-latest"],
+            "python-version": ["3.14"],
+        })
+        offline, = [step for step in job["steps"] if step.get("name") == "Run offline plugin checks"]
+        self.assertNotIn("if", offline)
+        self.assertFalse(offline.get("continue-on-error"))
+        self.assertIn("scripts/run_tests_parallel.py -v", offline["run"])
 
     def test_ruff_pin_matches_the_lint_configuration(self):
         """The lint runner version lives in two files; they must not drift.
@@ -418,7 +372,7 @@ class CiContractTests(unittest.TestCase):
             {"push", "pull_request", "schedule", "workflow_dispatch"},
         )
         self.assertEqual(workflow["permissions"], {"contents": "read"})
-        self.assertEqual(set(workflow["jobs"]), {"plan", "compatibility", "approval-main", "upstream-head"})
+        self.assertEqual(set(workflow["jobs"]), {"compatibility", "approval-main", "upstream-head"})
         job = workflow["jobs"]["upstream-head"]
         self.assertEqual(
             job["if"],
@@ -572,25 +526,20 @@ class CiContractTests(unittest.TestCase):
                     self._assert_setup_uv_pins(workflows)
 
     def test_compatibility_step_sequence_is_not_duplicated_across_lanes(self):
-        """Guard against a second copy of the compatibility steps (the
-
-        duplicate-lane drift risk Copilot flagged on PR #65): the fast PR
-        gate and the full matrix must be one job whose size varies by event,
-        not two jobs that can be edited independently and drift apart.
-        """
+        """Both operating systems use the same compatibility steps on every event."""
         workflow = self._workflow_text()
         self.assertEqual(
             workflow.count("- name: Run offline plugin checks"),
             1,
             "the offline-checks step must appear exactly once; a second "
             "occurrence means the compatibility steps were duplicated into "
-            "a separate job instead of driven by one event-dependent matrix",
+            "a separate job instead of driven by one shared matrix",
         )
         jobs_section = workflow.split("\njobs:\n", 1)[1]
         job_names = re.findall(r"(?m)^  ([a-zA-Z0-9_-]+):\n", jobs_section)
         self.assertEqual(
             job_names,
-            ["plan", "compatibility", "approval-main", "upstream-head"],
+            ["compatibility", "approval-main", "upstream-head"],
             "the pinned compatibility sequence must remain one job; the "
             "upstream report is a separate non-gating job",
         )

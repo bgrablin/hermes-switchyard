@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Run the same Ubuntu and Windows checks on pull requests and main. Isolate the installed effort replay and report elapsed time, limit and request preparation separately on deadline failures. (#312)
+- Keep policy-rejected blocks verbatim while cached, validate complete score batches and record typed failures and payload modes. Recheck excerpt permission before dispatch. (#307)
+- Skip known setup-incomplete skills in automatic routing and staging. Distinguish setup from load failures and deferred loads. Add a synthetic 252-skill shortlist and confidence check without changing routing thresholds. (#302, #308)
+- Show retained coverage, compaction scoring, follow-up skill loads, cost coverage and elapsed-time samples in `wow`. Add responsive terminal reports, readable `--human` summaries and a compact Desktop activity row. (#309, #310)
+- Correct the install guide's field projection limit to 4,000 scrubbed characters. (#311)
+
 ## 0.7.0 (2026-12-10)
 
 This release aligns Hermes Switchyard with Hermes Agent v1.0.0 (zero private core imports in the release archive), introduces off-critical-path helpers for predictive field projection (including `web_extract` page-chrome stripping), idle predictive skill staging, cache-phase-locked compaction (with one-step CLI/setup activation and persisted `compaction-history.jsonl`), opt-in single-pass skill routing, opt-in local activity notices (`inline` gradient card via `ctx.post_card` + `desktop/plugin.js` or `toast` via `ctx.post_message`), opt-in speculative verification, and opt-in cohort subagent routing, hardens multiplexed Hermes scoping and local telemetry across all four `wow` sources, and promotes the features individually proven net-positive across 462 live Hermes v1.0.0 feature-specific A/B turns to on by default with zero default `llm_request` or `tool_execution` middleware (each promoted feature was measured in its own isolated arm rather than as a combined all-defaults run).

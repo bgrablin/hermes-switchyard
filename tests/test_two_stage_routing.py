@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 from hermes_switchyard import egress_redaction, receipt_state
-from hermes_switchyard.automatic import _copy_redacted_jev_metadata, build_routing_receipt
+from hermes_switchyard.automatic import AutomaticSkillRecommender, _copy_redacted_jev_metadata, build_routing_receipt
 from hermes_switchyard.client import (
     EXPECTED_MODEL,
     DeadlineExceeded,
@@ -853,6 +853,46 @@ class CompactDescriptionsTests(unittest.TestCase):
 
 
 class SinglePassTests(unittest.TestCase):
+    def test_specialist_shortlist_and_confidence_gate_are_distinct(self):
+        egress_redaction._reset_for_tests(lambda text: text, loaded=True)
+        self.addCleanup(egress_redaction._reset_for_tests)
+        target = "switchyard-effectiveness-audit"
+        rows = [
+            {"name": "hermes-switchyard-operations",
+             "description": "Check Switchyard plugin status and troubleshoot its setup."},
+            *({"name": f"hermes-plugin-{i}", "description": "Review Hermes agent plugin capability and activity reports."}
+              for i in range(23)),
+            *({"name": f"generic-{i}", "description": "Generic public utility"} for i in range(227)),
+            {"name": target, "description": "Audit Jev decisions, compaction gains, routing accuracy, latency, "
+             "and intervention outcomes across profiles, configuration, workflows, and settings."},
+        ]
+        broad = "Check whether Hermes Switchyard works. Review the plugin activity report and what needs fixing."
+        specific = "Audit Switchyard routing and compaction failures in the Hermes plugin activity report."
+        unrelated = "Review the Hermes desktop plugin activity report."
+        for task, single, needs, reason in (
+            (broad, True, 0.95, "hosted_none_option"),
+            (broad, False, 0.95, None),
+            (specific, True, 0.79, "needs_skill_below_threshold"),
+            (specific, True, 0.80, None),
+            (unrelated, True, 0.95, "hosted_none_option"),
+            (unrelated, False, 0.95, "hosted_none_option"),
+        ):
+            with self.subTest(task=task, single=single, needs=needs):
+                transport = Responder(target="absent" if task == unrelated else target, needs=needs)
+                with AutomaticSkillRecommender(
+                    configured_candidates=rows, routing_mode="hosted_sanitized", hosted_mode="always",
+                    adoption_capable=True, client_factory=lambda: client_for(transport),
+                    two_stage=TwoStageConfig(single_pass=single), cache_seconds=0,
+                ) as router:
+                    receipt = build_routing_receipt(router.recommend(task))
+                self.assertEqual(receipt["selected"], None if reason else target)
+                self.assertEqual(receipt["hosted_gate"]["reasons"], [reason] if reason else [])
+                if task == broad:
+                    self.assertEqual(receipt["offered_count"], 24 if single else 252)
+                    offered = any(target in q.get("criteria", {}) for p in transport.payloads
+                                  for q in p["questions"].values())
+                    self.assertEqual(offered, not single)
+
     def test_small_descriptions_pool_sends_only_scanned_redacted_snippets_in_one_request(self):
         egress_redaction._reset_for_tests(lambda text: text.replace("hunter2", "[REDACTED]"), loaded=True)
         self.addCleanup(egress_redaction._reset_for_tests)

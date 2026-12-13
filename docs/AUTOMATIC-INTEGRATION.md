@@ -45,7 +45,9 @@ By default (`automatic_skill_hosted_detail: descriptions`), stage-two finalist s
 
 **What the main model sees:**
 
-- In `load` mode (the default), the hook calls Hermes' `skill_view` loader function for the turn's task and returns the rendered `SKILL.md` as turn context inside a frame. That function records nothing in Hermes' repeat-view dedup. A skill that still needs setup is not pre-loaded; the hook falls back to advisory context so the model sees the setup status from its own `skill_view`. It never substitutes its own file reader. The frame names the skill, says `skill_view(name="...")` already ran for this turn, asks the model not to call it again for that skill, and points at `file_path` for linked files:
+- In `load` mode (the default), the hook calls Hermes' `skill_view` loader for the turn's task. It never substitutes its own file reader. The loader itself records nothing in Hermes' repeat-view dedup. If the skill needs setup, the hook records `setup_needed` and returns metadata only. The model receives no skill context or setup instructions.
+
+- On a successful preload, the hook returns the rendered `SKILL.md` as turn context. The frame names the skill, tells the model that `skill_view(name="...")` already ran for this turn, asks it to avoid a repeat call, and points to `file_path` for linked files.
 
   ```text
   [Switchyard pre-loaded skill: "NAME"]
@@ -189,6 +191,8 @@ Automatic results expose redacted `routing_status` and `routing_reason` metadata
 - **Clean local shortlist.** A catalog of 40 or more skills, even one that fits a single request, is cut to its top 16–24 skills by local word overlap, but only when the top score reaches `0.15` and the last kept skill outscores the next, either by at least `0.03` or with every skill left out scoring at most half the top score. The cut never splits a tie, including the tie among skills with no word overlap; when no clean cut is found, catalogs that fit one request stay whole and larger catalogs fall through to the existing prefilter policy. Receipts record the cut as `local_prefilter_shortlist` with `offered_count`, `excluded_count`, and `offered_names`.
 - `names` never sends descriptions, and `excerpt` keeps its stage-two recheck.
 
+The synthetic 252-skill case in `tests/test_two_stage_routing.py` shows why a later load deserves a closer look. For a broad request the 24-skill cut omitted the specialist, while the default two-stage route offered it. A more specific request put it on the shortlist. The simulated need score then passed at 0.80 and abstained at 0.79. Both routes abstained on an unrelated task. This fixture tests candidate coverage and the existing threshold, without measuring live recall.
+
 ### Host-provided per-turn envelope
 
 A host can forward a typed allow envelope on the existing hook call:
@@ -258,7 +262,7 @@ A process started before a config change may still have the old hook and values.
 **`receipt`** emits formatted JSON by default; `--json` keeps the output compact. JSON output covers source, selection, attempt, error or skip reason, model, request, latency, usage, candidate count, shortlist policy, optional `hosted_gate` diagnostics, and capped `offered_names` (first 32 names when a shortlist trim occurred).
 
 - `--human` shows a short plain-language summary for the latest receipt or selected history records. It reports the decision, selected skill, source, skill-load result, whether Jev ran, and (when present) `hosted_gate` reasons, mismatching `top_candidate`, shortlist size from `offered_names`, and re-fetch status; task text and provider error text are not shown.
-- In `load` mode, JSON adds `consumer_status`, `loaded_skill`, `loaded_source`, and `skill_load_verified`. `consumer_status` is one of `loaded`, `load_failed`, `load_deferred`, `already_loaded` (emitted automatically when the unchanged pre-loaded skill block is still present in live session context, or via `automatic_skill_record_skill_view`; re-injected automatically after compaction or `/rewind`), `explicit_override`, or `mandatory_conflict`. The human summary marks a successful skill load as verified; that is load evidence, not task completion.
+- In `load` mode, JSON adds `consumer_status`, `loaded_skill`, `loaded_source`, and `skill_load_verified`. `consumer_status` is one of `loaded`, `setup_needed`, `load_failed`, `load_deferred`, `already_loaded` (emitted automatically when the unchanged pre-loaded skill block is still present in live session context, or via `automatic_skill_record_skill_view`; re-injected automatically after compaction or `/rewind`), `explicit_override`, or `mandatory_conflict`. The human summary marks a successful skill load as verified; that is load evidence, not task completion.
 - History records for turns with a session and turn id add `model_skill_views`: the skills the model then loaded itself with `skill_view` in that turn (`SKILL.md` views only; resolved names or names from the turn's catalog, at most 16). When Switchyard put the selected skill in context (`loaded` or `already_loaded`), `skill_refetched` says whether the model loaded that same skill again. A record without these fields was not observed. With them, a history write that failed after the last view can undercount. The latest-receipt file does not carry them.
 - `verified` is always `false`. A receipt doesn't prove the recommendation was right, that a model changed, or that a GUI task finished.
 - With no receipt yet, default/`--json` output contains a structured `no_receipt` diagnostic; `--human` prints `No automatic skill-routing receipt is available.` Both exit non-zero.
@@ -369,7 +373,8 @@ hermes switchyard setup --provider typesafe
 - **`load`** mode passes the accepted exact identifier to Hermes' supported `skill_view` loader.
 - **Naming a skill yourself** is detected **before** any selection. It's recorded as a pre-routing `explicit_override` skip with zero provider requests, and it suppresses automatic loading.
 - **Abstention and invalid output** do nothing.
-- **A loader rejection** falls back to advisory context.
+- **Setup required** excludes a skill from automatic ranking and staging when the registry reports it. Some hosts only expose readiness on `skill_view`. If a normal load or observed view reports setup, Switchyard suppresses repeat automatic picks for that profile and session for up to five minutes. A successful view marked available clears the matching hold and refreshes any cached setup flag on the next discovery. A short name can identify a path or plugin-qualified skill only when the match is unambiguous across the full active catalog, even if routing is limited to a subset. Setup instructions count as neither a verified preload nor a model load. Switchyard does not probe the catalog with extra views.
+- **Other loader rejections** fall back to advisory context.
 - **A `SKILL.md` too long for the hook context limit** is recorded as `load_deferred`, with a short pointer instead of a truncated body.
 - **Repeated delivery of the same turn** reuses the first result rather than loading again.
 

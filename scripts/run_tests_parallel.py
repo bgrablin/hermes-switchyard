@@ -4,7 +4,9 @@
 The suite is collected exactly as ``python -m unittest discover -s tests`` collects it.
 Every test module becomes one work item; the few classes that spawn many cold Hermes or
 release-builder processes are split into method groups so a single slow module cannot
-stall the tail. Methods that share a lazily cached probe stay together in one item. Work items are packed longest-first into balanced shards, one per worker
+stall the tail. Methods that share a lazily cached probe stay together in one item.
+The installed effort replay checks wall-clock deadlines and runs alone before fan-out.
+Remaining work items are packed longest-first into balanced shards, one per worker
 by default, so the run pays one cold Python start per shard rather than one per module.
 The default worker count leaves one CPU free and stays at three or fewer. Each shard runs in one child process with its own
 temporary directory and its own lightweight copy of ``HERMES_HOME``, and loads only the
@@ -289,6 +291,19 @@ def build_shards(refs: list[TestRef], targets: list[Target], count: int) -> list
     return sorted(shards, key=lambda shard: (-shard.weight, shard.name))
 
 
+def execution_batches(refs: list[TestRef], targets: list[Target], count: int) -> list[list[Shard]]:
+    """Run the deadline-sensitive installed replay without competing suite workers."""
+    module = "test_live_effort_replay"
+    isolated = [ref for ref in refs if ref.module == module]
+    if count <= 1 or not isolated or len(isolated) == len(refs):
+        return [build_shards(refs, targets, count)]
+    replay, = build_shards(isolated, [item for item in targets if item.module == module], 1)
+    replay.name = "installed-replay"
+    remaining = build_shards([ref for ref in refs if ref.module != module],
+                             [item for item in targets if item.module != module], count)
+    return [[replay], remaining]
+
+
 def parse_counts(text: str) -> dict[str, int] | None:
     """Return ran/skipped/failures/errors from a unittest summary, or None when absent."""
     ran = RAN_LINE.findall(text)
@@ -358,6 +373,8 @@ def _child_environment(base: os._Environ | dict[str, str], temp: Path) -> dict[s
     environment = dict(base)
     for name in TEMP_VARIABLES:
         environment[name] = str(temp)
+    # The parent decodes both captured pipes as UTF-8, including on Windows.
+    environment["PYTHONIOENCODING"] = "utf-8"
     environment["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
     environment["HERMES_SKIP_UPDATE_CHECK"] = "1"
     home = base.get("HERMES_HOME")
@@ -465,8 +482,14 @@ def _text(value) -> str:
 
 def _print_output(outcome: Outcome, *, stream=None) -> None:
     stream = stream or sys.stdout
-    stream.write(f"\n===== {outcome.shard.name}: stdout =====\n{outcome.stdout}")
-    stream.write(f"\n===== {outcome.shard.name}: stderr =====\n{outcome.stderr}\n")
+    for label, data in (("stdout", outcome.stdout), ("stderr", outcome.stderr)):
+        text = f"\n===== {outcome.shard.name}: {label} =====\n{data}"
+        try:
+            stream.write(text)
+        except UnicodeEncodeError:
+            # A redirected legacy Windows stream can reject a child's terminal graphics.
+            stream.write(text.encode(stream.encoding, "backslashreplace").decode(stream.encoding))
+    stream.write("\n")
     stream.flush()
 
 
@@ -481,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=default_workers(),
                         help="concurrent shard processes (default: CPU count minus one, at most 3)")
     parser.add_argument("--shards", type=int, default=0, metavar="N",
-                        help="child processes to pack the suite into (default: one per worker)")
+                        help="shards for the parallel batch (default: one per worker)")
     parser.add_argument("-v", "--verbose", action="store_true", help="print every child's full output")
     parser.add_argument("--top-slow", type=int, default=10, metavar="N")
     parser.add_argument("--timeout", type=float, default=DEFAULT_SHARD_TIMEOUT_SECONDS,
@@ -502,7 +525,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             refs = collect(python, ROOT, scratch)
             targets = build_targets(refs)
-            shards = build_shards(refs, targets, args.shards or args.workers)
+            batches = execution_batches(refs, targets, args.shards or args.workers)
+            shards = [shard for batch in batches for shard in batch]
         except RunnerError as exc:
             print(f"run_tests_parallel: {exc}", file=sys.stderr)
             return 2
@@ -510,20 +534,22 @@ def main(argv: list[str] | None = None) -> int:
               f"packed {len(targets)} items into {len(shards)} shards on {args.workers} workers", flush=True)
         outcomes: list[Outcome] = []
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = {pool.submit(run_shard_process, shard, python, ROOT, scratch, args.timeout, args.workers): shard
-                       for shard in shards}
-            for future in as_completed(futures):
-                try:
-                    outcome = future.result()
-                except Exception as exc:  # noqa: BLE001 -- report as a failed shard, keep the summary
-                    outcome = Outcome(futures[future], None, "", f"[runner] {type(exc).__name__}: {exc}\n", 0.0)
-                    outcome.problems.append(f"runner error: {type(exc).__name__}: {exc}")
-                outcomes.append(outcome)
-                print(shard_line(len(outcomes), len(shards), outcome), flush=True)
-                if args.verbose or not outcome.ok:
-                    _print_output(outcome)
-                if not outcome.ok:
-                    print(f"[runner] {outcome.shard.name}: " + "; ".join(outcome.problems), flush=True)
+            for batch in batches:
+                workers = min(args.workers, len(batch))
+                futures = {pool.submit(run_shard_process, shard, python, ROOT, scratch, args.timeout, workers): shard
+                           for shard in batch}
+                for future in as_completed(futures):
+                    try:
+                        outcome = future.result()
+                    except Exception as exc:  # noqa: BLE001 -- report as a failed shard, keep the summary
+                        outcome = Outcome(futures[future], None, "", f"[runner] {type(exc).__name__}: {exc}\n", 0.0)
+                        outcome.problems.append(f"runner error: {type(exc).__name__}: {exc}")
+                    outcomes.append(outcome)
+                    print(shard_line(len(outcomes), len(shards), outcome), flush=True)
+                    if args.verbose or not outcome.ok:
+                        _print_output(outcome)
+                    if not outcome.ok:
+                        print(f"[runner] {outcome.shard.name}: " + "; ".join(outcome.problems), flush=True)
     finally:
         print(_remove_scratch(scratch), flush=True)
 

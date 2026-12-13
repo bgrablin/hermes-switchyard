@@ -141,6 +141,7 @@ _CATALOG_FEATURE_LOCK = threading.Lock()
 # uncached discovery aside from avoiding repeat registry scans.
 _DISCOVERY_CACHE_LOCK = threading.Lock()
 _DISCOVERY_CACHE: tuple[str, float, tuple[dict[str, str], ...]] | None = None
+_DISCOVERY_GENERATION = 0
 _DISCOVERY_CACHE_MAX_AGE_SECONDS = 300.0
 
 # Stable, privacy-safe terminal states for the routing-receipt surface. These
@@ -265,9 +266,36 @@ def mentions_switchyard_topic(task: Any) -> bool:
     return _OPERATIONS_TOPIC_RE.search(_coerce_bounded_text(task, MAX_TASK_CHARS)) is not None
 
 
+def skill_needs_setup(item: Any) -> bool:
+    """Only the host's readiness signal can establish missing setup."""
+    return isinstance(item, Mapping) and (
+        bool(item.get("setup_needed")) or item.get("readiness_status") == "setup_needed"
+    )
+
+
+def _setup_identity(name: str, catalog: frozenset[str], configured: frozenset[str]) -> str:
+    """Map an alias to a routing name only when the full turn catalog agrees."""
+    routing_names = configured or catalog
+    if not catalog or name in routing_names:
+        return name
+    matches = (candidate for candidate in routing_names if receipt_state.skill_names_match(candidate, name))
+    alias = next(matches, None)
+    if alias is None or next(matches, None) is not None:
+        return name
+    # The host may list the short form and configuration the qualified one
+    # (or vice versa). A third matching name makes that pairing ambiguous.
+    if configured and any(
+        other not in (name, alias)
+        and (receipt_state.skill_names_match(other, name) or receipt_state.skill_names_match(other, alias))
+        for other in catalog
+    ):
+        return name
+    return alias
+
+
 def routing_candidate_pool(task: Any, candidates: Any) -> tuple[Any, ...]:
-    """Drop the operations guide from automatic routing unless the turn is about it."""
-    pool = tuple(candidates or ())
+    """Offer ready skills, and the operations guide only on relevant turns."""
+    pool = tuple(item for item in candidates or () if not skill_needs_setup(item))
     if mentions_switchyard_topic(task):
         return pool
     return tuple(
@@ -471,7 +499,10 @@ def _validate_candidates(raw: Any, *, limit: int | None) -> tuple[dict[str, str]
         if name in names:
             raise ValueError("automatic skill candidate names must be unique")
         names.add(name)
-        result.append({"name": name, "description": description})
+        candidate = {"name": name, "description": description}
+        if skill_needs_setup(item):
+            candidate["readiness_status"] = "setup_needed"
+        result.append(candidate)
     return tuple(result)
 
 
@@ -660,9 +691,23 @@ def _discovery_fingerprint() -> str:
 
 def clear_skill_discovery_cache() -> None:
     """Drop the in-process skills_list discovery cache (tests / forced refresh)."""
-    global _DISCOVERY_CACHE
+    global _DISCOVERY_CACHE, _DISCOVERY_GENERATION
     with _DISCOVERY_CACHE_LOCK:
+        _DISCOVERY_GENERATION += 1
         _DISCOVERY_CACHE = None
+
+
+def _invalidate_cached_setup(name: str) -> None:
+    """An available view can precede a registry fingerprint change. Refresh on next discovery."""
+    global _DISCOVERY_CACHE, _DISCOVERY_GENERATION
+    with _DISCOVERY_CACHE_LOCK:
+        # Even an empty cache can have an older skills_list() in flight.
+        _DISCOVERY_GENERATION += 1
+        if _DISCOVERY_CACHE is not None and any(
+            skill_needs_setup(row) and receipt_state.skill_names_match(row["name"], name)
+            for row in _DISCOVERY_CACHE[2]
+        ):
+            _DISCOVERY_CACHE = None
 
 
 def discover_available_skill_candidates(
@@ -685,6 +730,7 @@ def discover_available_skill_candidates(
     fingerprint = _discovery_fingerprint()
     now = time.monotonic()
     with _DISCOVERY_CACHE_LOCK:
+        generation = _DISCOVERY_GENERATION
         cached = _DISCOVERY_CACHE
         if (
             not force_refresh
@@ -709,6 +755,7 @@ def discover_available_skill_candidates(
                     [{
                         "name": item.get("name"),
                         "description": item.get("description") or item.get("name") or "",
+                        "setup_needed": skill_needs_setup(item),
                     }],
                     limit=1,
                 )[0]
@@ -720,9 +767,10 @@ def discover_available_skill_candidates(
         logger.debug("skill registry discovery failed: %s", type(exc).__name__)
         return ()
     with _DISCOVERY_CACHE_LOCK:
-        _DISCOVERY_CACHE = (
-            fingerprint, time.monotonic(), tuple(dict(candidate) for candidate in result)
-        )
+        if generation == _DISCOVERY_GENERATION:
+            _DISCOVERY_CACHE = (
+                fingerprint, time.monotonic(), tuple(dict(candidate) for candidate in result)
+            )
     return result
 
 
@@ -1177,6 +1225,7 @@ class AutomaticSkillRecommender:
         egress_policy: Any = None,
         restrict_to: Any = None,
         exclude_names: Any = None,
+        setup_needed: frozenset[str] = frozenset(),
         reuse_cached: bool = True,
     ) -> dict[str, Any]:
         """Recommend one skill. ``restrict_to`` narrows the pool; ``exclude_names`` skips already-loaded skills."""
@@ -1225,6 +1274,8 @@ class AutomaticSkillRecommender:
             except ValueError:
                 candidate_set = ()
         candidate_set = routing_candidate_pool(task_text, candidate_set)
+        if setup_needed:
+            candidate_set = tuple(item for item in candidate_set if item["name"] not in setup_needed)
         allowed = _candidate_names(restrict_to) if restrict_to is not None else None
         excluded_set = frozenset(
             name for name in (exclude_names or ()) if isinstance(name, str) and name
@@ -2171,6 +2222,10 @@ def _format_recommendation(name: str) -> str:
 DEFAULT_HOOK_CONTEXT_MAX_CHARS = 10_000
 
 
+class SkillSetupNeeded(RuntimeError):
+    """Hermes cannot load this skill until the operator completes setup."""
+
+
 class SkillAlreadyLoaded(Exception):
     """Hermes answered a recorded skill_view with its repeat-view stub."""
 
@@ -2295,6 +2350,7 @@ def _extract_tool_skill_view_name(content: Any) -> str | None:
     if (
         not isinstance(payload, Mapping)
         or payload.get("success") is not True
+        or skill_needs_setup(payload)
         or payload.get("file_path")
         or not isinstance(payload.get("content"), str)
         or not payload["content"].strip()
@@ -2439,7 +2495,7 @@ def _fits_hook_context(text: str, limit_source: Callable[[], int | None]) -> boo
     return limit is None or len(text) <= limit
 
 
-def _observed_view_name(args: Any, result: Any, catalog: frozenset[str]) -> str | None:
+def _observed_view_name(args: Any, payload: Any, catalog: frozenset[str]) -> str | None:
     """Return a persistable skill name for one model skill_view of a SKILL.md.
 
     A requested name in the turn's catalog is kept as written; otherwise only
@@ -2449,12 +2505,6 @@ def _observed_view_name(args: Any, result: Any, catalog: frozenset[str]) -> str 
     """
     if not isinstance(args, Mapping) or args.get("file_path"):
         return None
-    payload: Any = result
-    if isinstance(result, str):
-        try:
-            payload = json.loads(result)
-        except (TypeError, ValueError):
-            payload = None
     if isinstance(payload, Mapping) and payload.get("success") is not True:
         return None
     requested = args.get("name")
@@ -2702,6 +2752,7 @@ def build_pre_llm_call_hook(
     # a text-only probe may skip catalog discover for light turns (fail-open).
     early_before_discover = early_light_bypass_before_discover is True
     configured = bool(recommender.configured_candidates)
+    configured_names = _candidate_names(recommender.configured_candidates)
     consumed_turns: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
     # Per-turn skill_view observation, keyed like consumed_turns. The lock also
     # serializes history rewrites so a later view is never overwritten.
@@ -2711,6 +2762,41 @@ def build_pre_llm_call_hook(
     # session_id -> {skill name: sha256 of the pre-loaded body}, both bounded.
     preloaded: OrderedDict[str, OrderedDict[str, str]] = OrderedDict()
     preload_lock = threading.Lock()
+    # Some hosts first report readiness at skill_view. Never probe the whole
+    # registry for it or treat a generic loader error as missing setup.
+    setup_blocks: OrderedDict[tuple[Path | None, str, str], float] = OrderedDict()
+
+    def remember_setup(session: str | None, name: str) -> None:
+        if session is None:
+            return
+        key = (_active_hermes_home(), session, name)
+        with preload_lock:
+            setup_blocks[key] = time.monotonic() + _DISCOVERY_CACHE_MAX_AGE_SECONDS
+            setup_blocks.move_to_end(key)
+            while len(setup_blocks) > _PRELOAD_SESSION_LIMIT * _PRELOAD_SKILLS_PER_SESSION:
+                setup_blocks.popitem(last=False)
+
+    def clear_setup(session: str, name: str, catalog: frozenset[str]) -> None:
+        home = _active_hermes_home()
+        identity = _setup_identity(name, catalog, configured_names)
+        with preload_lock:
+            # Early bypass can record a short name before discovery. Resolve
+            # both sides against the same catalog used for this turn's filter.
+            for key in tuple(setup_blocks):
+                profile, sid, held = key
+                if profile != home or sid != session:
+                    continue
+                if _setup_identity(held, catalog, configured_names) == identity:
+                    del setup_blocks[key]
+
+    def pending_setup(session: str | None) -> frozenset[str]:
+        if session is None or not setup_blocks:
+            return frozenset()
+        home, now = _active_hermes_home(), time.monotonic()
+        with preload_lock:
+            while setup_blocks and next(iter(setup_blocks.values())) <= now:
+                setup_blocks.popitem(last=False)
+            return frozenset(name for profile, sid, name in setup_blocks if profile == home and sid == session)
 
     def on_pre_llm_call(
         *,
@@ -2865,6 +2951,8 @@ def build_pre_llm_call_hook(
             if skill_view_recorder is not None and view_task_id is not None:
                 try:
                     skill_view_recorder(name, task_id=view_task_id)
+                except SkillSetupNeeded:
+                    raise
                 except SkillAlreadyLoaded:
                     # Hermes keeps its view record after compaction or a rewind.
                     # When the live context shows our earlier copy is gone, send it.
@@ -3025,6 +3113,17 @@ def build_pre_llm_call_hook(
                     consumed_turns.popitem(last=False)
             return response
 
+        # Keep explicit instructions visible above, even for skills that need
+        # setup. Remove them before staging and ranking, including cached picks.
+        pools = (candidates, registry_for_override) if configured else (candidates,)
+        catalog_names = turn_catalog["names"]
+        setup_needed = pending_setup(session_key) | frozenset(
+            item["name"] for pool in pools for item in pool if skill_needs_setup(item)
+        )
+        if setup_needed:
+            setup_needed = frozenset(_setup_identity(name, catalog_names, configured_names) for name in setup_needed)
+            candidates = tuple(item for item in candidates if _candidate_name(item) not in setup_needed)
+
         # Small auto-discovered catalogs already fit Hermes' inline skills index
         # cheaply, so turn-start routing below the operator floor is skipped.
         if (
@@ -3175,6 +3274,7 @@ def build_pre_llm_call_hook(
             stage_mode == "zero_rtt"
             and isinstance(stage_skill, str)
             and stage_skill
+            and (not setup_needed or _setup_identity(stage_skill, catalog_names, configured_names) not in setup_needed)
             and (consumer_mode != "load" or recommender.adoption_capable)
         ):
             # The staged skill was chosen off-path after the previous turn; this
@@ -3206,6 +3306,7 @@ def build_pre_llm_call_hook(
                 "turn_egress_policy": turn_egress_policy,
                 "egress_policy": egress_policy,
                 "exclude_names": session_loaded,
+                "setup_needed": setup_needed,
             }
             shortlist = stage_mode == "shortlist" and stage_pool is not None
             deadline = recommender.deadline_seconds if shortlist else None
@@ -3293,6 +3394,10 @@ def build_pre_llm_call_hook(
                         delivery_status="delivered",
                         adoption_status="not_adopted" if status == "load_deferred" else "adopted",
                     )
+                except SkillSetupNeeded:
+                    remember_setup(session_key, selected)
+                    status, loaded_context = "setup_needed", None
+                    contract = build_consumption_contract(delivery_status="skipped", adoption_status="suppressed")
                 except Exception:  # noqa: BLE001 -- consumer fails closed to advisory context
                     logger.warning("automatic skill consumer rejected %s", selected, exc_info=True)
                     status, loaded_context = "load_failed", None
@@ -3323,6 +3428,8 @@ def build_pre_llm_call_hook(
                     ):
                         loaded_context = combined
                         also_loaded.append({"name": extra, "status": extra_status})
+                except SkillSetupNeeded:
+                    remember_setup(session_key, extra)
                 except Exception:  # noqa: BLE001 -- the extra skill is optional
                     logger.debug("extra skill was not pre-loaded: %s", extra, exc_info=True)
             loaded_once = status == "loaded"
@@ -3355,7 +3462,7 @@ def build_pre_llm_call_hook(
             # mandatory conflicts omit recommendation context (same as
             # explicit_override). Advisory fallback is only for load_failed;
             # load_deferred and already_loaded carry their own short context.
-            if status == "mandatory_conflict":
+            if status in {"mandatory_conflict", "setup_needed"}:
                 response = {"metadata": metadata}
             else:
                 response = {
@@ -3403,9 +3510,25 @@ def build_pre_llm_call_hook(
                 state = observed_turns.get((session_id, turn_id))
                 if state is None:
                     return None
-                name = _observed_view_name(args, result, state["catalog"])
+                payload = result
+                if isinstance(result, str):
+                    try:
+                        payload = json.loads(result)
+                    except ValueError:
+                        payload = None
+                name = _observed_view_name(args, payload, state["catalog"])
+                if name is None:
+                    return None
+                # Preserve the host's view name in receipts. Setup state uses the
+                # same identity as the automatic loader, even with a configured subset.
+                if skill_needs_setup(payload):
+                    remember_setup(session_id, _setup_identity(name, state["catalog"], configured_names))
+                    return None
+                if isinstance(payload, Mapping) and payload.get("readiness_status") == "available":
+                    clear_setup(session_id, name, state["catalog"])
+                    _invalidate_cached_setup(name)
                 views = state["views"]
-                if name is None or name in views or len(views) >= receipt_state.MAX_MODEL_SKILL_VIEWS:
+                if name in views or len(views) >= receipt_state.MAX_MODEL_SKILL_VIEWS:
                     return None
                 # Keep the view only once it is written, so a lost write is
                 # retried by the next view instead of silently dropped.
