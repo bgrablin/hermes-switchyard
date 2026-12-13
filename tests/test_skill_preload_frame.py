@@ -463,6 +463,59 @@ class RefetchObservationTests(HermesHomeTestCase):
         hook(user_message=TASK, session_id="s1", turn_id="t3")
         self.assertEqual(hook.last_receipt["consumer_status"], "loaded")
 
+    def test_setup_and_available_views_share_the_routing_catalog_identity(self):
+        for qualified in (f"devops/{SKILL}", f"plugin:{SKILL}"):
+            for blocked, ready in ((SKILL, qualified), (qualified, SKILL)):
+                with self.subTest(blocked=blocked, ready=ready), mock.patch(
+                    "hermes_switchyard.automatic.discover_available_skill_candidates", return_value=CANDIDATES
+                ):
+                    hook = _hook(configured_candidates=[dict(CANDIDATES[0], name=qualified)])
+                    hook(user_message=f"Use {qualified}", session_id="s1", turn_id="t1")
+                    self._view(hook, blocked, result={"success": True, "name": SKILL, "setup_needed": True})
+                    hook(user_message=TASK, session_id="s1", turn_id="t2")
+                    self.assertIsNone(hook.last_receipt["selected"])
+                    self._view(hook, ready, turn="t2", result={
+                        "success": True, "name": SKILL, "readiness_status": "available",
+                    })
+                    hook(user_message=TASK, session_id="s1", turn_id="t3")
+                    self.assertEqual(hook.last_receipt["selected"], qualified)
+
+    def test_ambiguous_short_name_cannot_clear_a_specific_setup_hold(self):
+        qualified = f"devops/{SKILL}"
+        catalog = [dict(CANDIDATES[0], name=qualified), dict(CANDIDATES[1], name=f"other/{SKILL}")]
+        with mock.patch("hermes_switchyard.automatic.discover_available_skill_candidates", return_value=()):
+            hook = _hook(configured_candidates=catalog)
+            hook(user_message=f"Use {qualified}", session_id="s1", turn_id="t1")
+            self._view(hook, qualified, result={"success": True, "setup_needed": True})
+            self._view(hook, SKILL, result={"success": True, "name": SKILL, "readiness_status": "available"})
+            hook(user_message=TASK, session_id="s1", turn_id="t2")
+            self.assertEqual(hook.last_receipt["candidate_count"], 1)
+            self.assertNotEqual(hook.last_receipt["selected"], qualified)
+
+    def test_available_view_refreshes_stale_discovery_without_a_fingerprint_change(self):
+        from hermes_switchyard import automatic
+
+        catalog = [dict(CANDIDATES[0], name=f"devops/{SKILL}", setup_needed=True), CANDIDATES[1]]
+        listing = mock.Mock(return_value={"skills": catalog})
+        automatic.clear_skill_discovery_cache()
+        self.addCleanup(automatic.clear_skill_discovery_cache)
+        hook = _hook(configured_candidates=None, min_catalog_size=0)
+        with (mock.patch.object(automatic, "_discovery_fingerprint", return_value="same-profile"),
+              mock.patch.object(automatic, "require_host_attr", return_value=listing)):
+            hook(user_message=TASK, session_id="s1", turn_id="t1")
+            self.assertIsNone(hook.last_receipt["selected"])
+            catalog[0]["setup_needed"] = False
+            self._view(hook, CANDIDATES[1]["name"], result={"success": True, "readiness_status": "available"})
+            hook(user_message=TASK, session_id="s1", turn_id="t2")
+            listing.assert_called_once()
+            self.assertIsNone(hook.last_receipt["selected"])
+            self._view(hook, SKILL, turn="t2", result={
+                "success": True, "name": SKILL, "readiness_status": "available",
+            })
+            hook(user_message=TASK, session_id="s1", turn_id="t3")
+            self.assertEqual(hook.last_receipt["selected"], catalog[0]["name"])
+            self.assertEqual(listing.call_count, 2)
+
     def test_repeat_view_of_the_pre_loaded_skill_is_a_refetch(self):
         hook = _hook()
         hook(user_message=TASK, session_id="s1", turn_id="t1")

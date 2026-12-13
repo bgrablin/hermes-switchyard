@@ -45,7 +45,7 @@ By default (`automatic_skill_hosted_detail: descriptions`), stage-two finalist s
 
 **What the main model sees:**
 
-- In `load` mode (the default), the hook calls Hermes' `skill_view` loader function for the turn's task and returns the rendered `SKILL.md` as turn context inside a frame. That function records nothing in Hermes' repeat-view dedup. A skill that still needs setup is not pre-loaded; the hook falls back to advisory context so the model sees the setup status from its own `skill_view`. It never substitutes its own file reader. The frame names the skill, says `skill_view(name="...")` already ran for this turn, asks the model not to call it again for that skill, and points at `file_path` for linked files:
+- In `load` mode (the default), the hook calls Hermes' `skill_view` loader function for the turn's task and returns the rendered `SKILL.md` as turn context inside a frame. That function records nothing in Hermes' repeat-view dedup. If the skill needs setup, the hook records `setup_needed` and withholds the setup instructions from the preload. It never substitutes its own file reader. The frame names the skill, says `skill_view(name="...")` already ran for this turn, asks the model not to call it again for that skill, and points at `file_path` for linked files:
 
   ```text
   [Switchyard pre-loaded skill: "NAME"]
@@ -371,7 +371,7 @@ hermes switchyard setup --provider typesafe
 - **`load`** mode passes the accepted exact identifier to Hermes' supported `skill_view` loader.
 - **Naming a skill yourself** is detected **before** any selection. It's recorded as a pre-routing `explicit_override` skip with zero provider requests, and it suppresses automatic loading.
 - **Abstention and invalid output** do nothing.
-- **Setup required** excludes a skill from automatic ranking and staging when the registry reports it. Some hosts only expose readiness on `skill_view`. If a normal load or observed view reports setup, Switchyard suppresses repeat automatic picks for that profile and session for up to five minutes. A subsequent available view clears the hold. Setup instructions count as neither a verified preload nor a model load. Switchyard does not probe the catalog with extra views.
+- **Setup required** excludes a skill from automatic ranking and staging when the registry reports it. Some hosts only expose readiness on `skill_view`. If a normal load or observed view reports setup, Switchyard suppresses repeat automatic picks for that profile and session for up to five minutes. A successful view marked available clears the hold and refreshes any cached setup flag on the next discovery. A short name can identify a path or plugin-qualified skill when it matches a single catalog entry. Setup instructions count as neither a verified preload nor a model load. Switchyard does not probe the catalog with extra views.
 - **Other loader rejections** fall back to advisory context.
 - **A `SKILL.md` too long for the hook context limit** is recorded as `load_deferred`, with a short pointer instead of a truncated body.
 - **Repeated delivery of the same turn** reuses the first result rather than loading again.

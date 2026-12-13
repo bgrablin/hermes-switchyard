@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import json
 import queue
+import subprocess
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -657,19 +658,12 @@ class ActivityNoticeTests(HermesHomeTestCase):
         self.assertEqual(seen[0][0], "session-ctx-ok")
 
     def test_desktop_plugin_guards_against_prose_spoofing(self):
-        plugin_js = Path(__file__).resolve().parent.parent / "desktop" / "plugin.js"
-        self.assertTrue(plugin_js.is_file(), "desktop/plugin.js must exist")
-        source = plugin_js.read_text(encoding="utf-8")
-        self.assertIn(f"'{INLINE_CARD_DIRECTIVE}'", source)
-        self.assertIn("TRANSCRIPT_DIRECTIVE_AREA", source)
-        # Anti-spoof guard: prose `::switchyard-notice{...}` carries non-empty `source`.
-        self.assertRegex(source, r"source\.length\s*>\s*0[\s\S]{0,60}return\s+source")
-        self.assertNotIn("dangerouslySetInnerHTML", source)
-        self.assertIn("source !== ''", source)
-        self.assertIn("@container sy-notice", source)
-        self.assertIn("prefers-reduced-motion: reduce", source)
-        self.assertIn("forced-colors: active", source)
-        self.assertIn("ctx.onDispose(removeStyle)", source)
+        runner = Path(__file__).resolve().parent / "fixtures" / "desktop_notice.mjs"
+        result = subprocess.run(
+            ["node", "--experimental-vm-modules", str(runner), INLINE_CARD_DIRECTIVE],
+            capture_output=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_desktop_plugin_passes_hermes_desktop_lint_when_hermes_available(self):
         plugin_js = Path(__file__).resolve().parent.parent / "desktop" / "plugin.js"

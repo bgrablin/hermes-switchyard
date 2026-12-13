@@ -272,6 +272,15 @@ def skill_needs_setup(item: Any) -> bool:
     )
 
 
+def _setup_identity(name: str, catalog: frozenset[str]) -> str:
+    """Resolve a host alias without conflating two skills that share a basename."""
+    if name in catalog:
+        return name
+    matches = (candidate for candidate in catalog if receipt_state.skill_names_match(candidate, name))
+    first = next(matches, None)
+    return first if first is not None and next(matches, None) is None else name
+
+
 def routing_candidate_pool(task: Any, candidates: Any) -> tuple[Any, ...]:
     """Offer ready skills, and the operations guide only on relevant turns."""
     pool = tuple(item for item in candidates or () if not skill_needs_setup(item))
@@ -673,6 +682,17 @@ def clear_skill_discovery_cache() -> None:
     global _DISCOVERY_CACHE
     with _DISCOVERY_CACHE_LOCK:
         _DISCOVERY_CACHE = None
+
+
+def _invalidate_cached_setup(name: str) -> None:
+    """An available view can precede a registry fingerprint change. Refresh on next discovery."""
+    global _DISCOVERY_CACHE
+    with _DISCOVERY_CACHE_LOCK:
+        if _DISCOVERY_CACHE is not None and any(
+            skill_needs_setup(row) and receipt_state.skill_names_match(row["name"], name)
+            for row in _DISCOVERY_CACHE[2]
+        ):
+            _DISCOVERY_CACHE = None
 
 
 def discover_available_skill_candidates(
@@ -2715,6 +2735,7 @@ def build_pre_llm_call_hook(
     # a text-only probe may skip catalog discover for light turns (fail-open).
     early_before_discover = early_light_bypass_before_discover is True
     configured = bool(recommender.configured_candidates)
+    configured_names = _candidate_names(recommender.configured_candidates)
     consumed_turns: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
     # Per-turn skill_view observation, keyed like consumed_turns. The lock also
     # serializes history rewrites so a later view is never overwritten.
@@ -3068,10 +3089,12 @@ def build_pre_llm_call_hook(
         # Keep explicit instructions visible above, even for skills that need
         # setup. Remove them before staging and ranking, including cached picks.
         pools = (candidates, registry_for_override) if configured else (candidates,)
+        routing_names = configured_names or turn_catalog["names"]
         setup_needed = pending_setup(session_key) | frozenset(
             item["name"] for pool in pools for item in pool if skill_needs_setup(item)
         )
         if setup_needed:
+            setup_needed = frozenset(_setup_identity(name, routing_names) for name in setup_needed)
             candidates = tuple(item for item in candidates if _candidate_name(item) not in setup_needed)
 
         # Small auto-discovered catalogs already fit Hermes' inline skills index
@@ -3224,7 +3247,7 @@ def build_pre_llm_call_hook(
             stage_mode == "zero_rtt"
             and isinstance(stage_skill, str)
             and stage_skill
-            and stage_skill not in setup_needed
+            and (not setup_needed or _setup_identity(stage_skill, routing_names) not in setup_needed)
             and (consumer_mode != "load" or recommender.adoption_capable)
         ):
             # The staged skill was chosen off-path after the previous turn; this
@@ -3469,11 +3492,15 @@ def build_pre_llm_call_hook(
                 name = _observed_view_name(args, payload, state["catalog"])
                 if name is None:
                     return None
+                # Preserve the host's view name in receipts. Setup state uses the
+                # same identity as the automatic loader, even with a configured subset.
+                routing_names = configured_names or state["catalog"]
                 if skill_needs_setup(payload):
-                    remember_setup(session_id, name)
+                    remember_setup(session_id, _setup_identity(name, routing_names))
                     return None
                 if isinstance(payload, Mapping) and payload.get("readiness_status") == "available":
-                    remember_setup(session_id, name, needed=False)
+                    remember_setup(session_id, _setup_identity(name, routing_names), needed=False)
+                    _invalidate_cached_setup(name)
                 views = state["views"]
                 if name in views or len(views) >= receipt_state.MAX_MODEL_SKILL_VIEWS:
                     return None
