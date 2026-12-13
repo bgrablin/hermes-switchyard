@@ -492,6 +492,21 @@ class RefetchObservationTests(HermesHomeTestCase):
             self.assertEqual(hook.last_receipt["candidate_count"], 1)
             self.assertNotEqual(hook.last_receipt["selected"], qualified)
 
+    def test_configured_subset_cannot_hide_an_ambiguous_view(self):
+        qualified = f"devops/{SKILL}"
+        catalog = [dict(CANDIDATES[0], name=qualified), dict(CANDIDATES[1], name=f"other/{SKILL}")]
+        with mock.patch("hermes_switchyard.automatic.discover_available_skill_candidates", return_value=catalog):
+            hook = _hook(configured_candidates=catalog[:1])
+            hook(user_message=f"Use {qualified}", session_id="s1", turn_id="t1")
+            self._view(hook, qualified, result={"success": True, "setup_needed": True})
+            ready = {"success": True, "name": SKILL, "readiness_status": "available"}
+            self._view(hook, SKILL, result=ready)
+            hook(user_message=TASK, session_id="s1", turn_id="t2")
+            self.assertIsNone(hook.last_receipt["selected"])
+            self._view(hook, qualified, turn="t2", result=ready)
+            hook(user_message=TASK, session_id="s1", turn_id="t3")
+            self.assertEqual(hook.last_receipt["selected"], qualified)
+
     def test_available_view_refreshes_stale_discovery_without_a_fingerprint_change(self):
         from hermes_switchyard import automatic
 
@@ -515,6 +530,35 @@ class RefetchObservationTests(HermesHomeTestCase):
             hook(user_message=TASK, session_id="s1", turn_id="t3")
             self.assertEqual(hook.last_receipt["selected"], catalog[0]["name"])
             self.assertEqual(listing.call_count, 2)
+
+    def test_inflight_discovery_cannot_cache_setup_after_an_available_view(self):
+        from hermes_switchyard import automatic
+
+        self.addCleanup(automatic.clear_skill_discovery_cache)
+        stale = {"skills": [dict(CANDIDATES[0], setup_needed=True), CANDIDATES[1]]}
+
+        def snapshots(hook):
+            yield stale
+            # Deliver the view between the registry snapshot and cache publication.
+            self._view(hook, SKILL, result={"success": True, "readiness_status": "available"})
+            yield stale
+            yield {"skills": CANDIDATES}
+
+        for cold in (False, True):
+            automatic.clear_skill_discovery_cache()
+            hook = _hook(configured_candidates=None, min_catalog_size=0)
+            listing = mock.Mock(side_effect=snapshots(hook))
+            with (self.subTest(cold=cold),
+                  mock.patch.object(automatic, "_discovery_fingerprint", return_value="same-profile"),
+                  mock.patch.object(automatic, "require_host_attr", return_value=listing)):
+                hook(user_message=TASK, session_id="s1", turn_id="t1")
+                self.assertIsNone(hook.last_receipt["selected"])
+                if cold:
+                    automatic.clear_skill_discovery_cache()
+                automatic.discover_available_skill_candidates(force_refresh=True)
+                hook(user_message=TASK, session_id="s1", turn_id="t2")
+                self.assertEqual(hook.last_receipt["selected"], SKILL)
+                self.assertEqual(listing.call_count, 3)
 
     def test_repeat_view_of_the_pre_loaded_skill_is_a_refetch(self):
         hook = _hook()

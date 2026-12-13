@@ -141,6 +141,7 @@ _CATALOG_FEATURE_LOCK = threading.Lock()
 # uncached discovery aside from avoiding repeat registry scans.
 _DISCOVERY_CACHE_LOCK = threading.Lock()
 _DISCOVERY_CACHE: tuple[str, float, tuple[dict[str, str], ...]] | None = None
+_DISCOVERY_GENERATION = 0
 _DISCOVERY_CACHE_MAX_AGE_SECONDS = 300.0
 
 # Stable, privacy-safe terminal states for the routing-receipt surface. These
@@ -272,13 +273,24 @@ def skill_needs_setup(item: Any) -> bool:
     )
 
 
-def _setup_identity(name: str, catalog: frozenset[str]) -> str:
-    """Resolve a host alias without conflating two skills that share a basename."""
-    if name in catalog:
+def _setup_identity(name: str, catalog: frozenset[str], configured: frozenset[str]) -> str:
+    """Map an alias to a routing name only when the full turn catalog agrees."""
+    routing_names = configured or catalog
+    if name in routing_names:
         return name
-    matches = (candidate for candidate in catalog if receipt_state.skill_names_match(candidate, name))
-    first = next(matches, None)
-    return first if first is not None and next(matches, None) is None else name
+    matches = (candidate for candidate in routing_names if receipt_state.skill_names_match(candidate, name))
+    alias = next(matches, None)
+    if alias is None or next(matches, None) is not None:
+        return name
+    # The host may list the short form and configuration the qualified one
+    # (or vice versa). A third matching name makes that pairing ambiguous.
+    if configured and any(
+        other not in (name, alias)
+        and (receipt_state.skill_names_match(other, name) or receipt_state.skill_names_match(other, alias))
+        for other in catalog
+    ):
+        return name
+    return alias
 
 
 def routing_candidate_pool(task: Any, candidates: Any) -> tuple[Any, ...]:
@@ -679,15 +691,18 @@ def _discovery_fingerprint() -> str:
 
 def clear_skill_discovery_cache() -> None:
     """Drop the in-process skills_list discovery cache (tests / forced refresh)."""
-    global _DISCOVERY_CACHE
+    global _DISCOVERY_CACHE, _DISCOVERY_GENERATION
     with _DISCOVERY_CACHE_LOCK:
+        _DISCOVERY_GENERATION += 1
         _DISCOVERY_CACHE = None
 
 
 def _invalidate_cached_setup(name: str) -> None:
     """An available view can precede a registry fingerprint change. Refresh on next discovery."""
-    global _DISCOVERY_CACHE
+    global _DISCOVERY_CACHE, _DISCOVERY_GENERATION
     with _DISCOVERY_CACHE_LOCK:
+        # Even an empty cache can have an older skills_list() in flight.
+        _DISCOVERY_GENERATION += 1
         if _DISCOVERY_CACHE is not None and any(
             skill_needs_setup(row) and receipt_state.skill_names_match(row["name"], name)
             for row in _DISCOVERY_CACHE[2]
@@ -715,6 +730,7 @@ def discover_available_skill_candidates(
     fingerprint = _discovery_fingerprint()
     now = time.monotonic()
     with _DISCOVERY_CACHE_LOCK:
+        generation = _DISCOVERY_GENERATION
         cached = _DISCOVERY_CACHE
         if (
             not force_refresh
@@ -751,9 +767,10 @@ def discover_available_skill_candidates(
         logger.debug("skill registry discovery failed: %s", type(exc).__name__)
         return ()
     with _DISCOVERY_CACHE_LOCK:
-        _DISCOVERY_CACHE = (
-            fingerprint, time.monotonic(), tuple(dict(candidate) for candidate in result)
-        )
+        if generation == _DISCOVERY_GENERATION:
+            _DISCOVERY_CACHE = (
+                fingerprint, time.monotonic(), tuple(dict(candidate) for candidate in result)
+            )
     return result
 
 
@@ -3089,12 +3106,12 @@ def build_pre_llm_call_hook(
         # Keep explicit instructions visible above, even for skills that need
         # setup. Remove them before staging and ranking, including cached picks.
         pools = (candidates, registry_for_override) if configured else (candidates,)
-        routing_names = configured_names or turn_catalog["names"]
+        catalog_names = turn_catalog["names"]
         setup_needed = pending_setup(session_key) | frozenset(
             item["name"] for pool in pools for item in pool if skill_needs_setup(item)
         )
         if setup_needed:
-            setup_needed = frozenset(_setup_identity(name, routing_names) for name in setup_needed)
+            setup_needed = frozenset(_setup_identity(name, catalog_names, configured_names) for name in setup_needed)
             candidates = tuple(item for item in candidates if _candidate_name(item) not in setup_needed)
 
         # Small auto-discovered catalogs already fit Hermes' inline skills index
@@ -3247,7 +3264,7 @@ def build_pre_llm_call_hook(
             stage_mode == "zero_rtt"
             and isinstance(stage_skill, str)
             and stage_skill
-            and (not setup_needed or _setup_identity(stage_skill, routing_names) not in setup_needed)
+            and (not setup_needed or _setup_identity(stage_skill, catalog_names, configured_names) not in setup_needed)
             and (consumer_mode != "load" or recommender.adoption_capable)
         ):
             # The staged skill was chosen off-path after the previous turn; this
@@ -3494,12 +3511,12 @@ def build_pre_llm_call_hook(
                     return None
                 # Preserve the host's view name in receipts. Setup state uses the
                 # same identity as the automatic loader, even with a configured subset.
-                routing_names = configured_names or state["catalog"]
                 if skill_needs_setup(payload):
-                    remember_setup(session_id, _setup_identity(name, routing_names))
+                    remember_setup(session_id, _setup_identity(name, state["catalog"], configured_names))
                     return None
                 if isinstance(payload, Mapping) and payload.get("readiness_status") == "available":
-                    remember_setup(session_id, _setup_identity(name, routing_names), needed=False)
+                    identity = _setup_identity(name, state["catalog"], configured_names)
+                    remember_setup(session_id, identity, needed=False)
                     _invalidate_cached_setup(name)
                 views = state["views"]
                 if name in views or len(views) >= receipt_state.MAX_MODEL_SKILL_VIEWS:
