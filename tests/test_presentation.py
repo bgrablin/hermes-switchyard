@@ -45,7 +45,11 @@ class PresentationTests(unittest.TestCase):
         return output.getvalue()
 
     def test_dashboard_distinguishes_missing_empty_and_failed_and_never_styles_json(self):
-        self.assertIn("unavailable", self.command("wow"))
+        empty_dashboard = self.command("wow")
+        self.assertIn("unavailable", empty_dashboard)
+        self.assertIn("Explicit Jev tools", empty_dashboard)
+        self.assertIn("Fully costed Jev tools", empty_dashboard)
+        self.assertIn("Single-request samples only", empty_dashboard)
         path = self.root / compaction.COMPACTION_HISTORY_FILENAME
         path.touch()
         empty = self.command("wow")

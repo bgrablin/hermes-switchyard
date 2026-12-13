@@ -373,6 +373,8 @@ def _child_environment(base: os._Environ | dict[str, str], temp: Path) -> dict[s
     environment = dict(base)
     for name in TEMP_VARIABLES:
         environment[name] = str(temp)
+    # The parent decodes both captured pipes as UTF-8, including on Windows.
+    environment["PYTHONIOENCODING"] = "utf-8"
     environment["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
     environment["HERMES_SKIP_UPDATE_CHECK"] = "1"
     home = base.get("HERMES_HOME")
@@ -480,8 +482,14 @@ def _text(value) -> str:
 
 def _print_output(outcome: Outcome, *, stream=None) -> None:
     stream = stream or sys.stdout
-    stream.write(f"\n===== {outcome.shard.name}: stdout =====\n{outcome.stdout}")
-    stream.write(f"\n===== {outcome.shard.name}: stderr =====\n{outcome.stderr}\n")
+    for label, data in (("stdout", outcome.stdout), ("stderr", outcome.stderr)):
+        text = f"\n===== {outcome.shard.name}: {label} =====\n{data}"
+        try:
+            stream.write(text)
+        except UnicodeEncodeError:
+            # A redirected legacy Windows stream can reject a child's terminal graphics.
+            stream.write(text.encode(stream.encoding, "backslashreplace").decode(stream.encoding))
+    stream.write("\n")
     stream.flush()
 
 

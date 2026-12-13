@@ -186,7 +186,8 @@ class WowCommandTests(unittest.TestCase):
                 request_count=requests, cost=cost, cost_incomplete=incomplete)
             self.assertTrue(tool_history.append_tool_record(record, data_dir=self.data))
         report = wow.build_report(data_dir=self.data)
-        self.assertEqual(report["metrics"]["explicit_tool_median_latency_ms"]["n"], 4)
+        self.assertEqual(report["metrics"]["explicit_tool_median_latency_ms"],
+                         {"value": 50.035, "n": 4, "status": "observed"})
         self.assertEqual(report["metrics"].get("costed_explicit_tool_median_latency_ms"),
                          {"value": 177.5, "n": 2, "status": "observed"})
         self.assertIn("177.5", wow.format_text(report))
@@ -1100,7 +1101,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(rc["uncosted_explicit_tool_calls"], 1)
         self.assertEqual(rc["uncosted_explicit_tool_calls_status"], "observed")
         text = wow.format_text(report)
-        self.assertIn("Explicit-tool elapsed p50 (all one-request records, ms): 258.15 (n=2, 7d, observed)", text)
+        self.assertIn("Explicit Jev tool elapsed p50 (all one-request records, ms): 258.15 (n=2, 7d, observed)", text)
         self.assertIn("Recorded explicit-tool Jev cost (provider-reported): 0.000043 (2 calls costed)", text)
         self.assertIn("1 uncosted explicit Jev tool calls", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)

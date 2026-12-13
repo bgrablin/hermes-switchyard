@@ -24,6 +24,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+# The parent may relay only known step names and bounded ASCII timings from the child.
+_DEADLINE_ERROR = re.compile(
+    r"(?:codex|anthropic)/(?:hosted-probe|1-first|2-after-failure|3-user-changes-level|"
+    r"4-after-three-successes|5-new-turn|6-after-six-successes|7-another-turn): "
+    r"middleware exceeded deadline allowance \(elapsed [0-9]{1,5}\.[0-9] ms, "
+    r"limit [0-9]{1,4}\.[0-9] ms, request build [0-9]{1,5}\.[0-9] ms\)"
+)
 
 class ReplayError(RuntimeError):
     """A replay prerequisite or acceptance check failed."""
@@ -293,11 +300,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ReplayError("installed replay child produced no sanitized receipt") from exc
             if child.returncode:
                 error = child_report.get("error")
-                if not isinstance(error, str) or error not in {
+                if not isinstance(error, str) or (error not in {
                     "ReplayError", "RuntimeError", "TypeError", "ValueError", "KeyError",
                     "approved profile scope has no TYPESAFE_API_KEY",
                     "approved profile scope has no OPENROUTER_API_KEY",
-                }:
+                } and not _DEADLINE_ERROR.fullmatch(error)):
                     error = "installed replay child failed; inspect the isolated run without disclosing credentials"
                 raise ReplayError(error)
             report = child_report

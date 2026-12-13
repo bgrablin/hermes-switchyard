@@ -157,10 +157,14 @@ def tool_pair(call_id, tool, result):
     ]
 
 
+def install_test_redactor(case: unittest.TestCase) -> None:
+    egress_redaction._reset_for_tests(lambda text: text.replace("hunter2", "[host]"), loaded=True)
+    case.addCleanup(egress_redaction._reset_for_tests)
+
+
 class RedactorMixin:
     def setUp(self):
-        egress_redaction._reset_for_tests(lambda text: text.replace("hunter2", "[host]"), loaded=True)
-        self.addCleanup(egress_redaction._reset_for_tests)
+        install_test_redactor(self)
 
 
 class CloneTests(unittest.TestCase):
@@ -371,9 +375,13 @@ class TurnScoringTests(RedactorMixin, unittest.TestCase):
         self.assertEqual(client.calls, [])
         gate.set()
         deadline = time.monotonic() + 5
-        while engine.status()["blocks_scored"] == 0 and time.monotonic() < deadline:
+        # blocks_scored advances before the worker writes history. Shutdown does not join it.
+        while service.stats()["pending"] and time.monotonic() < deadline:
             time.sleep(0.01)
+        self.assertEqual(service.stats()["pending"], 0)
         self.assertEqual(engine.status()["blocks_scored"], 1)
+        self.assertEqual([r["event"] for r in clc.read_compaction_history(engine._shared.history_path)],
+                         ["batch_scored"])
         self.assertTrue(client.closed)
 
 
@@ -607,7 +615,8 @@ class ReviewRegressionTests(RedactorMixin, unittest.TestCase):
             return c
 
         rev = clc.CacheLockedContextEngine(revoking_factory, enabled=lambda: consent["on"], service=InlineService(),
-                                           history_path=scratch_history())
+                                           history_path=scratch_history(), history_service=InlineService())
+        self.addCleanup(rev.close)
         rev.on_turn_complete(transcript(tool_pair("c1", "terminal", body)))
         self.assertEqual(len(created), 1)
         self.assertEqual(created[0].calls, [])
@@ -722,6 +731,7 @@ class RegistrationTests(HermesHomeTestCase):
         self.assertTrue(registered["engines"][0].send_excerpts)
 
     def test_excerpt_revocation_reaches_clones_and_queued_work_without_enabling_new_sharing(self):
+        install_test_redactor(self)
         key = "cache_locked_compaction_send_excerpts"
         registered, settings = self._register({key: True})
         engine = registered["engines"][0].clone_for_agent()
@@ -1221,6 +1231,7 @@ class CompactionHistoryEngineTests(unittest.TestCase):
         return clc.read_compaction_history(self.path)
 
     def test_policy_rejection_is_attributed_and_does_not_block_new_work(self):
+        install_test_redactor(self)
         marker = "PRIVATE_PROVIDER_TEXT"
         client = StubClient(error=JevRequestError(marker, detail="http_403_policy"))
         engine = make_engine(client, history_path=self.path, send_excerpts=True)

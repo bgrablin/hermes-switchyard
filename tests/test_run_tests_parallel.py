@@ -237,6 +237,7 @@ class ScheduleTests(unittest.TestCase):
             (home / "skills" / "logs" / "SKILL.md").write_text("nested name kept", encoding="utf-8")
 
             environment = runner._child_environment({"HERMES_HOME": str(home)}, Path(tmp) / "child")
+            self.assertEqual(environment["PYTHONIOENCODING"], "utf-8")
             private = Path(environment["HERMES_HOME"])
             self.assertNotEqual(private, home)
             self.assertEqual((private / skill.relative_to(home)).read_text(encoding="utf-8"), "fixture skill")
@@ -271,6 +272,20 @@ class ScheduleTests(unittest.TestCase):
 
 class AccountingTests(unittest.TestCase):
     TARGET = _shard(_refs("test_mod", "A", "test_one", "test_two"))
+
+    def test_unicode_shard_output_keeps_failure_summary_on_redirected_windows_streams(self):
+        outcome = runner.Outcome(self.TARGET, 1, "╭─╱ Switchyard\n", "│  failure · marker\n", 1.0, errors=1)
+        for encoding in ("cp1252", "utf-8"):
+            with self.subTest(encoding=encoding), io.TextIOWrapper(io.BytesIO(), encoding=encoding) as stream:
+                with redirect_stdout(stream):
+                    runner._print_output(outcome)
+                    code = runner.summarize(list(self.TARGET.tests), [self.TARGET], [outcome], 1.0, 1)
+                stream.flush()
+                output = stream.buffer.getvalue().decode(encoding)
+                self.assertEqual(code, 1)
+                for line in (outcome.stdout, outcome.stderr):
+                    self.assertIn(line.strip().encode(encoding, "backslashreplace").decode(encoding), output)
+                self.assertIn("FAILED (errors=1)", output)
 
     def test_parse_counts_reads_ok_and_failed_summaries(self):
         self.assertEqual(parse_counts("Ran 3 tests in 0.1s\n\nOK (skipped=1)\n"),

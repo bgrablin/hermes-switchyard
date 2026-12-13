@@ -40,6 +40,31 @@ class LiveEffortReplayTests(unittest.TestCase):
             with self.assertRaisesRegex(replay.ReplayError, r"codex/2-after-failure.*1001.*1000.*4000"):
                 replay._timed_middleware("codex/2-after-failure", 0.5, prepare, apply, duration=1.001)
 
+    def test_parent_reports_only_bounded_deadline_diagnostics(self):
+        def prepare(_archive, _root, _sha, home):
+            home.mkdir()
+            return "b" * 40
+
+        timing = ("codex/2-after-failure: middleware exceeded deadline allowance "
+                  "(elapsed 2001.0 ms, limit 2000.0 ms, request build 4.0 ms)")
+        with tempfile.TemporaryDirectory() as directory, patch.object(replay, "prepare", side_effect=prepare):
+            report = Path(directory) / "report.json"
+            for error in (timing, timing + "\nprivate detail", timing.replace("codex", "unknown"),
+                          timing.replace("2001", "123456789"), timing.replace("4.0", "nan")):
+                child = SimpleNamespace(returncode=1, stdout=json.dumps({"ok": False, "error": error}))
+                with (self.subTest(error=error), patch.object(replay.subprocess, "run", return_value=child),
+                      redirect_stdout(io.StringIO())):
+                    code = replay.main(["--archive", "unused.zip", "--source-root", str(ROOT),
+                        "--source-sha", "a" * 40, "--secret-home", directory,
+                        "--provider", "openrouter", "--report", str(report), "--allow-hosted"])
+                    self.assertEqual(code, 1)
+                    message = json.loads(report.read_text(encoding="utf-8"))["error"]
+                    if error == timing:
+                        self.assertEqual(message, timing)
+                    else:
+                        self.assertTrue(message.startswith("installed replay child failed"))
+                        self.assertNotIn(error, message)
+
     def test_manual_replay_child_keeps_only_actual_windows_systemroot(self):
         """The hosted entry point must not pass credentials with its Windows loader root."""
         source_sha = "a" * 40

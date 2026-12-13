@@ -2783,7 +2783,7 @@ class ReasoningEffortController:
                     if line.startswith("Switchyard "):
                         output.append(("╭─╱ " if not output else "├─ ") + line)
                     elif line.startswith("    "):
-                        output.append(line)  # keep the indented decision history intact
+                        output.append("│  " + line)
                     else:
                         output.append(("╰─ " if index == len(lines) - 1 else "│  ") + line.removeprefix("  "))
                 return "\n".join(output)

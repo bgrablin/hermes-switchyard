@@ -618,11 +618,11 @@ def _dashboard(report: dict[str, Any], display: Display) -> str:
 
     lines.append(display.section("Elapsed time · p50"))
     for label, key in (("Routing + effort", "median_latency_ms"),
-                       ("Explicit tools", "explicit_tool_median_latency_ms"),
-                       ("Fully costed tools", "costed_explicit_tool_median_latency_ms")):
+                       ("Explicit Jev tools", "explicit_tool_median_latency_ms"),
+                       ("Fully costed Jev tools", "costed_explicit_tool_median_latency_ms")):
         metric = metrics[key]
         shown = "unknown" if metric["value"] is None else f"{metric['value']} ms"
-        lines.append(display.row(f"{label:<19} {shown}  (n={metric['n']})"))
+        lines.append(display.row(f"{label:<22} {shown}  (n={metric['n']})"))
     calls = count("jev_calls")
     lines.append(display.row("Single-request samples only"))
     if calls is not None:
@@ -699,8 +699,8 @@ def format_text(report: dict[str, Any], *, display: Display | None = None) -> st
         ("jev_calls", "Routing and effort Jev calls"),
         ("hosted_failures", "Hosted failures"),
         ("median_latency_ms", "Routing and effort Jev latency p50 (one-call samples, ms)"),
-        ("explicit_tool_median_latency_ms", "Explicit-tool elapsed p50 (all one-request records, ms)"),
-        ("costed_explicit_tool_median_latency_ms", "Explicit-tool elapsed p50 (fully costed one-request records, ms)"),
+        ("explicit_tool_median_latency_ms", "Explicit Jev tool elapsed p50 (all one-request records, ms)"),
+        ("costed_explicit_tool_median_latency_ms", "Explicit Jev tool elapsed p50 (fully costed one-request records, ms)"),
     )
     for name, label in labels:
         metric = report["metrics"][name]
