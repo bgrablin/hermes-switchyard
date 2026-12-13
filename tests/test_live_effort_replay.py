@@ -47,23 +47,21 @@ class LiveEffortReplayTests(unittest.TestCase):
 
         timing = ("codex/2-after-failure: middleware exceeded deadline allowance "
                   "(elapsed 2001.0 ms, limit 2000.0 ms, request build 4.0 ms)")
+        fallback = "installed replay child failed; inspect the isolated run without disclosing credentials"
         with tempfile.TemporaryDirectory() as directory, patch.object(replay, "prepare", side_effect=prepare):
             report = Path(directory) / "report.json"
             for error in (timing, timing + "\nprivate detail", timing.replace("codex", "unknown"),
                           timing.replace("2001", "123456789"), timing.replace("4.0", "nan")):
                 child = SimpleNamespace(returncode=1, stdout=json.dumps({"ok": False, "error": error}))
                 with (self.subTest(error=error), patch.object(replay.subprocess, "run", return_value=child),
-                      redirect_stdout(io.StringIO())):
+                      redirect_stdout(io.StringIO()) as output):
                     code = replay.main(["--archive", "unused.zip", "--source-root", str(ROOT),
                         "--source-sha", "a" * 40, "--secret-home", directory,
                         "--provider", "openrouter", "--report", str(report), "--allow-hosted"])
                     self.assertEqual(code, 1)
-                    message = json.loads(report.read_text(encoding="utf-8"))["error"]
-                    if error == timing:
-                        self.assertEqual(message, timing)
-                    else:
-                        self.assertTrue(message.startswith("installed replay child failed"))
-                        self.assertNotIn(error, message)
+                    expected = {"ok": False, "error": timing if error == timing else fallback}
+                    self.assertEqual(json.loads(report.read_text(encoding="utf-8")), expected)
+                    self.assertEqual(json.loads(output.getvalue()), expected)
 
     def test_manual_replay_child_keeps_only_actual_windows_systemroot(self):
         """The hosted entry point must not pass credentials with its Windows loader root."""
