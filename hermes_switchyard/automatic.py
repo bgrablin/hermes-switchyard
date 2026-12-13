@@ -276,7 +276,7 @@ def skill_needs_setup(item: Any) -> bool:
 def _setup_identity(name: str, catalog: frozenset[str], configured: frozenset[str]) -> str:
     """Map an alias to a routing name only when the full turn catalog agrees."""
     routing_names = configured or catalog
-    if name in routing_names:
+    if not catalog or name in routing_names:
         return name
     matches = (candidate for candidate in routing_names if receipt_state.skill_names_match(candidate, name))
     alias = next(matches, None)
@@ -2766,18 +2766,28 @@ def build_pre_llm_call_hook(
     # registry for it or treat a generic loader error as missing setup.
     setup_blocks: OrderedDict[tuple[Path | None, str, str], float] = OrderedDict()
 
-    def remember_setup(session: str | None, name: str, *, needed: bool = True) -> None:
+    def remember_setup(session: str | None, name: str) -> None:
         if session is None:
             return
         key = (_active_hermes_home(), session, name)
         with preload_lock:
-            if not needed:
-                setup_blocks.pop(key, None)
-                return
             setup_blocks[key] = time.monotonic() + _DISCOVERY_CACHE_MAX_AGE_SECONDS
             setup_blocks.move_to_end(key)
             while len(setup_blocks) > _PRELOAD_SESSION_LIMIT * _PRELOAD_SKILLS_PER_SESSION:
                 setup_blocks.popitem(last=False)
+
+    def clear_setup(session: str, name: str, catalog: frozenset[str]) -> None:
+        home = _active_hermes_home()
+        identity = _setup_identity(name, catalog, configured_names)
+        with preload_lock:
+            # Early bypass can record a short name before discovery. Resolve
+            # both sides against the same catalog used for this turn's filter.
+            for key in tuple(setup_blocks):
+                profile, sid, held = key
+                if profile != home or sid != session:
+                    continue
+                if _setup_identity(held, catalog, configured_names) == identity:
+                    del setup_blocks[key]
 
     def pending_setup(session: str | None) -> frozenset[str]:
         if session is None or not setup_blocks:
@@ -3515,8 +3525,7 @@ def build_pre_llm_call_hook(
                     remember_setup(session_id, _setup_identity(name, state["catalog"], configured_names))
                     return None
                 if isinstance(payload, Mapping) and payload.get("readiness_status") == "available":
-                    identity = _setup_identity(name, state["catalog"], configured_names)
-                    remember_setup(session_id, identity, needed=False)
+                    clear_setup(session_id, name, state["catalog"])
                     _invalidate_cached_setup(name)
                 views = state["views"]
                 if name in views or len(views) >= receipt_state.MAX_MODEL_SKILL_VIEWS:

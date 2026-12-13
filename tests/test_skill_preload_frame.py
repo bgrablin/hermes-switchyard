@@ -507,6 +507,44 @@ class RefetchObservationTests(HermesHomeTestCase):
             hook(user_message=TASK, session_id="s1", turn_id="t3")
             self.assertEqual(hook.last_receipt["selected"], qualified)
 
+    def test_bypass_cannot_use_a_configured_subset_to_clear_a_qualified_hold(self):
+        qualified = f"devops/{SKILL}"
+        catalog = [dict(CANDIDATES[0], name=qualified), dict(CANDIDATES[1], name=f"other/{SKILL}")]
+        ready = {"success": True, "name": SKILL, "readiness_status": "available"}
+        with mock.patch(
+            "hermes_switchyard.automatic.discover_available_skill_candidates", return_value=catalog
+        ) as discover:
+            hook = _hook(configured_candidates=catalog[:1])
+            hook(user_message=f"Use {qualified}", session_id="s1", turn_id="t1")
+            self._view(hook, qualified, result={"success": True, "setup_needed": True})
+            discover.reset_mock()
+            hook(user_message="Thanks", session_id="s1", turn_id="t2")
+            self._view(hook, SKILL, turn="t2", result=ready)
+            discover.assert_not_called()
+            hook(user_message=TASK, session_id="s1", turn_id="t3")
+            self.assertIsNone(hook.last_receipt["selected"])
+
+    def test_available_view_clears_a_short_hold_recorded_before_discovery(self):
+        qualified = f"devops/{SKILL}"
+        catalog = [dict(CANDIDATES[0], name=qualified), CANDIDATES[1]]
+        setup = {"success": True, "name": SKILL, "setup_needed": True}
+        ready = {"success": True, "name": SKILL, "readiness_status": "available"}
+        with mock.patch(
+            "hermes_switchyard.automatic.discover_available_skill_candidates", return_value=catalog
+        ) as discover:
+            hook = _hook(configured_candidates=None, min_catalog_size=0)
+            for session in ("s1", "s2"):
+                hook(user_message="Thanks", session_id=session, turn_id="t1")
+                self._view(hook, SKILL, session=session, result=setup)
+            discover.assert_not_called()
+            hook(user_message=TASK, session_id="s1", turn_id="t2")
+            self.assertIsNone(hook.last_receipt["selected"])
+            self._view(hook, SKILL, turn="t2", result=ready)
+            hook(user_message=TASK, session_id="s1", turn_id="t3")
+            self.assertEqual(hook.last_receipt["selected"], qualified)
+            hook(user_message=TASK, session_id="s2", turn_id="t2")
+            self.assertIsNone(hook.last_receipt["selected"])
+
     def test_available_view_refreshes_stale_discovery_without_a_fingerprint_change(self):
         from hermes_switchyard import automatic
 
