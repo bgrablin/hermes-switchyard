@@ -521,14 +521,17 @@ class ActivityNoticeTests(HermesHomeTestCase):
             self.addCleanup(callback)
 
         post_llm = ctx.callbacks["post_llm_call"]
-        self.assertTrue(any(getattr(cb, "__name__", "") == "show_effort" for cb in post_llm))
+        names = [getattr(cb, "__name__", "") for cb in post_llm]
+        self.assertIn("on_post_llm_call", names)
+        self.assertIn("show_effort", names)
+        self.assertLess(names.index("on_post_llm_call"), names.index("show_effort"))
 
-        # Effort + compaction standalone event payloads via tracker.
-        tracker = ActivityNoticeTracker(ctx, style="inline")
-        self.addCleanup(tracker.close)
+        show_effort_cb = post_llm[names.index("show_effort")]
+        registered_tracker = show_effort_cb.__self__
         scope = {"session_id": "desktop-s", "platform": "desktop", "turn_id": "t-eff"}
-        tracker.record_effort({**scope, "effort": "low", "applied": True})
-        tracker.show_effort(**scope)
+        registered_tracker.record_effort({**scope, "effort": "low", "applied": True})
+        for callback in post_llm:
+            callback(**scope)
         self.assertTrue(sent.wait(2))
         self.assertEqual(events[0][2]["primary"], "Effort low")
         self.assertEqual(events[0][2]["hint"], "/switchyard wow")
@@ -546,7 +549,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
             def compress(self, *args, **kwargs):
                 return result
 
-        engine = tracker.engine_class(Engine)()
+        engine = registered_tracker.engine_class(Engine)()
         original = [{"role": "tool", "content": shortened.replace("Switchyard", "Switchboard") + "ab"}]
         engine.compress(original, 10, session_id="desktop-s", platform="desktop", turn_id="t-cmp")
         self.assertTrue(sent.wait(2))
