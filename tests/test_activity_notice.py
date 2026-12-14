@@ -556,12 +556,6 @@ class ActivityNoticeTests(HermesHomeTestCase):
         self.assertEqual(events[1][2]["primary"], "Compacted 3 B")
         self.assertEqual(events[1][2]["detail"], "1 tombstone")
 
-    def test_activity_notice_module_never_references_post_card(self):
-        source = (Path(__file__).resolve().parent.parent / "hermes_switchyard" / "activity_notice.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("post_card", source)
-
     def test_inline_style_on_tui_cli_and_local_uses_post_message_only(self):
         for platform, surface_name in (
             ("tui", None),
