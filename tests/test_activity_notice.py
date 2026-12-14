@@ -2,7 +2,6 @@
 
 import asyncio
 import contextvars
-import json
 import queue
 import subprocess
 import threading
@@ -12,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from hermes_switchyard import register
 from hermes_switchyard.activity_notice import (
+    DESKTOP_NOTICE_EVENT,
     INLINE_CARD_DIRECTIVE,
     ActivityNoticeTracker,
 )
@@ -479,17 +479,126 @@ class ActivityNoticeTests(HermesHomeTestCase):
         with tracker.lock:
             self.assertNotIn("local-detach", tracker.session_handles)
 
-    def test_inline_style_accumulates_turn_and_posts_one_card_on_flush(self):
-        cards = []
-        posted_card = threading.Event()
+    def test_registration_adds_no_notice_post_llm_call_hook_and_never_calls_post_card(self):
+        card_calls = []
+        ctx = _Context({
+            "activity_notice_enabled": True,
+            "activity_notice_style": "inline",
+            "predictive_field_projection": True,
+            "automatic_skill_recommendation": True,
+            "automatic_skill_routing_mode": "local_only",
+            "automatic_skill_candidates": ["docker-management"],
+            "predictive_skill_staging": False,
+        })
+        ctx.post_card = lambda card: card_calls.append(card) or {"ok": True}
+        with patch("hermes_switchyard._load_skill_context", return_value="Synthetic skill body"):
+            register(ctx)
+        for callback in ctx.unload_callbacks:
+            self.addCleanup(callback)
 
-        class _CardContext(_Context):
+        self.assertNotIn("post_llm_call", ctx.callbacks)
+
+        scope = dict(session_id="local-no-card", platform="tui", turn_id="turn-1")
+        with patch("hermes_switchyard.activity_notice.redact_for_jev", side_effect=lambda s: (s, None)):
+            for callback in ctx.callbacks["pre_llm_call"]:
+                callback(**scope, user_message="Help with docker management", conversation_history=[])
+        self.assertTrue(ctx.sent.wait(2))
+        self.assertEqual(card_calls, [])
+        self.assertEqual(len(ctx.posted), 1)
+
+    def test_adaptive_effort_flushes_notice_on_post_llm_call_and_formats_effort_and_compaction_events(self):
+        events = []
+        sent = threading.Event()
+        ctx = _Context({
+            "activity_notice_enabled": True,
+            "activity_notice_style": "inline",
+            "adaptive_reasoning_effort": True,
+            "predictive_skill_staging": False,
+        })
+        ctx.emit_to_session = lambda sid, ev, payload: events.append((sid, ev, payload)) or sent.set() or True
+        register(ctx)
+        for callback in ctx.unload_callbacks:
+            self.addCleanup(callback)
+
+        post_llm = ctx.callbacks["post_llm_call"]
+        names = [getattr(cb, "__name__", "") for cb in post_llm]
+        self.assertIn("on_post_llm_call", names)
+        self.assertIn("show_effort", names)
+        self.assertLess(names.index("on_post_llm_call"), names.index("show_effort"))
+
+        show_effort_cb = post_llm[names.index("show_effort")]
+        registered_tracker = show_effort_cb.__self__
+        scope = {"session_id": "desktop-s", "platform": "desktop", "turn_id": "t-eff"}
+        registered_tracker.record_effort({**scope, "effort": "low", "applied": True})
+        for callback in post_llm:
+            callback(**scope)
+        self.assertTrue(sent.wait(2))
+        self.assertEqual(events[0][2]["primary"], "Effort low")
+        self.assertEqual(events[0][2]["hint"], "/switchyard wow")
+        self.assertNotIn("detail", events[0][2])
+
+        sent.clear()
+        from hermes_switchyard.cache_locked_compaction import TOMBSTONE_PREFIX
+        shortened = TOMBSTONE_PREFIX + " tool]"
+        result = [{"role": "tool", "content": shortened}]
+
+        class Engine:
+            threshold_tokens = 100
+            _session_scope = "desktop-s"
+
+            def compress(self, *args, **kwargs):
+                return result
+
+        engine = registered_tracker.engine_class(Engine)()
+        original = [{"role": "tool", "content": shortened.replace("Switchyard", "Switchboard") + "ab"}]
+        engine.compress(original, 10, session_id="desktop-s", platform="desktop", turn_id="t-cmp")
+        self.assertTrue(sent.wait(2))
+        self.assertEqual(events[1][2]["primary"], "Compacted 3 B")
+        self.assertEqual(events[1][2]["detail"], "1 tombstone")
+
+    def test_inline_style_on_tui_cli_and_local_uses_post_message_only(self):
+        for platform, surface_name in (
+            ("tui", None),
+            ("cli", None),
+            (None, None),
+            ("local", "tui"),
+        ):
+            with self.subTest(platform=platform, surface=surface_name):
+                emitted = []
+                cards = []
+                ctx = _Context({})
+                ctx.emit_to_session = lambda sid, event, payload: emitted.append((sid, event, payload)) or True
+                ctx.post_card = lambda card: cards.append(card) or {"ok": True}
+                if surface_name is not None:
+                    ctx.session_surface = lambda name=surface_name: name
+                tracker = ActivityNoticeTracker(ctx, style="inline")
+                self.addCleanup(tracker.close)
+
+                scope = {"session_id": "local-tui", "turn_id": "t1", "result": "abcdef"}
+                if platform is not None:
+                    scope["platform"] = platform
+                tracker.projection(scope, "")
+                self.assertTrue(ctx.sent.wait(2))
+                self.assertEqual(ctx.posted, ["─╱ Switchyard: trimmed 6 B · 1 tool result · /switchyard wow"])
+                self.assertEqual(emitted, [])
+                self.assertEqual(cards, [])
+
+    def test_inline_style_on_desktop_and_webapp_emits_live_session_events(self):
+        events = []
+        emitted_event = threading.Event()
+        cards = []
+
+        class _DesktopContext(_Context):
+            def emit_to_session(self, session_id, event, payload):
+                events.append((session_id, event, payload))
+                emitted_event.set()
+                return True
+
             def post_card(self, card):
                 cards.append(card)
-                posted_card.set()
-                return {"ok": True, "card_id": card["id"], "status": "queued"}
+                return {"ok": True}
 
-        ctx = _CardContext({
+        ctx = _DesktopContext({
             "activity_notice_enabled": True,
             "activity_notice_style": "inline",
             "predictive_field_projection": True,
@@ -502,165 +611,228 @@ class ActivityNoticeTests(HermesHomeTestCase):
         for callback in ctx.unload_callbacks:
             self.addCleanup(callback)
 
-        scope = dict(session_id="local-inline", platform="local", turn_id="turn-1")
+        scope = dict(session_id="desktop-s1", platform="desktop", turn_id="turn-1")
         with patch("hermes_switchyard.activity_notice.redact_for_jev", side_effect=lambda s: (s, None)):
             for callback in ctx.callbacks["pre_llm_call"]:
                 result = callback(**scope, user_message="Help with docker management", conversation_history=[])
         self.assertEqual(result["metadata"]["skill_recommendation"]["status"], "loaded")
+        self.assertTrue(emitted_event.wait(2))
+        self.assertEqual(len(events), 1)
+        sid, event_name, payload = events[0]
+        self.assertEqual(sid, "desktop-s1")
+        self.assertEqual(event_name, DESKTOP_NOTICE_EVENT)
+        self.assertEqual(payload["primary"], "Preloaded docker-management")
+        self.assertRegex(payload["detail"], r"^\d+ ms$")
+        self.assertEqual(payload["hint"], "/switchyard wow")
+        self.assertEqual(payload["turn_id"], "turn-1")
+        self.assertRegex(payload["text"], r"^─╱ Switchyard: preloaded skill · docker-management · \d+ ms · /switchyard wow$")
+
+        emitted_event.clear()
         with patch("hermes_switchyard.predictive_projection.PredictiveProjector.transform_tool_result",
                    return_value="y"):
             transform, = ctx.callbacks["transform_tool_result"]
             self.assertEqual(transform(**scope, result="x" * 6301, tool_name="web_extract"), "y")
-
-        # Mid-turn hooks accumulate without firing toasts or premature cards.
+        self.assertTrue(emitted_event.wait(2))
+        self.assertEqual(len(events), 2)
+        _, _, updated = events[1]
+        self.assertEqual(updated["primary"], "Preloaded docker-management")
+        self.assertRegex(updated["detail"], r"^\d+ ms · trimmed 6\.3 KB \(1 tool result\)$")
+        self.assertEqual(updated["hint"], "/switchyard wow")
+        self.assertEqual(updated["turn_id"], "turn-1")
         self.assertEqual(ctx.posted, [])
         self.assertEqual(cards, [])
 
-        # Turn finalization (`post_llm_call`) posts one deterministic inline card.
-        for callback in ctx.callbacks["post_llm_call"]:
-            callback(**scope)
-        self.assertTrue(posted_card.wait(2))
-        self.assertEqual(len(cards), 1)
-        card = cards[0]
-        self.assertRegex(card["id"], r"^sy-[0-9a-f]{24}$")
-        self.assertRegex(
-            card["text"],
-            r"^─╱ Switchyard: preloaded skill · docker-management · \d+ ms · trimmed 6\.3 KB \(1 tool result\) · /switchyard wow$",
-        )
-        directive = card["directive"]
-        self.assertEqual(directive["name"], INLINE_CARD_DIRECTIVE)
-        attrs = directive["attrs"]
-        self.assertEqual(attrs["primary"], "Preloaded docker-management")
-        self.assertRegex(attrs["detail"], r"^\d+ ms · trimmed 6\.3 KB \(1 tool result\)$")
-        self.assertEqual(attrs["hint"], "/switchyard wow")
-        self.assertTrue(all(isinstance(k, str) and isinstance(v, str) for k, v in attrs.items()))
-        self.assertLessEqual(len(json.dumps(attrs, ensure_ascii=False)), 2048)
-
-        # Replaying post_llm_call for the same turn never double-posts.
-        for callback in ctx.callbacks["post_llm_call"]:
-            callback(**scope)
-        self.assertEqual(len(cards), 1)
-        self.assertEqual(ctx.posted, [])
-
-    def test_inline_consent_required_falls_back_to_toast_while_uncertain_errors_stay_silent(self):
-        card_responses = iter([
-            {"ok": False, "error": "consent_required"},
-            {"ok": False, "error": "rate_limited"},
-            {"ok": False, "error": "timeout", "certain": False},
-            {"ok": False, "error": "post_failed", "certain": False},
-        ])
-        card_calls = []
-        done = threading.Event()
-
-        class _FallbackContext(_Context):
-            def post_card(self, card):
-                card_calls.append(card)
-                response = next(card_responses)
-                if len(card_calls) == 4:
-                    done.set()
-                return response
-
-        ctx = _FallbackContext({})
-        tracker = ActivityNoticeTracker(ctx, style="inline")
+        # Web UI client kind also routes via emit_to_session even when platform is generic local.
+        web_events = []
+        web_sent = threading.Event()
+        web_ctx = _Context({})
+        web_ctx.turn_client = lambda: {"kind": "webapp", "name": "hermes-webapp"}
+        web_ctx.emit_to_session = lambda s, e, p: web_events.append((s, e, p)) or web_sent.set() or True
+        tracker = ActivityNoticeTracker(web_ctx, style="inline")
         self.addCleanup(tracker.close)
+        tracker.projection({"session_id": "local-web", "turn_id": "t-web", "result": "abcd"}, "")
+        self.assertTrue(web_sent.wait(2))
+        self.assertEqual(web_events[0][0], "local-web")
+        self.assertEqual(web_events[0][1], DESKTOP_NOTICE_EVENT)
+        self.assertEqual(web_events[0][2]["primary"], "Trimmed 4 B")
+        self.assertEqual(web_ctx.posted, [])
 
-        # Turn 1: consent_required falls back cleanly to a single toast.
-        scope1 = {"session_id": "local-fb", "turn_id": "t1", "result": "abcdef"}
-        tracker.projection(scope1, "")
-        tracker.flush_turn(**scope1)
-        self.assertTrue(ctx.sent.wait(2))
-        self.assertEqual(ctx.posted, ["─╱ Switchyard: trimmed 6 B · 1 tool result · /switchyard wow"])
+    def test_turn_client_overrides_session_surface_for_cross_surface_sessions(self):
+        # Desktop session resumed in Ink TUI -> post_message.
+        emitted = []
+        tui_ctx = _Context({})
+        tui_ctx.session_surface = lambda: "desktop"
+        tui_ctx.turn_client = lambda: {"kind": "tui"}
+        tui_ctx.emit_to_session = lambda *args: emitted.append(args) or True
+        tracker1 = ActivityNoticeTracker(tui_ctx, style="inline")
+        self.addCleanup(tracker1.close)
+        tracker1.projection({"session_id": "s-cross-1", "platform": "desktop", "turn_id": "t1", "result": "abc"}, "")
+        self.assertTrue(tui_ctx.sent.wait(2))
+        self.assertEqual(len(tui_ctx.posted), 1)
+        self.assertEqual(emitted, [])
 
-        # Turns 2-4: rate_limited / timeout / post_failed stay silent (no fallback toast spam).
-        for idx in (2, 3, 4):
-            scope = {"session_id": "local-fb", "turn_id": f"t{idx}", "result": "abc"}
-            tracker.projection(scope, "")
-            tracker.flush_turn(**scope)
-        self.assertTrue(done.wait(2))
+        # TUI session resumed in Desktop -> emit_to_session.
+        desktop_events = []
+        desktop_sent = threading.Event()
+        desktop_ctx = _Context({})
+        desktop_ctx.session_surface = lambda: "tui"
+        desktop_ctx.turn_client = lambda: {"kind": "desktop"}
+        desktop_ctx.emit_to_session = lambda *args: desktop_events.append(args) or desktop_sent.set() or True
+        tracker2 = ActivityNoticeTracker(desktop_ctx, style="inline")
+        self.addCleanup(tracker2.close)
+        tracker2.projection({"session_id": "s-cross-2", "platform": "tui", "turn_id": "t1", "result": "abc"}, "")
+        self.assertTrue(desktop_sent.wait(2))
+        self.assertEqual(len(desktop_events), 1)
+        self.assertEqual(desktop_ctx.posted, [])
+
+    def test_desktop_inline_falls_back_to_post_message_and_mutes_when_undelivered(self):
+        # Missing emit_to_session -> falls back to post_message.
+        ctx_missing = _Context({})
+        tracker_missing = ActivityNoticeTracker(ctx_missing, style="inline")
+        self.addCleanup(tracker_missing.close)
+        tracker_missing.projection({"session_id": "d1", "platform": "desktop", "turn_id": "t1", "result": "abc"}, "")
+        self.assertTrue(ctx_missing.sent.wait(2))
+        self.assertEqual(ctx_missing.posted, ["─╱ Switchyard: trimmed 3 B · 1 tool result · /switchyard wow"])
+
+        # emit_to_session returning False or raising -> falls back to post_message.
+        for behavior in (lambda *_a: False, Mock(side_effect=RuntimeError("boom"))):
+            with self.subTest(behavior=behavior):
+                ctx = _Context({})
+                ctx.emit_to_session = behavior
+                tracker = ActivityNoticeTracker(ctx, style="inline")
+                self.addCleanup(tracker.close)
+                tracker.projection({"session_id": "d2", "platform": "desktop", "turn_id": "t1", "result": "abcd"}, "")
+                self.assertTrue(ctx.sent.wait(2))
+                self.assertEqual(ctx.posted, ["─╱ Switchyard: trimmed 4 B · 1 tool result · /switchyard wow"])
+
+        # emit_to_session False without post_message -> mutes turn cleanly.
+        no_msg = SimpleNamespace(emit_to_session=lambda *_a: False)
+        tracker_muted = ActivityNoticeTracker(no_msg, style="inline")
+        self.addCleanup(tracker_muted.close)
+        tracker_muted.projection({"session_id": "d3", "platform": "desktop", "turn_id": "t1", "result": "abc"}, "")
         self.assertTrue(
             self._wait_for(
-                lambda: ("local-fb", "t4") in tracker.turns and tracker.turns[("local-fb", "t4")].muted,
-                tracker,
+                lambda: ("d3", "t1") in tracker_muted.turns and tracker_muted.turns[("d3", "t1")].muted,
+                tracker_muted,
             )
         )
-        self.assertEqual(len(card_calls), 4)
-        self.assertEqual(len(ctx.posted), 1)
-        self.assertEqual(ctx.handle.lines, [])
 
-    def test_toast_style_uses_post_message_even_when_post_card_is_available(self):
+        # emit_to_session False + post_message delivered=False -> mutes turn cleanly.
+        undelivered_ctx = _Context({})
+        undelivered_ctx.emit_to_session = lambda *_a: False
+        undelivered_ctx.handle.result = {"ok": True, "delivered": False}
+        tracker_undelivered = ActivityNoticeTracker(undelivered_ctx, style="inline")
+        self.addCleanup(tracker_undelivered.close)
+        tracker_undelivered.projection({"session_id": "d4", "platform": "desktop", "turn_id": "t1", "result": "abc"}, "")
+        self.assertTrue(
+            self._wait_for(
+                lambda: ("d4", "t1") in tracker_undelivered.turns and tracker_undelivered.turns[("d4", "t1")].muted,
+                tracker_undelivered,
+            )
+        )
+
+    def test_toast_style_uses_post_message_even_when_emit_and_post_card_available(self):
+        emitted = []
         cards = []
 
-        class _BothContext(_Context):
+        class _DesktopBothContext(_Context):
+            def emit_to_session(self, *args):
+                emitted.append(args)
+                return True
+
             def post_card(self, card):
                 cards.append(card)
-                return {"ok": True, "card_id": card["id"], "status": "queued"}
+                return {"ok": True}
 
-        ctx = _BothContext({})
+        ctx = _DesktopBothContext({})
         tracker = ActivityNoticeTracker(ctx, style="toast")
         self.addCleanup(tracker.close)
 
-        scope = {"session_id": "local-toast", "turn_id": "t1", "result": "abc"}
+        scope = {"session_id": "local-toast", "platform": "desktop", "turn_id": "t1", "result": "abc"}
         tracker.projection(scope, "")
         self.assertTrue(ctx.sent.wait(2))
-        tracker.flush_turn(**scope)
+        self.assertEqual(emitted, [])
         self.assertEqual(cards, [])
         self.assertEqual(ctx.posted, ["─╱ Switchyard: trimmed 3 B · 1 tool result · /switchyard wow"])
 
-    def test_inline_mode_preserves_contextvars_and_guards_event_loop_and_nonlocal(self):
+    def test_inline_mode_preserves_contextvars_and_guards_event_loop_nonlocal_delegated_and_fork(self):
         marker = contextvars.ContextVar("inline_notice_marker", default="unset")
         surface = contextvars.ContextVar("inline_surface", default="discord")
+        delegated = contextvars.ContextVar("inline_delegated", default=False)
+        fork = contextvars.ContextVar("inline_fork", default="")
         seen = []
         sent = threading.Event()
+        posted = []
 
-        def post_card(card):
-            seen.append((marker.get(), card["id"]))
+        def emit_to_session(session_id, event, payload):
+            seen.append((marker.get(), session_id, event, payload["turn_id"]))
             sent.set()
-            return {"ok": True, "card_id": card["id"], "status": "queued"}
+            return True
 
-        ctx = SimpleNamespace(post_card=post_card, session_surface=surface.get)
+        ctx = SimpleNamespace(
+            emit_to_session=emit_to_session,
+            post_message=lambda line: posted.append(line) or _Handle(),
+            session_surface=surface.get,
+            in_delegated_child=delegated.get,
+            fork_origin=fork.get,
+        )
         tracker = ActivityNoticeTracker(ctx, style="inline")
         self.addCleanup(tracker.close)
 
         # Event loop stays silent.
         async def on_loop():
-            scope = {"session_id": "local-ev", "turn_id": "loop-turn", "result": "abc"}
-            tracker.projection(scope, "")
-            tracker.flush_turn(**scope)
+            tracker.projection({"session_id": "local-ev", "platform": "desktop", "turn_id": "loop-turn", "result": "abc"}, "")
 
         asyncio.run(on_loop())
         self.assertEqual(seen, [])
+        self.assertEqual(posted, [])
 
-        # Non-local surface veto stays silent.
-        veto_scope = {"session_id": "local-ev", "turn_id": "discord-turn", "result": "abc"}
-        tracker.projection(veto_scope, "")
-        tracker.flush_turn(**veto_scope)
-        self.assertTrue(
-            self._wait_for(
-                lambda: ("local-ev", "discord-turn") in tracker.turns
-                and tracker.turns[("local-ev", "discord-turn")].muted,
-                tracker,
+        # Non-local surface, delegated child, and detached fork stay silent.
+        for name, cvar, val in (
+            ("discord-turn", surface, "discord"),
+            ("delegated-turn", delegated, True),
+            ("fork-turn", fork, "background_review"),
+        ):
+            s_tok = surface.set("desktop") if cvar is not surface else None
+            tok = cvar.set(val)
+            try:
+                tracker.projection({"session_id": "local-ev", "platform": "desktop", "turn_id": name, "result": "abc"}, "")
+            finally:
+                cvar.reset(tok)
+                if s_tok is not None:
+                    surface.reset(s_tok)
+            self.assertTrue(
+                self._wait_for(
+                    lambda tid=name: ("local-ev", tid) in tracker.turns
+                    and tracker.turns[("local-ev", tid)].muted,
+                    tracker,
+                )
             )
-        )
         self.assertEqual(seen, [])
+        self.assertEqual(posted, [])
 
-        # Local surface preserves ContextVars across the worker thread.
-        s_tok = surface.set("local")
+        # Desktop surface preserves ContextVars across the worker thread.
+        s_tok = surface.set("desktop")
         m_tok = marker.set("session-ctx-ok")
         try:
-            ok_scope = {"session_id": "local-ev", "turn_id": "local-turn", "result": "abcd"}
-            tracker.projection(ok_scope, "")
-            tracker.flush_turn(**ok_scope)
+            tracker.projection({"session_id": "local-ev", "platform": "desktop", "turn_id": "desktop-turn", "result": "abcd"}, "")
         finally:
             marker.reset(m_tok)
             surface.reset(s_tok)
         self.assertTrue(sent.wait(2))
-        self.assertEqual(len(seen), 1)
-        self.assertEqual(seen[0][0], "session-ctx-ok")
+        self.assertEqual(seen, [("session-ctx-ok", "local-ev", DESKTOP_NOTICE_EVENT, "desktop-turn")])
+        self.assertEqual(posted, [])
 
     def test_desktop_plugin_guards_against_prose_spoofing(self):
         runner = Path(__file__).resolve().parent / "fixtures" / "desktop_notice.mjs"
         result = subprocess.run(
-            ["node", "--experimental-vm-modules", str(runner), INLINE_CARD_DIRECTIVE],
+            [
+                "node",
+                "--experimental-vm-modules",
+                str(runner),
+                INLINE_CARD_DIRECTIVE,
+                f"plugin.hermes-switchyard.{DESKTOP_NOTICE_EVENT}",
+            ],
             capture_output=True, encoding="utf-8", timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
