@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Deliver opt-in local activity notices purely out-of-band via `ctx.emit_to_session` (`COMPOSER_AREAS.top` in `desktop/plugin.js`) on Desktop/Web and `ctx.post_message` on Ink TUI/CLI, removing `ctx.post_card` and `conversation.cards` so notices never leave queued messages, fake prompt bubbles, or transcript rows.
 - Run the same Ubuntu and Windows checks on pull requests and main. Isolate the installed effort replay and report elapsed time, limit and request preparation separately on deadline failures. (#312)
 - Keep policy-rejected blocks verbatim while cached, validate complete score batches and record typed failures and payload modes. Recheck excerpt permission before dispatch. (#307)
 - Skip known setup-incomplete skills in automatic routing and staging. Distinguish setup from load failures and deferred loads. Add a synthetic 252-skill shortlist and confidence check without changing routing thresholds. (#302, #308)

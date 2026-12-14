@@ -2166,9 +2166,6 @@ def register(ctx):
         if callable(getattr(ctx, "on_unload", None)):
             with contextlib.suppress(Exception):
                 ctx.on_unload(notices.close)
-        if callable(getattr(ctx, "register_hook", None)):
-            with contextlib.suppress(Exception):
-                ctx.register_hook("post_llm_call", notices.flush_turn)
 
     standing_ack = setting_bool("public_or_sanitized_data_ack", True)
     if setting_bool("smart_approval_provider", False) and standing_ack:
@@ -2521,9 +2518,15 @@ def register(ctx):
         register_llm_request=(not defer_schemas_enabled),
     )
 
-    if notices and _RUNTIME_STATUS["reasoning_effort_adapter"].get("can_apply"):
+    if (
+        notices
+        and setting_bool("adaptive_reasoning_effort", False)
+        and _RUNTIME_STATUS["reasoning_effort_adapter"].get("can_apply")
+    ):
         with contextlib.suppress(Exception):
             ctx.register_hook("post_api_request", notices.show_effort)
+        with contextlib.suppress(Exception):
+            ctx.register_hook("post_llm_call", notices.show_effort)
 
     from . import reasoning_effort_adapter as _effort_mod
 

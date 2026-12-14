@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import hashlib
 import re
 import threading
 import time
@@ -16,12 +15,14 @@ from .automatic import _catalog_scan_reason
 from .egress_redaction import redact_for_jev
 from .effort_capabilities import ALLOWED_EFFORTS
 
-_LOCAL = {"cli", "tui", "desktop", "local"}
+_DESKTOP_SURFACES = frozenset({"desktop", "gui", "webapp"})
+_DESKTOP_CLIENT_KINDS = frozenset({"desktop", "webapp"})
+_LOCAL = frozenset({"cli", "tui", "local"}) | _DESKTOP_SURFACES
 _LIMIT = 128
 ACTIVITY_NOTICE_STYLES = ("inline", "toast")
 DEFAULT_ACTIVITY_NOTICE_STYLE = "inline"
 INLINE_CARD_DIRECTIVE = "switchyard-notice"
-_CARD_FALLBACK_ERRORS = frozenset({"consent_required"})
+DESKTOP_NOTICE_EVENT = "notice"
 
 
 def normalize_notice_style(value):
@@ -30,11 +31,6 @@ def normalize_notice_style(value):
         if cleaned in ACTIVITY_NOTICE_STYLES:
             return cleaned
     return DEFAULT_ACTIVITY_NOTICE_STYLE
-
-
-def _card_id(session_id, turn_id):
-    digest = hashlib.sha256(f"{session_id}\0{turn_id}".encode("utf-8")).hexdigest()[:24]
-    return f"sy-{digest}"
 
 
 def _observer(fn):
@@ -93,7 +89,6 @@ class _Turn:
     tombstones: int = 0
     reclaimed: int = 0
     muted: bool = False
-    card_queued: bool = False
 
     def line(self):
         # Hermes Desktop/Web splits notification.show on the first ` · ` into a bold
@@ -131,10 +126,10 @@ class _Turn:
         meta.append("/switchyard wow")
         return "─╱ Switchyard: " + " · ".join([primary, *meta])
 
-    def card_payload(self, session_id, turn_id):
-        # Inline transcript cards span the full chat column, so lead with the
-        # readable primary action (e.g. `Preloaded docker-management`) and keep
-        # timings/counts + `/switchyard wow` in structured directive attrs.
+    def event_payload(self, turn_id):
+        # Desktop/Web renders the banner above the composer via COMPOSER_AREAS.top,
+        # so lead with the readable primary action (e.g. `Preloaded docker-management`)
+        # and keep timings/counts + `/switchyard wow` in structured fields.
         primary = ""
         meta = []
         if self.skills:
@@ -162,14 +157,15 @@ class _Turn:
                 meta.append(f"compacted {_size(self.reclaimed)} ({self.tombstones} {noun})")
         if not primary:
             return None
-        attrs = {"primary": primary, "hint": "/switchyard wow"}
-        if meta:
-            attrs["detail"] = " · ".join(meta)
-        return {
-            "id": _card_id(session_id, turn_id),
+        payload = {
+            "primary": primary,
+            "hint": "/switchyard wow",
+            "turn_id": str(turn_id),
             "text": self.line(),
-            "directive": {"name": INLINE_CARD_DIRECTIVE, "attrs": attrs},
         }
+        if meta:
+            payload["detail"] = " · ".join(meta)
+        return payload
 
 
 class ActivityNoticeTracker:
@@ -183,9 +179,6 @@ class ActivityNoticeTracker:
         self.efforts = OrderedDict()
         self.running = False
         self.closed = False
-
-    def _uses_inline_cards(self):
-        return self.style == "inline" and callable(getattr(self.ctx, "post_card", None))
 
     def close(self):
         with self.lock:
@@ -218,7 +211,7 @@ class ActivityNoticeTracker:
                 names.append(extra.get("name"))
         skills = tuple(name for name in names if _label(name) and redact_for_jev(name) == (name, None))
         if skills:
-            self._update(key, skills=skills, latency_ms=latency_ms)
+            self._update(key, skills=skills, latency_ms=latency_ms, platform=scope.get("platform"))
 
     @_observer
     def projection(self, scope, replacement):
@@ -227,7 +220,12 @@ class ActivityNoticeTracker:
         if key and type(replacement) is str and type(original) is str:
             saved = len(original.encode("utf-8")) - len(replacement.encode("utf-8"))
             if saved > 0:
-                self._update(key, saved=saved, tool=_label(scope.get("tool_name")))
+                self._update(
+                    key,
+                    saved=saved,
+                    tool=_label(scope.get("tool_name")),
+                    platform=scope.get("platform"),
+                )
 
     @_observer
     def record_effort(self, receipt):
@@ -249,49 +247,7 @@ class ActivityNoticeTracker:
         with self.lock:
             effort = self.efforts.pop(_turn_key(scope), None)
         if key and effort:
-            self._update(key, effort=effort)
-
-    @_observer
-    def flush_turn(self, **scope):
-        """Deliver the turn's inline card at turn finalization (`post_llm_call`)."""
-        key = _local_key(scope)
-        with self.lock:
-            effort = self.efforts.pop(_turn_key(scope), None)
-        if not key:
-            return
-        if not self._uses_inline_cards():
-            if effort:
-                self._update(key, effort=effort)
-            return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            return
-        with self.lock:
-            if self.closed:
-                return
-            turn = self.turns.get(key)
-            if turn is None and effort:
-                turn = self.turns[key] = _Turn()
-                if len(self.turns) > _LIMIT:
-                    evicted, _ = self.turns.popitem(last=False)
-                    self.pending.pop(evicted, None)
-            if turn is None or turn.muted or turn.card_queued:
-                return
-            self.turns.move_to_end(key)
-            if effort and turn.effort != effort:
-                turn.effort = effort
-            card = turn.card_payload(key[0], key[1])
-            if card is None:
-                return
-            turn.card_queued = True
-            updates = self.pending.setdefault(key, [])
-            updates.append(("card", contextvars.copy_context(), card))
-            if not self.running:
-                threading.Thread(target=self._drain, name="switchyard-notice", daemon=True).start()
-                self.running = True
+            self._update(key, effort=effort, platform=scope.get("platform"))
 
     @_observer
     def _compaction(self, scope, before, after, engine, tokens):
@@ -319,7 +275,7 @@ class ActivityNoticeTracker:
                     count += 1
                     reclaimed += saved
         if count:
-            self._update(key, tombstones=count, reclaimed=reclaimed)
+            self._update(key, tombstones=count, reclaimed=reclaimed, platform=scope.get("platform"))
 
     def engine_class(self, base):
         tracker = self
@@ -335,9 +291,10 @@ class ActivityNoticeTracker:
         return ObservedEngine
 
     def _update(self, key, *, skills=(), latency_ms=None, saved=0, tool=None,
-                effort=None, tombstones=0, reclaimed=0):
-        inline_cards = self._uses_inline_cards()
-        if not (inline_cards or callable(getattr(self.ctx, "post_message", None))):
+                effort=None, tombstones=0, reclaimed=0, platform=None):
+        has_post_message = callable(getattr(self.ctx, "post_message", None))
+        has_desktop_event = self.style != "toast" and callable(getattr(self.ctx, "emit_to_session", None))
+        if not (has_post_message or has_desktop_event):
             return
         try:
             asyncio.get_running_loop()
@@ -374,14 +331,13 @@ class ActivityNoticeTracker:
                 turn.effort = effort
             turn.tombstones += tombstones
             turn.reclaimed += reclaimed
-            if inline_cards:
-                return
             # post_message resolves the destination from the calling ContextVars.
             line = turn.line()
-            if not line:
+            event = turn.event_payload(key[1])
+            if not line or event is None:
                 return
             updates = self.pending.setdefault(key, [])
-            latest = ("toast", contextvars.copy_context(), line)
+            latest = (contextvars.copy_context(), platform, line, event)
             # Preserve the first post. Coalesce edits if the gateway is slow.
             if len(updates) == 2:
                 updates[-1] = latest
@@ -398,16 +354,13 @@ class ActivityNoticeTracker:
                     self.running = False
                     return
                 key, updates = self.pending.popitem(last=False)
-                kind, context, payload = updates.pop(0)
+                context, platform, line, event = updates.pop(0)
                 if updates:
                     self.pending[key] = updates
                     self.pending.move_to_end(key, last=False)
                 turn = self.turns[key]
             try:
-                if kind == "card":
-                    context.run(self._deliver_card, key[0], payload)
-                else:
-                    context.run(self._deliver_toast, key[0], payload)
+                context.run(self._deliver, key[0], platform, line, event)
             except Exception:  # Unavailable, refused and incompatible hosts stay silent.
                 with self.lock:
                     turn.muted = True
@@ -415,31 +368,58 @@ class ActivityNoticeTracker:
                         self.pending.pop(key, None)
             finally:
                 context = None
-                payload = None
+                line = None
+                event = None
 
     def _check_local_delivery(self):
         surface = getattr(self.ctx, "session_surface", None)
         bound = surface() if callable(surface) else None
         delegated = getattr(self.ctx, "in_delegated_child", None)
-        if (bound and bound.lower() not in _LOCAL) or (callable(delegated) and delegated()):
+        fork_origin = getattr(self.ctx, "fork_origin", None)
+        if (
+            (bound and (not isinstance(bound, str) or bound.lower() not in _LOCAL))
+            or (callable(delegated) and delegated())
+            or (callable(fork_origin) and fork_origin())
+        ):
             raise ValueError("nonlocal delivery")
 
-    def _deliver_card(self, session_id, card):
+    def _is_desktop_delivery(self, platform):
+        turn_client = getattr(self.ctx, "turn_client", None)
+        if callable(turn_client):
+            try:
+                client = turn_client()
+            except Exception:
+                client = None
+            if isinstance(client, dict):
+                kind = client.get("kind")
+                if isinstance(kind, str) and kind.strip():
+                    return kind.strip().lower() in _DESKTOP_CLIENT_KINDS
+        surface = getattr(self.ctx, "session_surface", None)
+        if callable(surface):
+            try:
+                bound = surface()
+            except Exception:
+                bound = None
+            if isinstance(bound, str) and bound.strip():
+                return bound.strip().lower() in _DESKTOP_SURFACES
+        return isinstance(platform, str) and platform.strip().lower() in _DESKTOP_SURFACES
+
+    def _deliver(self, session_id, platform, line, event):
         self._check_local_delivery()
-        post_card = getattr(self.ctx, "post_card", None)
-        if not callable(post_card):
-            if callable(getattr(self.ctx, "post_message", None)):
-                self._deliver_toast(session_id, card["text"])
-                return
-            raise ValueError("post_card unavailable")
-        result = post_card(card)
-        if isinstance(result, dict) and result.get("ok") is True:
-            return
-        error = result.get("error") if isinstance(result, dict) else None
-        if error in _CARD_FALLBACK_ERRORS and callable(getattr(self.ctx, "post_message", None)):
-            self._deliver_toast(session_id, card["text"])
-            return
-        raise ValueError(f"card refused: {error or 'unknown'}")
+        if self.style != "toast" and self._is_desktop_delivery(platform):
+            emit = getattr(self.ctx, "emit_to_session", None)
+            if callable(emit):
+                try:
+                    delivered = emit(session_id, DESKTOP_NOTICE_EVENT, event)
+                except Exception:
+                    delivered = False
+                if delivered:
+                    return
+                if not callable(getattr(self.ctx, "post_message", None)):
+                    raise ValueError("desktop notice undelivered")
+        if not callable(getattr(self.ctx, "post_message", None)):
+            raise ValueError("post_message unavailable")
+        self._deliver_toast(session_id, line)
 
     def _post_fresh(self, session_id, line):
         handle = self.ctx.post_message(line)

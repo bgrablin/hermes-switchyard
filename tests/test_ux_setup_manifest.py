@@ -66,7 +66,7 @@ class PluginManifestSchemaTests(unittest.TestCase):
             ],
         )
         self.assertEqual(manifest["provides_middleware"], ["llm_request", "tool_execution"])
-        self.assertEqual(manifest["capabilities"], ["conversation.cards"])
+        self.assertNotIn("capabilities", manifest)
 
         schema = manifest["config_schema"]
         self.assertIn("approved_model_registry", schema)

@@ -50,9 +50,10 @@ receipts.
   directory on every call, so read-only checks must avoid triggering creation
   when the directory does not exist.
 - **Desktop renderer boundary (`desktop/plugin.js`):**
-  Import only `@hermes/plugin-sdk` and `react/jsx-runtime`, remove any injected
-  scoped `<style>` in `ctx.onDispose`, and keep `source === ''` gating so model
-  prose cannot spoof verified `ctx.post_card` notices.
+  Import only `@hermes/plugin-sdk` and `react/jsx-runtime`, clean up any
+  injected scoped `<style>`, event subscriptions, and notice state in
+  `ctx.onDispose`, and keep `source === ''` gating so model prose cannot spoof
+  historical `switchyard-notice` directives.
 - **Non-obvious internal coupling:**
   - `automatic._tokens()` output is consumed raw by `predictive_skill_stager`
     (facet keywords and zero-RTT token counts); do not stem or canonicalize it

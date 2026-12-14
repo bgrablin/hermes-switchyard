@@ -1,7 +1,9 @@
-/* Hermes Switchyard — Desktop & Web UI inline activity notice renderer.
+/* Hermes Switchyard — Desktop & Web UI activity notice renderer.
  *
- * Claims the `switchyard-notice` transcript directive for display-only cards
- * posted via `ctx.post_card` (`conversation.cards`). Uses a teal -> cyan ->
+ * Renders verified turn activity out-of-band above the composer via
+ * `COMPOSER_AREAS.top` and `plugin.hermes-switchyard.notice` session events
+ * (`ctx.emit_to_session`), and continues claiming the `switchyard-notice`
+ * transcript directive for any historical card rows. Uses a teal -> cyan ->
  * warm amber-copper gradient and a rail-switch glyph so verified Switchyard
  * rows stand apart from both assistant prose and Hermes's Self-improvement
  * review rows (brain icon, gold -> rose -> lavender).
@@ -11,6 +13,9 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const STYLE_ID = 'hermes-switchyard-notice-style'
 const DIRECTIVE_NAME = 'switchyard-notice'
+const NOTICE_EVENT = 'plugin.hermes-switchyard.notice'
+const COMPOSER_NOTICE_ID = 'switchyard-composer-notice'
+const MAX_SESSIONS = 128
 const CTRL_RE = /[\u0000-\u001f\u007f]+/g
 
 const NOTICE_CSS = `
@@ -69,6 +74,11 @@ const NOTICE_CSS = `
   background: linear-gradient(105deg, color-mix(in srgb, var(--sy-accent) 9%, transparent), transparent 90%);
 }
 
+.sy-notice-content.sy-notice-dismissible {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-areas: "brand primary hint dismiss" ". detail detail .";
+}
+
 .sy-notice-content::before {
   position: absolute;
   content: '';
@@ -125,10 +135,42 @@ const NOTICE_CSS = `
   overflow-wrap: anywhere;
 }
 
+.sy-notice-dismiss {
+  grid-area: dismiss;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.375rem;
+  height: 1.375rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0.25rem;
+  background: transparent;
+  color: var(--sy-note);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.75;
+  transition: opacity 150ms ease, color 150ms ease, background-color 150ms ease;
+}
+
+.sy-notice-dismiss:hover,
+.sy-notice-dismiss:focus-visible {
+  opacity: 1;
+  color: var(--sy-ink);
+  background: color-mix(in srgb, var(--sy-accent) 14%, transparent);
+  outline: none;
+}
+
 @container sy-notice (max-width: 32rem) {
   .sy-notice-content {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas: "brand hint" "primary primary" "detail detail";
+  }
+  .sy-notice-content.sy-notice-dismissible {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: "brand hint dismiss" "primary primary primary" "detail detail detail";
   }
   .sy-notice-primary { margin-top: 0.25rem; }
 }
@@ -137,6 +179,10 @@ const NOTICE_CSS = `
   .sy-notice-content {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas: "brand" "primary" "detail" "hint";
+  }
+  .sy-notice-content.sy-notice-dismissible {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "brand dismiss" "primary primary" "detail detail" "hint hint";
   }
   .sy-notice-hint { margin-top: 0.25rem; }
 }
@@ -148,8 +194,10 @@ const NOTICE_CSS = `
 
 @media (prefers-reduced-motion: reduce) {
   .sy-notice-row,
-  .sy-notice-title {
+  .sy-notice-title,
+  .sy-notice-dismiss {
     animation: none;
+    transition: none;
   }
 }
 `
@@ -214,10 +262,11 @@ function RailSwitchGlyph() {
   })
 }
 
-export function SwitchyardNoticeRow({ attrs, source }) {
-  // Only render styled cards from verified ctx.post_card system rows (Hermes
-  // passes source === '' for ClaimedDirective). Prose `::switchyard-notice{...}`
-  // from model output keeps its literal source text so it cannot spoof a card.
+export function SwitchyardNoticeRow({ attrs, source, onDismiss }) {
+  // Only render styled rows from verified system directives (Hermes passes
+  // source === '' for ClaimedDirective) or verified session notice events.
+  // Prose `::switchyard-notice{...}` from model output keeps its literal
+  // source text so it cannot spoof a card.
   if (typeof source === 'string' && source.length > 0) {
     return source
   }
@@ -230,12 +279,13 @@ export function SwitchyardNoticeRow({ attrs, source }) {
     return null
   }
   const facts = detail.split(' · ').filter(Boolean)
+  const dismissible = typeof onDismiss === 'function'
   return jsx('div', {
     className: 'sy-notice-row',
     role: 'status',
     'aria-label': `Switchyard: ${[primary, detail].filter(Boolean).join(' \u00b7 ')}`,
     children: jsxs('div', {
-      className: 'sy-notice-content',
+      className: dismissible ? 'sy-notice-content sy-notice-dismissible' : 'sy-notice-content',
       children: [
         jsxs('span', {
           className: 'sy-notice-brand',
@@ -249,7 +299,14 @@ export function SwitchyardNoticeRow({ attrs, source }) {
           className: 'sy-notice-detail',
           children: facts.map((fact, i) => jsx('span', { children: fact }, i))
         }),
-        hint && jsx('code', { className: 'sy-notice-hint', children: hint })
+        hint && jsx('code', { className: 'sy-notice-hint', children: hint }),
+        dismissible && jsx('button', {
+          type: 'button',
+          className: 'sy-notice-dismiss',
+          'aria-label': 'Dismiss Switchyard notice',
+          onClick: onDismiss,
+          children: '\u00d7'
+        })
       ]
     })
   })
@@ -258,12 +315,12 @@ export function SwitchyardNoticeRow({ attrs, source }) {
 const plugin = {
   id: 'hermes-switchyard',
   name: 'Hermes Switchyard',
-  description: 'Inline gradient activity notices for verified Hermes Switchyard turns.',
+  description: 'Out-of-band Desktop and Web activity banners for verified Hermes Switchyard turns.',
   register(ctx) {
     const removeStyle = ensureStyleTag()
-    if (typeof ctx.onDispose === 'function') {
-      ctx.onDispose(removeStyle)
-    }
+    let unsubscribe = null
+    let resetNotices = null
+
     const area = sdk.TRANSCRIPT_DIRECTIVE_AREA || 'transcript.directives'
     ctx.register({
       id: DIRECTIVE_NAME,
@@ -273,6 +330,93 @@ const plugin = {
         render: (props) => jsx(SwitchyardNoticeRow, props)
       }
     })
+
+    const composerTop = sdk.COMPOSER_AREAS && sdk.COMPOSER_AREAS.top
+    if (
+      composerTop &&
+      typeof sdk.atom === 'function' &&
+      typeof sdk.useValue === 'function' &&
+      typeof sdk.useComposerSession === 'function'
+    ) {
+      const $notices = sdk.atom({})
+      resetNotices = () => $notices.set({})
+
+      function dismissNotice(key) {
+        const current = $notices.get()
+        if (!current || !Object.hasOwn(current, key)) return
+        const next = { ...current }
+        delete next[key]
+        $notices.set(next)
+      }
+
+      function recordNotice(event) {
+        if (!event || typeof event !== 'object') return
+        const payload = event.payload && typeof event.payload === 'object' ? event.payload : null
+        if (!payload) return
+        const rawSid = typeof event.session_id === 'string' && event.session_id.trim()
+          ? event.session_id
+          : payload.session_id
+        const sid = sanitizeField(rawSid, 256)
+        if (!sid) return
+        const primary = sanitizeField(payload.primary, 280)
+        const detail = sanitizeField(payload.detail, 320)
+        const hint = sanitizeField(payload.hint, 48)
+        const turnId = sanitizeField(payload.turn_id, 128)
+        if (!primary && !detail) return
+        const current = $notices.get() || {}
+        const next = { ...current }
+        delete next[sid]
+        next[sid] = { primary, detail, hint, turnId }
+        const keys = Object.keys(next)
+        while (keys.length > MAX_SESSIONS) {
+          delete next[keys.shift()]
+        }
+        $notices.set(next)
+      }
+
+      if (typeof ctx.onEvent === 'function') {
+        unsubscribe = ctx.onEvent(NOTICE_EVENT, recordNotice)
+      } else if (sdk.host && typeof sdk.host.onEvent === 'function') {
+        unsubscribe = sdk.host.onEvent(NOTICE_EVENT, recordNotice)
+      }
+
+      function SwitchyardComposerNotice() {
+        const session = sdk.useComposerSession() || {}
+        const notices = sdk.useValue($notices) || {}
+        const storedId = typeof session.storedSessionId === 'string' ? session.storedSessionId.trim() : ''
+        const runtimeId = typeof session.sessionId === 'string' ? session.sessionId.trim() : ''
+        const matchKey =
+          (storedId && Object.hasOwn(notices, storedId) && storedId) ||
+          (runtimeId && Object.hasOwn(notices, runtimeId) && runtimeId) ||
+          ''
+        if (!matchKey) return null
+        return jsx(SwitchyardNoticeRow, {
+          attrs: notices[matchKey],
+          source: '',
+          onDismiss: () => dismissNotice(matchKey)
+        })
+      }
+
+      ctx.register({
+        id: COMPOSER_NOTICE_ID,
+        area: composerTop,
+        render: () => jsx(SwitchyardComposerNotice, {})
+      })
+    }
+
+    if (typeof ctx.onDispose === 'function') {
+      ctx.onDispose(() => {
+        removeStyle()
+        if (typeof unsubscribe === 'function') {
+          unsubscribe()
+          unsubscribe = null
+        }
+        if (typeof resetNotices === 'function') {
+          resetNotices()
+          resetNotices = null
+        }
+      })
+    }
   }
 }
 
