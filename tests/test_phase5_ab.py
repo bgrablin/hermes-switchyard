@@ -467,8 +467,10 @@ class ConfigAndRegistrationTests(HermesHomeTestCase):
         self.assertEqual(p5.hermes_trigger_tokens(200_000), 150_000)
         try:
             from agent.context_compressor import ContextCompressor
-        except ImportError:
-            self.skipTest("Hermes runtime not importable")
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"agent", "agent.context_compressor"}:
+                raise
+            self.skipTest(f"Hermes runtime not importable: {exc}")
         for window in (24_000, 32_000, 36_000, 64_000, 90_000, 200_000):
             self.assertEqual(p5.hermes_trigger_tokens(window),
                              ContextCompressor._compute_threshold_tokens(window, 0.75), window)

@@ -54,7 +54,9 @@ def scratch_history() -> Path:
 def _hermes_available() -> bool:
     try:
         return importlib.util.find_spec("agent.context_engine") is not None
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"agent", "agent.context_engine"}:
+            raise
         return False
 
 

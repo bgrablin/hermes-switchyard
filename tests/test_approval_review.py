@@ -1939,8 +1939,17 @@ class ApprovalScopeTests(unittest.TestCase):
             # The native banner test marker prevents an import-time update fetch.
             with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "offline approval test"}):
                 from tui_gateway.server import _approval_request_payload
-        except ImportError:
-            self.skipTest("Hermes runtime is not importable")
+        except ModuleNotFoundError as exc:
+            if exc.name not in {
+                "hermes_cli",
+                "hermes_cli.plugins",
+                "tools",
+                "tools.approval",
+                "tui_gateway",
+                "tui_gateway.server",
+            }:
+                raise
+            self.skipTest(f"Hermes runtime is not importable: {exc}")
 
         displayed = []
 
@@ -2004,8 +2013,17 @@ class ApprovalScopeTests(unittest.TestCase):
             from tools import approval
             with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "offline approval test"}):
                 from tui_gateway.server import _approval_request_payload
-        except ImportError:
-            self.skipTest("Hermes runtime is not importable")
+        except ModuleNotFoundError as exc:
+            if exc.name not in {
+                "hermes_cli",
+                "hermes_cli.plugins",
+                "tools",
+                "tools.approval",
+                "tui_gateway",
+                "tui_gateway.server",
+            }:
+                raise
+            self.skipTest(f"Hermes runtime is not importable: {exc}")
 
         first, second = "orch" + "id", "peb" + "ble"
         cases = [
@@ -2072,8 +2090,10 @@ class ApprovalScopeTests(unittest.TestCase):
         try:
             from hermes_cli.plugins import resolve_pre_tool_block
             from tools import approval
-        except ImportError:
-            self.skipTest("Hermes runtime is not importable")
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"hermes_cli", "hermes_cli.plugins", "tools", "tools.approval"}:
+                raise
+            self.skipTest(f"Hermes runtime is not importable: {exc}")
 
         displayed = []
 

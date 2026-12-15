@@ -160,8 +160,14 @@ class PluginManifestSchemaTests(unittest.TestCase):
                 plugin_settings_fields,
                 save_plugin_settings,
             )
-        except ImportError:
-            self.skipTest("Hermes plugins_settings is unavailable on this host")
+        except ModuleNotFoundError as exc:
+            if exc.name not in {
+                "hermes_cli",
+                "hermes_cli.plugins_settings",
+                "hermes_cli.plugins_settings.fields",
+            }:
+                raise
+            self.skipTest(f"Hermes plugins_settings is unavailable on this host: {exc}")
 
         with mock.patch("hermes_cli.config.load_config_readonly", return_value={}), \
              mock.patch("hermes_cli.config.get_env_value", return_value=""):

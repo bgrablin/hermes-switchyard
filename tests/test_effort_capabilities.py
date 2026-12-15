@@ -840,8 +840,10 @@ class EffortCapabilitiesResolverTests(unittest.TestCase):
     def test_real_host_smoke_when_hermes_importable(self) -> None:
         try:
             import agent.reasoning_effort  # noqa: F401
-        except ImportError:
-            self.skipTest("Hermes host not importable")
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"agent", "agent.reasoning_effort"}:
+                raise
+            self.skipTest(f"Hermes host not importable: {exc}")
 
         with tempfile.TemporaryDirectory(prefix="sy-host-smoke-") as tmp:
             cache_dir = Path(tmp) / "cache"
