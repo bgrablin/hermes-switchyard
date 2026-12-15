@@ -107,6 +107,8 @@ hermes plugins doctor hermes-switchyard --ci
 
 Look for `"status": "ready"`. That confirms your key is saved and the six default decision tools are callable in a fresh session (`jev_computer_use` will show `"reason": "opt_in_disabled"` until you turn on `computer_use_enabled`). `status` is 100% local and makes no network call.
 
+> **If your current directory has a local `./hermes-switchyard` folder:** `hermes plugins doctor` resolves local paths before installed plugins. Run Doctor from a neutral directory or pass your active profile's installed path (`hermes plugins doctor "${HERMES_HOME:-$HOME/.hermes}/plugins/hermes-switchyard" --ci`; PowerShell: `Join-Path ($env:HERMES_HOME ?? "$HOME\.hermes") "plugins\hermes-switchyard"`).
+
 ### 4. Optional: run one real connectivity check
 
 To send a single synthetic yes/no test question to Jev (billed at a tiny fraction of a cent) and confirm your key works end-to-end:
@@ -121,6 +123,7 @@ It prints `"status": "passed"` only after Jev responds.
 - **Security scan blocked a GitHub install:** Read the reported findings carefully — never blindly add `--force` to bypass a scan warning.
 - **Tools don't show up in an already-open chat:** Start a fresh `hermes chat` session (and `hermes gateway restart` for gateway sessions).
 - **`hermes plugins doctor` prints hook warnings or passes while a call fails:** On a clean default install, Switchyard registers only its default-on lifecycle hooks (8 registrations) and skips opt-in hooks (`pre_tool_call`, `subagent_start`, `subagent_stop`, `post_api_request`) and middleware while those features are off, so `doctor` may note undeclared/inactive opt-in surfaces. Conversely, `doctor` only checks local registration, not your API key balance or session toolsets; use `hermes switchyard status --json` for session readiness.
+- **`hermes plugins doctor hermes-switchyard --ci` checks a local folder instead of the installed plugin:** `status` (`cwd_shadow_warning`) and `cleanup` warn when `./hermes-switchyard` shadows the installed copy; run Doctor from a neutral directory, pass `"${HERMES_HOME:-$HOME/.hermes}/plugins/hermes-switchyard"`, or rename `./hermes-switchyard` manually (`cleanup` never modifies external checkouts, even with `--apply`).
 - **Command name collision with another plugin:** If you also install `nvidia-switchyard`, use `hermes hermes-switchyard <subcommand>` in your terminal and `/hermes-switchyard <subcommand>` inside chat.
 - More help: [Troubleshooting](#troubleshooting) · [Full setup guide](docs/SETUP.md) · [Historical first-run timing](docs/FIRST-RUN.md).
 
