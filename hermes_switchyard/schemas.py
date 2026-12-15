@@ -45,12 +45,13 @@ COMPUTER_USE = {
     "description": (
         "Bounded multi-step GUI loop. A start_url or https URL in the goal selects the DOM browser loop: "
         "one Jev request per step chooses operation and click target together, then the page is clicked. "
-        "Hermes computer_use is not between those clicks. Desktop apps without a URL still use Cua Driver. "
+        "Hermes computer_use is not between those clicks. Desktop apps without a URL use the configured Hermes computer-use driver. "
         "DONE produces completion_candidate with verified=false. Only public or sanitized pages may be sent. "
         "The DOM backend runs a fresh headless profile, can type into ordinary text fields when "
         "text_inputs are supplied, and cannot upload, authenticate, or join an existing signed-in "
         "session; those goals return unsupported_capability with a request-free reason code, and the "
-        "result reports its backend, session_mode, browser, and confinement."
+        "result reports its backend, session_mode, browser, and confinement. A desktop run that finds no "
+        "compatible controls, or whose driver reports an unsupported action, returns unsupported_capability."
     ),
     "parameters": {
         "type": "object",

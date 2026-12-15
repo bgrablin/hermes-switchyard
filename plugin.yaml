@@ -2,6 +2,7 @@ name: hermes-switchyard
 version: 0.7.0
 author: bgrablin
 manifest_version: 1
+kind: standalone
 requires_hermes: ">=0.21.3"
 description: "Uses Jev, a fast decision model (needs a TypeSafe or OpenRouter API key), to drop unneeded fields from large GitHub/web-search/MCP results, pre-load matching skills on catalogs of 40+, and add on-demand decision tools plus a selectable cache-aware compaction engine. Other helpers are opt-in. Records local receipts."
 license: MIT
