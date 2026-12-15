@@ -823,6 +823,44 @@ class ActivityNoticeTests(HermesHomeTestCase):
         self.assertEqual(seen, [("session-ctx-ok", "local-ev", DESKTOP_NOTICE_EVENT, "desktop-turn")])
         self.assertEqual(posted, [])
 
+    def test_desktop_inline_dedups_same_turn_skill_replay_and_preserves_long_turn_ids(self):
+        events = []
+        sent = threading.Event()
+        ctx = _Context({})
+        ctx.emit_to_session = lambda sid, ev, payload: events.append((sid, ev, payload)) or sent.set() or True
+        tracker = ActivityNoticeTracker(ctx, style="inline")
+        self.addCleanup(tracker.close)
+
+        prefix = f"{'s' * 64}:{'t' * 70}:"
+        turn_1 = f"{prefix}aaaa1111"
+        turn_2 = f"{prefix}bbbb2222"
+        loaded_pick = {
+            "metadata": {
+                "skill_recommendation": {
+                    "status": "loaded",
+                    "loaded_once": True,
+                    "selected": "docker-management",
+                }
+            }
+        }
+        with patch("hermes_switchyard.activity_notice.redact_for_jev", side_effect=lambda s: (s, None)):
+            tracker.skill_result({"session_id": "desktop-s", "platform": "desktop", "turn_id": turn_1}, loaded_pick, latency_ms=21)
+            self.assertTrue(sent.wait(2))
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0][2]["turn_id"], turn_1)
+
+            # Same-turn identical skill replay must not emit a duplicate session event.
+            sent.clear()
+            tracker.skill_result({"session_id": "desktop-s", "platform": "desktop", "turn_id": turn_1}, loaded_pick, latency_ms=25)
+            # A genuinely new turn with identical skill and a distinct 150-char turn_id emits normally.
+            tracker.skill_result({"session_id": "desktop-s", "platform": "desktop", "turn_id": turn_2}, loaded_pick, latency_ms=18)
+            self.assertTrue(sent.wait(2))
+        self.assertEqual([payload["turn_id"] for _, _, payload in events], [turn_1, turn_2])
+        self.assertEqual([payload["primary"] for _, _, payload in events], [
+            "Preloaded docker-management",
+            "Preloaded docker-management",
+        ])
+
     def test_desktop_plugin_guards_against_prose_spoofing(self):
         runner = Path(__file__).resolve().parent / "fixtures" / "desktop_notice.mjs"
         result = subprocess.run(
