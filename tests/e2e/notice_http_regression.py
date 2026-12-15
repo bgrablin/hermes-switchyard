@@ -425,6 +425,7 @@ def _child_run(workspace: Path, plugin_dir: Path, outside_probe_dir: Path) -> di
         ScriptedChatCompletionsServer,
         SyntheticJevTransport,
         assert_no_disallowed_jev_destinations,
+        assert_no_rejected_http_requests,
         verify_disallowed_jev_destination_control,
     )
 
@@ -574,6 +575,7 @@ def _child_run(workspace: Path, plugin_dir: Path, outside_probe_dir: Path) -> di
 
             # Verify Turn 1 sent the preloaded skill body over real localhost HTTP, used the
             # expected model transport auth header, and kept all secret markers out of the body.
+            assert_no_rejected_http_requests(server)
             recorded_after_turn1 = server.recorded_requests()
             if len(recorded_after_turn1) != 1:
                 raise AssertionError(f"expected 1 HTTP request after Turn 1, saw {len(recorded_after_turn1)}")
@@ -654,6 +656,7 @@ def _child_run(workspace: Path, plugin_dir: Path, outside_probe_dir: Path) -> di
                     f"Turn 2 final_response mismatch: {turn2.get('final_response')!r}"
                 )
 
+            assert_no_rejected_http_requests(server)
             recorded_after_turn2 = server.recorded_requests()
             if len(recorded_after_turn2) != 2:
                 raise AssertionError(f"expected exactly 2 HTTP requests, saw {len(recorded_after_turn2)}")
@@ -697,6 +700,7 @@ def _child_run(workspace: Path, plugin_dir: Path, outside_probe_dir: Path) -> di
                 for msg in (turn1.get("messages") or [])
             ]
             agent.run_conversation(TURN_2_PROMPT, conversation_history=tainted_history)
+            assert_no_rejected_http_requests(server)
             recorded_after_neg = server.recorded_requests()
             if len(recorded_after_neg) != 3:
                 raise AssertionError(f"expected 3 HTTP requests including negative control, saw {len(recorded_after_neg)}")
@@ -760,6 +764,8 @@ def _child_run(workspace: Path, plugin_dir: Path, outside_probe_dir: Path) -> di
                 "ok": True,
                 "http_requests": len(recorded_after_turn2),
                 "http_requests_with_negative_control": len(recorded_after_neg),
+                "http_rejected_requests": len(server.rejected_requests()),
+                "http_discovery_probes": server.discovery_probe_count(),
                 "http_streaming_used": [bool(req.get("stream")) for req in recorded_after_turn2],
                 "turn1_preloaded_skill_reached_http": True,
                 "transport_auth_headers_verified": {
@@ -832,11 +838,13 @@ def run_once(*, python_executable: str = sys.executable, timeout: float = 120.0)
         verify_dirty_worktree_baseline_control,
         verify_workspace_leak_scanner_negative_controls,
     )
+    from tests.e2e.loopback_http import verify_rejected_http_request_control
 
     python_executable = _normalize_python_executable(python_executable)
     started = time.perf_counter()
     assert_clean_worktree(REPO_ROOT, phase="baseline")
     dirty_worktree_controls = verify_dirty_worktree_baseline_control()
+    rejected_http_control = verify_rejected_http_request_control()
     model_tag = f"fixture-model-{uuid.uuid4().hex[:16]}"
     jev_tag = f"fixture-jev-{uuid.uuid4().hex[:16]}"
     probe_markers = {
@@ -939,6 +947,7 @@ def run_once(*, python_executable: str = sys.executable, timeout: float = 120.0)
     proof = json.loads(lines[-1])
     proof["elapsed_seconds"] = round(elapsed_seconds, 4)
     proof["dirty_worktree_baseline_controls"] = dirty_worktree_controls
+    proof["rejected_http_request_control"] = rejected_http_control
     proof["workspace_leak_scanner_negative_controls"] = workspace_scanner_controls
     proof["workspace_path_collision_controls"] = workspace_path_controls
     proof["teardown"] = {

@@ -12,6 +12,7 @@ Standard library only; zero sleeps; zero raw disk captures.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import threading
 import time
@@ -21,6 +22,16 @@ from typing import Any
 from tests.e2e.isolation import IsolationViolationError
 
 ALLOWED_JEV_HOSTS = frozenset({"openrouter.ai", "api.typesafe.ai"})
+# Closed set of benign GET paths Hermes's local-server discovery waterfall probes on 127.0.0.1.
+_LOCAL_DISCOVERY_GET_PATHS = frozenset(
+    {
+        "/api/v1/models",
+        "/api/tags",
+        "/v1/props",
+        "/props",
+        "/version",
+    }
+)
 
 
 def _chat_completion_json(model: str, content: str, index: int) -> dict[str, Any]:
@@ -83,6 +94,8 @@ class ScriptedChatCompletionsServer:
         self._replies = list(scripted_replies)
         self._expected_auth = f"Bearer {expected_marker}" if expected_marker else None
         self._requests: list[dict[str, Any]] = []
+        self._rejected_requests: list[dict[str, Any]] = []
+        self._discovery_probe_count = 0
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -100,6 +113,31 @@ class ScriptedChatCompletionsServer:
         with self._lock:
             return [json.loads(json.dumps(item)) for item in self._requests]
 
+    def rejected_requests(self) -> list[dict[str, Any]]:
+        """Return closed-set summaries of rejected HTTP requests (never raw paths or bodies)."""
+        with self._lock:
+            return [dict(item) for item in self._rejected_requests]
+
+    def discovery_probe_count(self) -> int:
+        """Return count of benign Hermes local-server GET discovery 404 probes."""
+        with self._lock:
+            return self._discovery_probe_count
+
+    def _record_discovery_probe(self) -> None:
+        with self._lock:
+            self._discovery_probe_count += 1
+
+    def _record_rejection(self, method: str, status: int, reason: str) -> None:
+        clean_method = str(method or "UNKNOWN")[:16]
+        with self._lock:
+            self._rejected_requests.append(
+                {
+                    "method": clean_method,
+                    "status": int(status),
+                    "reason": str(reason),
+                }
+            )
+
     def enqueue_reply(self, reply: str) -> None:
         with self._lock:
             self._replies.append(reply)
@@ -113,10 +151,32 @@ class ScriptedChatCompletionsServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 -- BaseHTTPRequestHandler API
                 return
 
+            def _reject(self, status: int, message: str, reason: str) -> None:
+                self._rejection_recorded = True
+                parent._record_rejection(getattr(self, "command", "UNKNOWN"), status, reason)
+                self.send_error(status, message)
+
+            def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+                if not getattr(self, "_rejection_recorded", False):
+                    self._rejection_recorded = True
+                    parent._record_rejection(getattr(self, "command", "UNKNOWN"), code, "http_error")
+                super().send_error(code, message, explain)
+
             def do_GET(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler API
-                if self.path.rstrip("/") == "/v1/models":
+                self._rejection_recorded = False
+                normalized_path = self.path.split("?", 1)[0].rstrip("/")
+                if normalized_path == "/v1/models":
                     payload = json.dumps(
-                        {"object": "list", "data": [{"id": "synthetic-http-model", "object": "model"}]}
+                        {
+                            "object": "list",
+                            "data": [
+                                {
+                                    "id": "synthetic-http-model",
+                                    "object": "model",
+                                    "context_length": 128000,
+                                }
+                            ],
+                        }
                     ).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -125,29 +185,35 @@ class ScriptedChatCompletionsServer:
                     self.end_headers()
                     self.wfile.write(payload)
                     return
-                self.send_error(404, "not found")
+                if normalized_path in _LOCAL_DISCOVERY_GET_PATHS:
+                    self._rejection_recorded = True
+                    parent._record_discovery_probe()
+                    self.send_error(404, "not found")
+                    return
+                self._reject(404, "not found", "unexpected_path")
 
             def do_POST(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler API
+                self._rejection_recorded = False
                 if self.path.rstrip("/") != "/v1/chat/completions":
-                    self.send_error(404, "unexpected path")
+                    self._reject(404, "unexpected path", "unexpected_path")
                     return
                 raw_length = self.headers.get("Content-Length", "0")
                 try:
                     length = int(raw_length)
                 except (TypeError, ValueError):
-                    self.send_error(400, "invalid content-length")
+                    self._reject(400, "invalid content-length", "invalid_content_length")
                     return
                 if length < 0:
-                    self.send_error(400, "invalid content-length")
+                    self._reject(400, "invalid content-length", "invalid_content_length")
                     return
                 raw_body = self.rfile.read(length)
                 try:
                     parsed = json.loads(raw_body.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError):
-                    self.send_error(400, "invalid json")
+                    self._reject(400, "invalid json", "invalid_json")
                     return
                 if not isinstance(parsed, dict):
-                    self.send_error(400, "expected json object")
+                    self._reject(400, "expected json object", "expected_json_object")
                     return
 
                 auth_header = self.headers.get("Authorization")
@@ -174,6 +240,7 @@ class ScriptedChatCompletionsServer:
                         reply = parent._replies.pop(0)
 
                 if reply is None:
+                    parent._record_rejection("POST", 500, "no_scripted_reply")
                     error = json.dumps({"error": {"message": "no scripted reply remaining"}}).encode("utf-8")
                     self.send_response(500)
                     self.send_header("Content-Type", "application/json")
@@ -399,3 +466,86 @@ def verify_disallowed_jev_destination_control() -> dict[str, bool]:
             "counted_after_swallowed_exception": True,
         }
     raise AssertionError("assert_no_disallowed_jev_destinations did not fail after swallowed refusal")
+
+
+def assert_no_rejected_http_requests(server: ScriptedChatCompletionsServer) -> None:
+    """Fail closed if the loopback server rejected any malformed or wrong-path HTTP request."""
+    rejected = server.rejected_requests()
+    if rejected:
+        raise AssertionError(
+            f"loopback HTTP server rejected {len(rejected)} request(s): {rejected}"
+        )
+
+
+def verify_rejected_http_request_control() -> dict[str, bool]:
+    """Separate loopback control proving rejected requests fail closed even after a valid retry."""
+    raw_bad_path = "/v1/unexpected-probe-path"
+    raw_bad_get = "/v1/unexpected-get-probe"
+    raw_bad_body = b"{malformed-raw-sentinel-body"
+    with ScriptedChatCompletionsServer(["ok"]) as probe_server:
+        conn = http.client.HTTPConnection("127.0.0.1", probe_server.port, timeout=5.0)
+        try:
+            # Legitimate Hermes local-server discovery GET probe is tracked separately, not rejected.
+            conn.request("GET", "/api/tags")
+            resp_discovery = conn.getresponse()
+            resp_discovery.read()
+
+            conn.request("GET", raw_bad_get)
+            resp_wrong_get = conn.getresponse()
+            resp_wrong_get.read()
+
+            conn.request("POST", raw_bad_path, body=b"{}", headers={"Content-Type": "application/json"})
+            resp_wrong_path = conn.getresponse()
+            resp_wrong_path.read()
+
+            conn.request("POST", "/v1/chat/completions", body=raw_bad_body, headers={"Content-Type": "application/json"})
+            resp_bad_json = conn.getresponse()
+            resp_bad_json.read()
+
+            valid_payload = json.dumps({"model": "synthetic-http-model", "messages": []}).encode("utf-8")
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=valid_payload,
+                headers={"Content-Type": "application/json", "Authorization": "Bearer synthetic-retry"},
+            )
+            resp_valid = conn.getresponse()
+            resp_valid.read()
+        finally:
+            conn.close()
+
+        statuses = (
+            resp_discovery.status,
+            resp_wrong_get.status,
+            resp_wrong_path.status,
+            resp_bad_json.status,
+            resp_valid.status,
+        )
+        if statuses != (404, 404, 404, 400, 200):
+            raise AssertionError(f"rejected-HTTP control saw unexpected status tuple: {statuses}")
+        if probe_server.discovery_probe_count() != 1:
+            raise AssertionError(
+                f"rejected-HTTP control expected 1 discovery probe, saw {probe_server.discovery_probe_count()}"
+            )
+        if len(probe_server.recorded_requests()) != 1:
+            raise AssertionError("rejected-HTTP control did not record the single valid retry")
+        rejected = probe_server.rejected_requests()
+        if len(rejected) != 3:
+            raise AssertionError(f"rejected-HTTP control expected 3 rejected requests, saw {len(rejected)}")
+        try:
+            assert_no_rejected_http_requests(probe_server)
+        except AssertionError as exc:
+            serialized = f"{rejected!r} {exc}"
+            if (
+                "unexpected-probe-path" in serialized
+                or "unexpected-get-probe" in serialized
+                or "malformed-raw-sentinel-body" in serialized
+            ):
+                raise AssertionError("rejected-HTTP summary leaked raw request path or body") from exc
+            return {
+                "discovery_probe_distinguished": True,
+                "wrong_path_and_malformed_counted": True,
+                "fails_closed_after_valid_retry": True,
+                "no_raw_invalid_data_captured": True,
+            }
+    raise AssertionError("assert_no_rejected_http_requests did not fail after rejected requests")
