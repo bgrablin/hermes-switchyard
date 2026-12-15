@@ -196,6 +196,33 @@ class PluginManifestSchemaTests(unittest.TestCase):
             ["hosted_sanitized", "local_only", "off"],
         )
 
+        gate = by_key["consequential_tool_gate"]
+        self.assertIs(gate["default"], False)
+        self.assertTrue(gate["label"].startswith("Experimental"))
+        self.assertTrue(gate["description"].startswith("Experimental"))
+        self.assertIn("leave off for everyday use", gate["description"].lower())
+
+    def test_consequential_tool_gate_manifest_marks_experimental_and_warns(self):
+        spec = _load_manifest()["config_schema"]["consequential_tool_gate"]
+        self.assertEqual(spec["type"], "bool")
+        self.assertIs(spec["default"], False)
+        self.assertTrue(spec["label"].startswith("Experimental"))
+
+        description = spec["description"]
+        lowered = description.lower()
+        self.assertTrue(description.startswith("Experimental"))
+        self.assertIn("leave off for everyday use", lowered)
+        self.assertIn("repeated", lowered)
+        self.assertIn("safe preview", lowered)
+        self.assertIn("only to this invocation", lowered)
+        self.assertIn("session", lowered)
+        self.assertIn("always", lowered)
+        self.assertIn("pre_tool_call", description)
+        for tool_name in ("terminal", "execute_code", "write_file", "patch", "delegate_task"):
+            self.assertIn(tool_name, description)
+        self.assertIn("inspects arguments on every tool call", lowered)
+        self.assertIn("does not grant execution or replace native authorization", lowered)
+
 
 class SecondaryCliAliasAndGuideTests(unittest.TestCase):
     def setUp(self):

@@ -296,9 +296,13 @@ Read back the actual page/app target yourself.
 
 ## Approval prompts and opt-in features
 
-Keep native approval controls in charge. `consequential_tool_gate` adds a request
-for human approval on code-defined indicators; its `approve` hook directive means
-**ask the human**, not permission to execute. `smart_approval_provider` is a separate
+Keep native approval controls in charge. `consequential_tool_gate` is
+experimental and should be left off for everyday use: when enabled, it inspects
+arguments on every tool call, adds a request for human approval on code-defined
+indicators (its `approve` hook directive means **ask the human**, not permission
+to execute), and can trigger extra, repeated prompts because withheld/uninspectable
+previews apply only to that invocation even if Session or Always is selected.
+`smart_approval_provider` is a separate
 opt-in. It reviews commands for native smart approval only when explicitly selected
 as `auxiliary.approval` provider `switchyard-approvals`. It remains experimental and
 can escalate safe commands.
@@ -340,7 +344,7 @@ All of these settings default **off** and need deliberate enablement:
 | `speculative_verification` | Opt-in; requires an explicit workspace root without symlinks and operator-approved recipes with exact `command`, `argv`, and `inputs` globs. |
 | `cohort_delegation_routing` | Opt-in; requires `delegation.backend: switchyard-cohort` and 2+ configured routes for 2–16 task parallel `delegate_task` batches. |
 | `retrieved_screen_enabled` | Bounded instruction/role-spoof indicators; search is shadow-only by default. Not a trust verdict or full injection defense. |
-| `consequential_tool_gate` / `smart_approval_provider` | Separate opt-ins; neither replaces native authorization. `smart_approval_provider` adds blocking Jev calls (`TYPESAFE_API_KEY` or `OPENROUTER_API_KEY`, routed by model slug with per-provider key isolation). Failed host hooks can be ignored by Hermes. |
+| `consequential_tool_gate` / `smart_approval_provider` | Separate opt-ins; neither replaces native authorization. `consequential_tool_gate` is experimental (leave off for everyday use; inspects every tool call and can cause repeated invocation-only prompts even when Session or Always is selected if a safe preview cannot be shown). `smart_approval_provider` adds blocking Jev calls (`TYPESAFE_API_KEY` or `OPENROUTER_API_KEY`, routed by model slug with per-provider key isolation). Failed host hooks can be ignored by Hermes. |
 | `repeated_output_compaction` | Consecutive duplicate lines in eligible successful terminal output only (Hermes v1.0+ also compacts repetitive output natively). Leave off for byte-exact evidence. |
 | `cross_tool_stuck_detection` | Bounded advisory check across tool failures; adds up to a 0.8 s blocking Jev call with redacted error excerpts when triggered. Does not force retries or block tools. |
 | `browser_plan_cache` | Memory-only reuse of matching public link decisions; fresh action checks remain. Never caches DONE or certifies success. |
