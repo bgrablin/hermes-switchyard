@@ -151,6 +151,10 @@ class ScriptedChatCompletionsServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 -- BaseHTTPRequestHandler API
                 return
 
+            def handle_one_request(self) -> None:
+                self._rejection_recorded = False
+                super().handle_one_request()
+
             def _reject(self, status: int, message: str, reason: str) -> None:
                 self._rejection_recorded = True
                 parent._record_rejection(getattr(self, "command", "UNKNOWN"), status, reason)
@@ -163,7 +167,6 @@ class ScriptedChatCompletionsServer:
                 super().send_error(code, message, explain)
 
             def do_GET(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler API
-                self._rejection_recorded = False
                 normalized_path = self.path.split("?", 1)[0].rstrip("/")
                 if normalized_path == "/v1/models":
                     payload = json.dumps(
@@ -193,7 +196,6 @@ class ScriptedChatCompletionsServer:
                 self._reject(404, "not found", "unexpected_path")
 
             def do_POST(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler API
-                self._rejection_recorded = False
                 if self.path.rstrip("/") != "/v1/chat/completions":
                     self._reject(404, "unexpected path", "unexpected_path")
                     return
@@ -490,6 +492,12 @@ def verify_rejected_http_request_control() -> dict[str, bool]:
             resp_discovery = conn.getresponse()
             resp_discovery.read()
 
+            # Follow immediately on the same persistent HTTP/1.1 connection with an unsupported
+            # method handled outside do_GET/do_POST to verify per-request rejection-flag reset.
+            conn.request("PUT", raw_bad_path, body=b"{}", headers={"Content-Type": "application/json"})
+            resp_put = conn.getresponse()
+            resp_put.read()
+
             conn.request("GET", raw_bad_get)
             resp_wrong_get = conn.getresponse()
             resp_wrong_get.read()
@@ -516,12 +524,13 @@ def verify_rejected_http_request_control() -> dict[str, bool]:
 
         statuses = (
             resp_discovery.status,
+            resp_put.status,
             resp_wrong_get.status,
             resp_wrong_path.status,
             resp_bad_json.status,
             resp_valid.status,
         )
-        if statuses != (404, 404, 404, 400, 200):
+        if statuses != (404, 501, 404, 404, 400, 200):
             raise AssertionError(f"rejected-HTTP control saw unexpected status tuple: {statuses}")
         if probe_server.discovery_probe_count() != 1:
             raise AssertionError(
@@ -530,8 +539,8 @@ def verify_rejected_http_request_control() -> dict[str, bool]:
         if len(probe_server.recorded_requests()) != 1:
             raise AssertionError("rejected-HTTP control did not record the single valid retry")
         rejected = probe_server.rejected_requests()
-        if len(rejected) != 3:
-            raise AssertionError(f"rejected-HTTP control expected 3 rejected requests, saw {len(rejected)}")
+        if len(rejected) != 4:
+            raise AssertionError(f"rejected-HTTP control expected 4 rejected requests, saw {len(rejected)}")
         try:
             assert_no_rejected_http_requests(probe_server)
         except AssertionError as exc:
@@ -544,6 +553,7 @@ def verify_rejected_http_request_control() -> dict[str, bool]:
                 raise AssertionError("rejected-HTTP summary leaked raw request path or body") from exc
             return {
                 "discovery_probe_distinguished": True,
+                "persistent_conn_method_rejected": True,
                 "wrong_path_and_malformed_counted": True,
                 "fails_closed_after_valid_retry": True,
                 "no_raw_invalid_data_captured": True,

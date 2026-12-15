@@ -569,9 +569,9 @@ def verify_dirty_worktree_baseline_control() -> dict[str, bool]:
         fake_signer = root / "fake-signer.sh"
         fake_signer.write_text(f"#!/bin/sh\necho triggered > '{signer_sentinel}'\nexit 1\n", encoding="utf-8")
         if os.name == "posix":
-            os.chmod(hook_script, 0o755)
-            os.chmod(template_hook, 0o755)
-            os.chmod(fake_signer, 0o755)
+            os.chmod(hook_script, 0o700)
+            os.chmod(template_hook, 0o700)
+            os.chmod(fake_signer, 0o700)
 
         decoy_gitconfig = (
             f"[core]\n"
