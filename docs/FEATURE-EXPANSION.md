@@ -173,14 +173,28 @@ safety and user-interruption gates:
 
 The pruning switch only handles a successful terminal JSON result with integer
 exit code zero, exactly one `output` or `stdout` field, no explicit stderr/error,
-and no truncation indicator. It processes 4,000–256,000 characters and compresses
-only runs of at least four identical complete lines. Unique lines, other JSON
-fields, failures, and repetition counts remain available. Unknown envelopes,
-duplicate JSON keys, conflicting exit metadata, and serialization failures
-preserve the original result.
+and no native truncation or spill evidence (a `truncated` flag, `full_output_path`,
+`output_total_chars`, or a truncation notice in the text). It processes
+4,000–256,000 characters and compresses only runs of at least four identical
+complete lines that look like progress text. Repeated lines shaped like data rows
+(no letters, a single token, tab/comma/semicolon-delimited fields, or one JSON
+object or array per line) are kept, so exports keep their exact row counts.
+Unique lines, other JSON fields, failures, and repetition counts remain
+available. Unknown envelopes, duplicate JSON keys, conflicting exit metadata,
+and serialization failures preserve the original result.
 
-Recognized requests such as "show full output", "keep stdout verbatim", or
-"do not compact" bypass compaction. Text parts in multimodal requests and cues
+This switch only collapses consecutive identical lines inside a fresh result. It
+is different from Hermes' own terminal truncation (a head/tail window with a spill
+file) and from any later conversation-history compaction. A backend can also merge
+stdout and stderr into `output`. Only a separate non-empty `stderr` field is
+detected, and the plugin does not parse text to guess stderr, so identical
+consecutive stderr lines inside a merged output can be collapsed with an exact
+count; distinct lines stay in place.
+
+Recognized requests such as "show full output", "keep stdout verbatim", "do not
+compact", "return every line exactly as emitted", "give me the rows", or a CSV,
+TSV, NDJSON, or machine-readable format bypass compaction, as do matching cues in
+the terminal command. Text parts in multimodal requests and cues
 after long context are inspected in full. The observer stores only the
 preservation decision and bounded session/task/turn IDs in memory; it does not
 retain request text. Missing, mismatched, evicted, or older-than-ten-minute

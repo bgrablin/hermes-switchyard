@@ -1,7 +1,9 @@
-"""Lossless run-length reduction of successful terminal stdout.
+"""Run-length reduction of consecutive identical lines in fresh terminal output.
 
-No semantic keep/drop choices, transcript rewrites, or compaction changes.
-Unique lines, stderr, failures, and JSON fields retain their original values.
+No semantic keep/drop choices, transcript rewrites, or history compaction. Unique
+lines, separate stderr, failures, and JSON fields retain their original values.
+Requests for exact lines or rows, machine-shaped rows, and results carrying native
+truncation or spill evidence pass through unchanged.
 """
 
 from __future__ import annotations
@@ -24,11 +26,24 @@ _FULL_OUTPUT = re.compile(
     r"show\s+(?:me\s+)?(?:everything|all\s+output))\b",
     re.IGNORECASE,
 )
+# Compaction changes line counts, so it also yields to requests for exact lines or
+# rows and to machine-readable formats. Field projection keeps the narrower cues above.
+_EXACT_ROWS = re.compile(
+    r"\b(?:(?:every|each|all|exact|exactly)\s+(?:single\s+)?(?:of\s+the\s+)?(?:lines?|rows?|records?)|"
+    r"exactly\s+as\s+(?:emitted|printed|output|returned|produced|shown)|"
+    r"(?:line|byte)[- ]by[- ](?:line|byte)|byte[- ]for[- ]byte|"
+    r"rows?|csv|tsv|ndjson|jsonl|json\s+lines|machine[- ]readable|"
+    r"(?:line|record)\s+counts?|how\s+many\s+(?:lines|records)|"
+    r"(?:count|number\s+of)\s+(?:the\s+)?(?:lines|records))\b",
+    re.IGNORECASE,
+)
+_SPILL_KEYS = ("full_output_path", "output_total_chars")
+_NATIVE_TRUNCATION = re.compile(r"truncat|omitted\s+out\s+of|spill\s+capped", re.IGNORECASE)
 
 
-def _preserve_request(value: Any) -> bool:
+def _preserve_request(value: Any, pattern: re.Pattern[str] = _FULL_OUTPUT) -> bool:
     if isinstance(value, str):
-        return not value.strip() or bool(_FULL_OUTPUT.search(value))
+        return not value.strip() or bool(pattern.search(value))
     if isinstance(value, (list, tuple)):
         texts = []
         for block in value:
@@ -39,9 +54,13 @@ def _preserve_request(value: Any) -> bool:
             ):
                 return True
             texts.append(block["text"])
-        return _preserve_request("\n".join(texts))
+        return _preserve_request("\n".join(texts), pattern)
     # Uninspectable requests cannot authorize a model-facing rewrite.
     return True
+
+
+def _compaction_preserve_request(value: Any) -> bool:
+    return _preserve_request(value) or _preserve_request(value, _EXACT_ROWS)
 
 
 class OutputCompactionGuard:
@@ -79,7 +98,7 @@ class OutputCompactionGuard:
         turn = self._identity(turn_id, max_length=256)
         if scope is None or turn is None:
             return
-        preserve = _preserve_request(user_message)
+        preserve = _compaction_preserve_request(user_message)
         with self._lock:
             self._turns[scope] = (turn, preserve, time.monotonic())
             self._turns.move_to_end(scope)
@@ -91,7 +110,7 @@ class OutputCompactionGuard:
         turn_id: Any = None, args: Any = None, **kwargs: Any,
     ) -> str | None:
         if isinstance(args, Mapping) and any(
-            _FULL_OUTPUT.search(value)
+            _FULL_OUTPUT.search(value) or _EXACT_ROWS.search(value)
             for key in ("command", "cmd", "script", "code", "input", "query")
             if isinstance(value := args.get(key), str)
         ):
@@ -120,15 +139,40 @@ def _valid_result_status(value: Any) -> bool:
     return isinstance(value, str) and value in {"ok", "success", "completed"}
 
 
+def _machine_row(line: str) -> bool:
+    """True when a repeated line looks like data rather than disposable progress text.
+
+    Conservative shape test: no letters, a single token (ids, hashes, addresses),
+    tab, comma or semicolon separated fields, or a JSON object/array per line.
+    """
+    text = line.strip()
+    if not any(char.isalpha() for char in text) or len(text.split()) < 2:
+        return True
+    if text[0] in "{[" and text[-1] in "}]":
+        return True
+    if "\t" in text:
+        return True
+    for separator in (",", ";"):
+        count = text.count(separator)
+        if count >= 2 or (count and f"{separator} " not in text):
+            return True
+    return False
+
+
 def compact_repeated_lines(text: str) -> tuple[str, int]:
-    """Collapse only consecutive identical complete lines, keeping multiplicity."""
-    if len(text) < 4000 or len(text) > MAX_RESULT or "[Switchyard:" in text:
+    """Collapse only consecutive identical progress-like lines, keeping multiplicity."""
+    if (
+        len(text) < 4000
+        or len(text) > MAX_RESULT
+        or "[Switchyard:" in text
+        or _NATIVE_TRUNCATION.search(text)
+    ):
         return text, 0
     output: list[str] = []
     removed = 0
     for line, values in itertools.groupby(text.splitlines(keepends=True)):
         count = sum(1 for _ in values)
-        if count >= 4 and line.endswith("\n") and len(line.strip()) >= 8:
+        if count >= 4 and line.endswith("\n") and len(line.strip()) >= 8 and not _machine_row(line):
             replacement = line + MARKER.format(count=count - 1) + "\n"
             if len(replacement) < len(line) * count:
                 output.append(replacement)
@@ -169,6 +213,7 @@ def prune_terminal_result(
             for key in ("stderr", "error_type", "error_message"))
         or "error" in data and data["error"] is not None and (not isinstance(data["error"], str) or data["error"] != "")
         or "truncated" in data and data["truncated"] is not False
+        or any(key in data for key in _SPILL_KEYS)
         or any(key in data and data[key] is not True for key in ("ok", "success"))
         or not _valid_result_status(data.get("status", "ok"))
         or any(
