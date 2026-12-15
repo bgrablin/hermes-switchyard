@@ -8,6 +8,7 @@ path. All tests run offline against isolated temporary directories.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import stat
 import subprocess
@@ -17,8 +18,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from hermes_switchyard import host_compat
 from hermes_switchyard import receipt_history as rh
 from hermes_switchyard import receipt_state
+
+HAVE_HERMES_SCOPE = (
+    importlib.util.find_spec("hermes_scope") is not None
+    and importlib.util.find_spec("hermes_constants") is not None
+    and importlib.util.find_spec("plugins.plugin_storage") is not None
+)
 
 NOW = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -149,7 +157,7 @@ class ReceiptHistoryPathParityTests(unittest.TestCase):
         self.assertFalse(absent.parent.exists())
 
         # Default data_dir=None lookup must not invoke creating _plugin_data_dir()
-        # or create <HERMES_HOME>/plugin-data on a fresh profile or when _hermes_home() is None.
+        # or create <HERMES_HOME>/plugin-data on a fresh profile or when home is unavailable.
         with mock.patch.object(
             receipt_state,
             "_plugin_data_dir",
@@ -160,11 +168,26 @@ class ReceiptHistoryPathParityTests(unittest.TestCase):
             self.assertEqual(rh.last_receipts(5), [])
             self.assertEqual(rh.routing_stats()["turns"], 0)
             self.assertFalse(rh.update_turn_receipt(_receipt(), session_id="s1", turn_id="t1"))
-            with mock.patch.object(receipt_state, "_hermes_home", return_value=None):
+            with (
+                mock.patch.object(host_compat, "host_attr", return_value=None),
+                mock.patch.object(receipt_state, "_hermes_home", return_value=None),
+            ):
                 self.assertEqual(rh.read_history(), [])
                 self.assertEqual(rh.routing_stats()["turns"], 0)
                 self.assertFalse(rh.update_turn_receipt(_receipt(), session_id="s1", turn_id="t1"))
         self.assertFalse((self.home / "plugin-data").exists())
+
+    def test_explicit_data_dir_preserves_literal_tilde(self) -> None:
+        literal_dir = self.root / "~"
+        self.assertEqual(rh.history_path("~"), Path("~") / rh.HISTORY_FILE_NAME)
+        self.assertEqual(rh.history_path(literal_dir), literal_dir / rh.HISTORY_FILE_NAME)
+        self.assertTrue(
+            rh.append_receipt_history(
+                _receipt(), session_id="s1", turn_id="t1", now=NOW, data_dir=literal_dir
+            )
+        )
+        self.assertTrue((literal_dir / rh.HISTORY_FILE_NAME).is_file())
+        self.assertEqual([r["turn_id"] for r in rh.read_history(data_dir=literal_dir)], ["t1"])
 
     def test_file_as_parent_directory_is_refused(self) -> None:
         not_a_dir = self.root / "regular-file"
@@ -434,6 +457,224 @@ class ReceiptHistoryPathParityTests(unittest.TestCase):
         self.assertFalse((outside / "uncreated").exists())
         self.assertEqual(outside_file.read_bytes(), outside_bytes)
         self.assertEqual(outside_nested_file.read_bytes(), nested_bytes)
+
+    @unittest.skipUnless(HAVE_HERMES_SCOPE, "pinned native Hermes scope unavailable")
+    def test_bound_profile_scope_isolates_read_append_update_compaction_and_safety(self) -> None:
+        import hermes_scope
+
+        home_a = self.home
+        home_b = self.root / "hermes-home-b"
+        home_b.mkdir()
+
+        # Seed ambient profile A with distinct + overlapping turn IDs.
+        self.assertTrue(
+            rh.append_receipt_history(
+                _receipt(selected="skill-a-only"),
+                session_id="s-a",
+                turn_id="t-a-1",
+                now=NOW,
+            )
+        )
+        self.assertTrue(
+            rh.append_receipt_history(
+                _receipt(selected="skill-a-shared"),
+                session_id="s-shared",
+                turn_id="t-shared",
+                now=NOW,
+            )
+        )
+        history_a = home_a / "plugin-data" / receipt_state.PLUGIN_NAME / rh.HISTORY_FILE_NAME
+        history_a_bytes = history_a.read_bytes()
+
+        # Bind profile B (fresh, missing plugin-data): read/update must return empty/False
+        # without creating B/plugin-data or touching A.
+        token = hermes_scope.push_state(home=home_b)
+        try:
+            self.assertEqual(rh.read_history(), [])
+            self.assertEqual(rh.routing_stats()["turns"], 0)
+            self.assertFalse(
+                rh.update_turn_receipt(
+                    _receipt(selected="should-not-touch-a"),
+                    session_id="s-shared",
+                    turn_id="t-shared",
+                )
+            )
+            self.assertFalse((home_b / "plugin-data").exists())
+            self.assertEqual(history_a.read_bytes(), history_a_bytes)
+
+            # Append distinct + overlapping turn IDs in bound profile B.
+            self.assertTrue(
+                rh.append_receipt_history(
+                    _receipt(selected="skill-b-shared"),
+                    session_id="s-shared",
+                    turn_id="t-shared",
+                    now=NOW,
+                )
+            )
+            self.assertTrue(
+                rh.append_receipt_history(
+                    _receipt(selected="skill-b-only"),
+                    session_id="s-b",
+                    turn_id="t-b-2",
+                    now=NOW,
+                )
+            )
+            rows_b = rh.read_history()
+            self.assertEqual(
+                [(r["session_id"], r["turn_id"], r["receipt"]["selected"]) for r in rows_b],
+                [
+                    ("s-shared", "t-shared", "skill-b-shared"),
+                    ("s-b", "t-b-2", "skill-b-only"),
+                ],
+            )
+            # Update overlapping turn ID touches only B, never A.
+            self.assertTrue(
+                rh.update_turn_receipt(
+                    _receipt(selected="skill-b-updated"),
+                    session_id="s-shared",
+                    turn_id="t-shared",
+                )
+            )
+            self.assertEqual(
+                [r["receipt"]["selected"] for r in rh.read_history()],
+                ["skill-b-updated", "skill-b-only"],
+            )
+            # Compaction in B compacts only B, never A.
+            self.assertTrue(
+                rh.append_receipt_history(
+                    _receipt(selected="skill-b-compact"),
+                    session_id="s-b",
+                    turn_id="t-b-3",
+                    now=NOW,
+                    max_records=2,
+                )
+            )
+            self.assertEqual(
+                [r["receipt"]["selected"] for r in rh.read_history()],
+                ["skill-b-only", "skill-b-compact"],
+            )
+            self.assertEqual(history_a.read_bytes(), history_a_bytes)
+
+            # Unsafe A (reparse point on A's plugin-data dir) must NOT block B.
+            plugin_dir_a = home_a / "plugin-data" / receipt_state.PLUGIN_NAME
+            real_lstat = Path.lstat
+
+            def flag_a_reparse(path: Path):
+                info = real_lstat(path)
+                return _ReparsePointStat(info) if path == plugin_dir_a else info
+
+            with mock.patch.object(Path, "lstat", flag_a_reparse):
+                self.assertEqual(len(rh.read_history()), 2)
+                self.assertTrue(
+                    rh.append_receipt_history(
+                        _receipt(selected="skill-b-after-unsafe-a"),
+                        session_id="s-b",
+                        turn_id="t-b-4",
+                        now=NOW,
+                    )
+                )
+                self.assertTrue(
+                    rh.update_turn_receipt(
+                        _receipt(selected="skill-b-after-unsafe-a-upd"),
+                        session_id="s-b",
+                        turn_id="t-b-4",
+                    )
+                )
+            self.assertEqual(history_a.read_bytes(), history_a_bytes)
+
+            # Unsafe B (reparse point on B's plugin-data dir) MUST still be refused.
+            plugin_dir_b = home_b / "plugin-data" / receipt_state.PLUGIN_NAME
+            history_b = plugin_dir_b / rh.HISTORY_FILE_NAME
+            history_b_bytes = history_b.read_bytes()
+
+            def flag_b_reparse(path: Path):
+                info = real_lstat(path)
+                return _ReparsePointStat(info) if path == plugin_dir_b else info
+
+            with mock.patch.object(Path, "lstat", flag_b_reparse):
+                self.assertEqual(rh.read_history(), [])
+                self.assertFalse(
+                    rh.append_receipt_history(
+                        _receipt(selected="should-not-write-b"),
+                        session_id="s-b",
+                        turn_id="t-b-5",
+                        now=NOW,
+                    )
+                )
+                self.assertFalse(
+                    rh.update_turn_receipt(
+                        _receipt(selected="should-not-update-b"),
+                        session_id="s-b",
+                        turn_id="t-b-4",
+                    )
+                )
+            self.assertEqual(history_b.read_bytes(), history_b_bytes)
+        finally:
+            hermes_scope.pop_state(token)
+
+        # Context restoration: ambient profile A is active again with its original records intact.
+        rows_a_after = rh.read_history()
+        self.assertEqual(
+            [(r["session_id"], r["turn_id"], r["receipt"]["selected"]) for r in rows_a_after],
+            [
+                ("s-a", "t-a-1", "skill-a-only"),
+                ("s-shared", "t-shared", "skill-a-shared"),
+            ],
+        )
+
+        # POSIX symlink isolation: symlinked A cannot block B; symlinked B is refused.
+        if os.name != "nt":
+            home_a_sym = self.root / "hermes-home-a-sym"
+            home_b_clean = self.root / "hermes-home-b-clean"
+            home_b_sym = self.root / "hermes-home-b-sym"
+            outside_a = self.root / "outside-a"
+            outside_b = self.root / "outside-b"
+            for directory in (home_a_sym, home_b_clean, home_b_sym, outside_a, outside_b):
+                directory.mkdir()
+            (home_a_sym / "plugin-data").mkdir()
+            (home_a_sym / "plugin-data" / receipt_state.PLUGIN_NAME).symlink_to(outside_a)
+            (home_b_sym / "plugin-data").symlink_to(outside_b)
+
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(home_a_sym)}):
+                tok_clean = hermes_scope.push_state(home=home_b_clean)
+                try:
+                    self.assertTrue(
+                        rh.append_receipt_history(
+                            _receipt(selected="skill-b-clean"),
+                            session_id="s-clean",
+                            turn_id="t-1",
+                            now=NOW,
+                        )
+                    )
+                    self.assertEqual(
+                        [r["receipt"]["selected"] for r in rh.read_history()],
+                        ["skill-b-clean"],
+                    )
+                finally:
+                    hermes_scope.pop_state(tok_clean)
+                self.assertEqual(list(outside_a.iterdir()), [])
+
+                tok_unsafe = hermes_scope.push_state(home=home_b_sym)
+                try:
+                    self.assertEqual(rh.read_history(), [])
+                    self.assertFalse(
+                        rh.append_receipt_history(
+                            _receipt(selected="blocked-b"),
+                            session_id="s-blocked",
+                            turn_id="t-1",
+                            now=NOW,
+                        )
+                    )
+                    self.assertFalse(
+                        rh.update_turn_receipt(
+                            _receipt(selected="blocked-b"),
+                            session_id="s-blocked",
+                            turn_id="t-1",
+                        )
+                    )
+                finally:
+                    hermes_scope.pop_state(tok_unsafe)
+                self.assertEqual(list(outside_b.iterdir()), [])
 
 
 if __name__ == "__main__":
