@@ -1,6 +1,6 @@
 # Local observation report (`wow`)
 
-Use `wow` to check compaction failures, skill routing, effort, field projection and recorded costs. It reads retained local records without creating plugin data directories, contacting a provider or opening the session store. The requested seven days may contain much less history. Check each source's first and last observations before interpreting a rate.
+Use `wow` to see a plain-language summary of recorded Switchyard activity alongside diagnostics for skill routing, field projection, effort, compaction, elapsed time, and provider-reported costs. It reads retained local records without creating plugin data directories, contacting a provider or opening the session store. The requested seven days may contain much less history. Check each source's first and last observations before interpreting a rate.
 
 ```text
 hermes switchyard wow
@@ -11,7 +11,7 @@ hermes switchyard wow --days 14 --json
 
 ## Options and output
 
-The default window is the trailing 7 days. `--days N` accepts an integer from 1 to 3650. Both commands use the same report builder. JSON has `schema_version: 1` and top-level `plugin_state`, `window`, `coverage`, `sources`, `metrics`, and `recorded_cost`. The `window` object gives the UTC start and end. Each metric gives a `count` (or `value` for latency), its denominator `n`, and `status`. Interactive terminals and the slash command show a compact dashboard. Redirected output stays plain. Use `--json` for the full set of denominators and source states. A source with no evidence differs from an observed count of zero.
+The default window is the trailing 7 days. `--days N` accepts an integer from 1 to 3650. Both commands share the same report builder and summary renderer. Interactive terminals and `/switchyard wow` show a compact dashboard; redirected, dumb, and non-Unicode CLI output stays plain ASCII. Human output opens with the requested window, partial-history scope when applicable, measured plain-language highlights (such as verified skill preloads, trimmed tool results, below-cap effort turns, light-turn bypasses, extractive compactions, and provider-reported routing cost), and nonzero failures, followed by diagnostic sections for measured figures only. Missing metrics, unknown error/mode placeholders, and empty sections are omitted rather than substituting zeros; empty or missing profiles point to `hermes switchyard status` or a wider `--days` window. JSON (`--json`) keeps `schema_version: 1` and the complete set of top-level `plugin_state`, `window`, `coverage`, `sources`, `metrics`, and `recorded_cost` fields, including `unknown` statuses and `null` values where a source has no evidence.
 
 ## Metrics
 
@@ -49,7 +49,7 @@ Top-level `recorded_cost.value` sums finite provider-reported `total_usage.cost`
 | `hosted_turns` | Hosted routing turns in the window (`hosted_attempted: true` or `request_count > 0`); `null` (not `0`) when routing history is unavailable or partial with `n: 0`. |
 | `costed_hosted_turns` | Completed hosted routing turns in the window with finite `total_usage.cost`; `null` when routing history is unavailable or partial with `n: 0`. |
 | `unknown_cost_turns` | Incomplete, failed, or uncosted hosted routing turns in the window (including failed multi-request turns with partial subtotals or `request_count: 0`, never coerced to `0.0`); `null` when routing history is unavailable or partial with `n: 0`. |
-| `effort_jev_cost` | Exact finite sum of provider-reported `jev_cost_usd` across costed adaptive-effort Jev calls in the window (`0.0` when available with zero calls; `null` when unavailable/partial-empty or none are costed). Shown in text as `Recorded adaptive-effort Jev cost (provider-reported): ...`. |
+| `effort_jev_cost` | Exact finite sum of provider-reported `jev_cost_usd` across costed adaptive-effort Jev calls in the window (`0.0` when available with zero calls; `null` when unavailable/partial-empty or none are costed). Shown in text under `Recorded Jev cost` as `Effort ...` (and in the top summary when no routing cost is recorded). |
 | `costed_effort_jev_calls` | Count of adaptive-effort Jev calls in the window carrying finite `jev_cost_usd`; `null` when effort history is unavailable or partial with zero retained records. |
 | `uncosted_effort_jev_calls` | Count of adaptive-effort records in the window with `jev_called: true` and no recorded `jev_cost_usd` (for example older records or providers omitting cost); `null` when effort history is unavailable or partial with zero retained records in the window. |
 | `uncosted_effort_jev_calls_status` | `"observed"`, `"partial"`, or `"unknown"` reflecting effort-history coverage for `uncosted_effort_jev_calls`. |

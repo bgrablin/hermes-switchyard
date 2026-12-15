@@ -46,15 +46,17 @@ class PresentationTests(unittest.TestCase):
 
     def test_dashboard_distinguishes_missing_empty_and_failed_and_never_styles_json(self):
         empty_dashboard = self.command("wow")
-        self.assertIn("unavailable", empty_dashboard)
-        self.assertIn("Explicit Jev tools", empty_dashboard)
-        self.assertIn("Fully costed Jev tools", empty_dashboard)
-        self.assertIn("Single-request samples only", empty_dashboard)
+        self.assertIn("No local Switchyard history found yet.", empty_dashboard)
+        self.assertIn("hermes switchyard status", empty_dashboard)
+        self.assertNotIn("unavailable", empty_dashboard.lower())
+        self.assertNotIn("unknown", empty_dashboard.lower())
+        self.assertNotIn("├─ ", empty_dashboard)
         path = self.root / compaction.COMPACTION_HISTORY_FILENAME
         path.touch()
         empty = self.command("wow")
-        self.assertIn("No scoring attempts", empty)
+        self.assertIn("No recorded activity in this window.", empty)
         self.assertNotIn("0/0", empty)
+        self.assertNotIn("├─ ", empty)
         for event in ("batch_error", "batch_scored"):
             error = event == "batch_error"
             record = compaction.build_compaction_record(
