@@ -162,6 +162,7 @@ Used by the advisory `jev_model_route_approved` tool. Empty by default, so it re
 | `approved_model_registry` | `[]` | Your list of approved model records. |
 | `approved_model_registry_version` | `""` | A version label you manage. Required. |
 | `approved_model_registry_valid_until` | `""` | Expiry time with a timezone (ISO-8601). After it passes, the registry is treated as stale. |
+| `approved_model_desktop_apply` | `false` | Opt-in (default off). On Hermes Desktop/Web (v1.0.0+ with `ctx.emit_to_session`, `ctx.register_rpc`, `COMPOSER_AREAS.top`, and `host.request`), renders a separate composer-top action banner for selected `jev_model_route_approved` recommendations so a deliberate click applies a session-only model switch for subsequent turns (`config.set` with `--session`) after re-checking current profile approval constraints and expiry, honoring native guarded/expensive-model confirmation (`surfaceModelSwitchConfirm`). Keeps `jev_model_route_approved` advisory (`applied: false`) and never silently changes global config. Read at plugin registration time (restart the gateway and start a fresh session after changing). |
 
 ## Session search re-rank
 

@@ -312,6 +312,7 @@ class DefaultValueTests(unittest.TestCase):
         expected = {
             "activity_notice_enabled": "false",
             "activity_notice_style": '"inline"',
+            "approved_model_desktop_apply": "false",
             "adaptive_reasoning_effort": "false",
             "adaptive_reasoning_effort_step_adaptation": "false",
             "automatic_skill_recommendation": "true",

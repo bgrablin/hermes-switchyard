@@ -14,17 +14,27 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const STYLE_ID = 'hermes-switchyard-notice-style'
 const DIRECTIVE_NAME = 'switchyard-notice'
 const NOTICE_EVENT = 'plugin.hermes-switchyard.notice'
+const MODEL_ROUTE_EVENT = 'plugin.hermes-switchyard.model_route_recommendation'
+const MODEL_ROUTE_AUTHORIZE_RPC = 'plugin.hermes-switchyard.model_route.authorize_apply'
+const MODEL_ROUTE_DISMISS_RPC = 'plugin.hermes-switchyard.model_route.dismiss'
 const MESSAGE_START_EVENT = 'message.start'
 const MESSAGE_COMPLETE_EVENT = 'message.complete'
 const SESSION_INFO_EVENT = 'session.info'
 const COMPOSER_NOTICE_ID = 'switchyard-composer-notice'
+const MODEL_ROUTE_CONTRIB_ID = 'switchyard-model-route-recommendation'
 const MAX_SESSIONS = 128
+const MAX_MODEL_OFFERS = 64
+const MAX_RETIRED_OFFERS = 256
 const MAX_ALIASES = MAX_SESSIONS * 2
 const MAX_RUNTIMES_PER_STORED = 4
 const MAX_RETIRED_TURNS_PER_SESSION = 32
 const MAX_SESSION_ID_LEN = 256
 const MAX_TURN_ID_LEN = 512
+const MAX_TIMER_DELAY_MS = 2147483647
 const CTRL_RE = /[\u0000-\u001f\u007f]+/g
+const OFFER_ID_RE = /^[A-Za-z0-9_-]{16,128}$/
+const SAFE_SWITCH_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/
+const TZ_ISO_RE = /(?:Z|[+-]\d{2}:\d{2})$/
 
 const NOTICE_CSS = `
 @keyframes sy-notice-reveal {
@@ -198,15 +208,83 @@ const NOTICE_CSS = `
 @media (forced-colors: active) {
   .sy-notice-content { border-inline-start: 3px solid CanvasText; }
   .sy-notice-title { background: none; -webkit-text-fill-color: currentColor; }
+  .sy-route-apply { border: 1px solid ButtonText; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .sy-notice-row,
   .sy-notice-title,
-  .sy-notice-dismiss {
+  .sy-notice-dismiss,
+  .sy-route-apply {
     animation: none;
     transition: none;
   }
+}
+
+.sy-route-content {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-areas: "brand primary actions dismiss" ". detail detail ." ". status status .";
+}
+
+.sy-route-actions {
+  grid-area: actions;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.sy-route-apply {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.25rem 0.625rem;
+  border: 1px solid color-mix(in srgb, var(--sy-accent) 45%, transparent);
+  border-radius: 0.35rem;
+  background: color-mix(in srgb, var(--sy-accent) 16%, transparent);
+  color: var(--sy-ink);
+  font: inherit;
+  font-weight: 600;
+  font-size: 0.78rem;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms ease, border-color 150ms ease, opacity 150ms ease;
+}
+
+.sy-route-apply:hover:not(:disabled),
+.sy-route-apply:focus-visible:not(:disabled) {
+  background: color-mix(in srgb, var(--sy-accent) 26%, transparent);
+  border-color: var(--sy-accent);
+  outline: none;
+}
+
+.sy-route-apply:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.sy-route-status {
+  grid-area: status;
+  margin-top: 0.25rem;
+  font-size: 0.78rem;
+  color: var(--sy-amber);
+  overflow-wrap: anywhere;
+}
+
+.sy-route-unsupported {
+  grid-area: actions;
+  color: var(--sy-note);
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+@container sy-notice (max-width: 32rem) {
+  .sy-route-content {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "brand dismiss" "primary primary" "detail detail" "actions actions" "status status";
+  }
+  .sy-route-actions,
+  .sy-route-unsupported { margin-top: 0.35rem; }
 }
 `
 
@@ -214,6 +292,49 @@ function sanitizeField(value, maxLen) {
   if (typeof value !== 'string') return ''
   const cleaned = value.replace(CTRL_RE, ' ').trim()
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}\u2026` : cleaned
+}
+
+function normalizeProfile(value) {
+  if (typeof value !== 'string') return ''
+  return value.replace(CTRL_RE, '').trim().toLowerCase()
+}
+
+function validateSwitchToken(value, forbidReset) {
+  if (typeof value !== 'string') return ''
+  const cleaned = value.trim()
+  if (!cleaned || !SAFE_SWITCH_TOKEN_RE.test(cleaned)) return ''
+  if (forbidReset && cleaned.toLowerCase() === 'reset') return ''
+  return cleaned
+}
+
+function parseExpiryMs(value) {
+  if (typeof value !== 'string') return NaN
+  const cleaned = value.trim()
+  if (!cleaned || !TZ_ISO_RE.test(cleaned)) return NaN
+  const parsed = Date.parse(cleaned)
+  return Number.isFinite(parsed) ? parsed : NaN
+}
+
+const AUTH_REFUSAL_MESSAGES = {
+  offer_expired: 'Approved model recommendation expired; model unchanged.',
+  offer_retired: 'Approved model recommendation is no longer active; model unchanged.',
+  offer_not_found: 'Approved model recommendation could not be verified; model unchanged.',
+  session_mismatch: 'Recommendation belongs to a different session; model unchanged.',
+  offer_payload_mismatch: 'Recommendation details did not match the server offer; model unchanged.',
+  feature_disabled: 'Desktop approved-model apply is disabled in plugin settings.',
+  registry_version_changed: 'Approved model registry changed; request a new recommendation.',
+  registry_expired: 'Approved model registry expired; model unchanged.',
+  registry_invalid: 'Approved model registry is invalid; model unchanged.',
+  approval_revoked: 'Recommended model is no longer approved in the active profile registry; model unchanged.',
+  unsafe_model_token: 'Recommended model identifier is not eligible for session switching.',
+  offer_manager_closed: 'Switchyard plugin reloaded; request a new recommendation.'
+}
+
+function refusalMessageFor(reason) {
+  if (typeof reason === 'string' && Object.hasOwn(AUTH_REFUSAL_MESSAGES, reason)) {
+    return AUTH_REFUSAL_MESSAGES[reason]
+  }
+  return 'Approved model switch was refused; model unchanged.'
 }
 
 function ensureStyleTag() {
@@ -320,6 +441,73 @@ export function SwitchyardNoticeRow({ attrs, source, onDismiss }) {
   })
 }
 
+export function SwitchyardModelRouteRow({ offer, applyState, canApply, onApply, onDismiss }) {
+  if (!offer || typeof offer !== 'object') return null
+  const model = validateSwitchToken(offer.model, true)
+  const provider = validateSwitchToken(offer.provider, false)
+  const registryVersion = sanitizeField(offer.registryVersion, 128)
+  if (!model || !provider || !registryVersion) return null
+  const note = sanitizeField(offer.note, 200)
+  const primary = `Recommended model: ${model} (${provider})`
+  const facts = [`Registry ${registryVersion}`, 'Session-only (next turns)']
+  if (note) facts.push(note)
+  const applying = Boolean(applyState && applyState.status === 'applying')
+  const errorMessage = applyState && applyState.status === 'error'
+    ? sanitizeField(applyState.message, 240)
+    : ''
+  const actionable = Boolean(canApply && typeof onApply === 'function')
+  return jsx('div', {
+    className: 'sy-notice-row sy-route-row',
+    role: 'region',
+    'aria-label': `Switchyard approved model recommendation: ${model} (${provider})`,
+    children: jsxs('div', {
+      className: 'sy-notice-content sy-route-content',
+      children: [
+        jsxs('span', {
+          className: 'sy-notice-brand',
+          children: [
+            jsx(RailSwitchGlyph, {}),
+            jsx('span', { className: 'sy-notice-title', children: 'Switchyard' })
+          ]
+        }),
+        jsx('span', { className: 'sy-notice-primary', children: primary }),
+        jsx('span', {
+          className: 'sy-notice-detail',
+          children: facts.map((fact, i) => jsx('span', { children: fact }, i))
+        }),
+        actionable
+          ? jsx('span', {
+            className: 'sy-route-actions',
+            children: jsx('button', {
+              type: 'button',
+              className: 'sy-route-apply',
+              disabled: applying,
+              onClick: onApply,
+              children: applying ? 'Applying\u2026' : 'Switch for this session'
+            })
+          })
+          : jsx('span', {
+            className: 'sy-route-unsupported',
+            children: 'Session switch unavailable on this Desktop build'
+          }),
+        typeof onDismiss === 'function' && jsx('button', {
+          type: 'button',
+          className: 'sy-notice-dismiss',
+          'aria-label': 'Dismiss approved model recommendation',
+          disabled: applying,
+          onClick: onDismiss,
+          children: '\u00d7'
+        }),
+        errorMessage && jsx('span', {
+          className: 'sy-route-status',
+          role: 'alert',
+          children: errorMessage
+        })
+      ]
+    })
+  })
+}
+
 const plugin = {
   id: 'hermes-switchyard',
   name: 'Hermes Switchyard',
@@ -328,6 +516,7 @@ const plugin = {
     const removeStyle = ensureStyleTag()
     const disposers = []
     let resetState = null
+    let disposed = false
 
     const area = sdk.TRANSCRIPT_DIRECTIVE_AREA || 'transcript.directives'
     ctx.register({
@@ -347,11 +536,16 @@ const plugin = {
       typeof sdk.useComposerSession === 'function'
     ) {
       const $notices = sdk.atom({})
+      const $modelOffers = sdk.atom({})
+      const $modelApplyState = sdk.atom({})
       const runtimeToStored = new Map()
       const storedToRuntimes = new Map()
       const retiredTurns = new Map()
       const seenStarts = new Map()
       const busySessions = new Set()
+      const retiredOffers = new Set()
+      const offerTimers = new Map()
+      const inFlightOffers = new Set()
 
       function touchMap(map, key, value, maxSize, onEvict) {
         map.delete(key)
@@ -721,7 +915,506 @@ const plugin = {
         }
       }
 
+      function readHostAtom(name) {
+        const atomRef = sdk.host && sdk.host.state && sdk.host.state[name]
+        return atomRef && typeof atomRef.get === 'function' ? atomRef.get() : undefined
+      }
+
+      function currentActiveProfile() {
+        return normalizeProfile(readHostAtom('profile')) || 'default'
+      }
+
+      function currentActiveConnectionId() {
+        const raw = readHostAtom('connectionId')
+        return typeof raw === 'string' ? sanitizeField(raw, 128) : ''
+      }
+
+      function makeOfferKey(connectionId, profile, sessionKey) {
+        return `${connectionId || ''}::${profile}::${sessionKey}`
+      }
+
+      function markOfferRetired(offerId) {
+        if (!offerId) return
+        retiredOffers.delete(offerId)
+        retiredOffers.add(offerId)
+        while (retiredOffers.size > MAX_RETIRED_OFFERS) {
+          retiredOffers.delete(retiredOffers.values().next().value)
+        }
+      }
+
+      function clearOfferTimer(key) {
+        const cancel = offerTimers.get(key)
+        if (typeof cancel === 'function') {
+          offerTimers.delete(key)
+          cancel()
+        }
+      }
+
+      function setOfferApplyState(offerId, nextState) {
+        if (!offerId || disposed) return
+        const current = $modelApplyState.get() || {}
+        const updated = { ...current }
+        if (!nextState) {
+          if (!Object.hasOwn(updated, offerId)) return
+          delete updated[offerId]
+        } else {
+          updated[offerId] = nextState
+          const keys = Object.keys(updated)
+          while (keys.length > MAX_MODEL_OFFERS) {
+            delete updated[keys.shift()]
+          }
+        }
+        $modelApplyState.set(updated)
+      }
+
+      function removeOfferByKey(key, retireId) {
+        clearOfferTimer(key)
+        const current = $modelOffers.get() || {}
+        const existing = Object.hasOwn(current, key) ? current[key] : null
+        const idToRetire = retireId || (existing && existing.offerId) || ''
+        if (idToRetire) {
+          markOfferRetired(idToRetire)
+          setOfferApplyState(idToRetire, null)
+        }
+        if (existing) {
+          const next = { ...current }
+          delete next[key]
+          $modelOffers.set(next)
+        }
+      }
+
+      function clearOffersForOwnerSession(connectionId, profile, sid, extraAliases) {
+        const cleanSid = sanitizeField(sid, MAX_SESSION_ID_LEN)
+        if (!cleanSid || !profile) return
+        const aliases = sessionAliases(cleanSid)
+        if (Array.isArray(extraAliases)) {
+          for (const extra of extraAliases) {
+            const cleanExtra = sanitizeField(extra, MAX_SESSION_ID_LEN)
+            if (cleanExtra && !aliases.includes(cleanExtra)) aliases.push(cleanExtra)
+          }
+        }
+        const current = $modelOffers.get() || {}
+        let next = null
+        for (const alias of aliases) {
+          const key = makeOfferKey(connectionId, profile, alias)
+          if (!Object.hasOwn(current, key)) continue
+          clearOfferTimer(key)
+          const existing = current[key]
+          if (existing && existing.offerId) {
+            markOfferRetired(existing.offerId)
+            setOfferApplyState(existing.offerId, null)
+          }
+          if (!next) next = { ...current }
+          delete next[key]
+        }
+        if (next) {
+          $modelOffers.set(next)
+        }
+      }
+
+      function scheduleOfferExpiry(key, offerId, expiresAtMs) {
+        clearOfferTimer(key)
+        const delayMs = expiresAtMs - Date.now()
+        if (delayMs <= 0) {
+          removeOfferByKey(key, offerId)
+          return
+        }
+        const boundedDelay = Math.min(delayMs, MAX_TIMER_DELAY_MS)
+        const onFire = () => {
+          offerTimers.delete(key)
+          if (disposed) return
+          const current = $modelOffers.get() || {}
+          const active = Object.hasOwn(current, key) ? current[key] : null
+          if (!active || active.offerId !== offerId) return
+          if (Date.now() < active.expiresAtMs) {
+            scheduleOfferExpiry(key, offerId, active.expiresAtMs)
+            return
+          }
+          removeOfferByKey(key, offerId)
+        }
+        let cancel
+        if (typeof ctx.setTimeout === 'function') {
+          cancel = ctx.setTimeout(onFire, boundedDelay)
+        } else {
+          const timerId = globalThis.setTimeout(onFire, boundedDelay)
+          cancel = () => globalThis.clearTimeout(timerId)
+        }
+        offerTimers.set(key, cancel)
+      }
+
+      function recordModelRouteEvent(event) {
+        if (disposed || !event || typeof event !== 'object') return
+        if (event.replayed === true) return
+        const payload = event.payload && typeof event.payload === 'object' ? event.payload : null
+        if (!payload) return
+        syncFocusedAlias()
+
+        const eventSid = sanitizeField(event.session_id, MAX_SESSION_ID_LEN)
+        const payloadSid = sanitizeField(payload.session_id, MAX_SESSION_ID_LEN)
+        const sid = eventSid || payloadSid
+        if (!sid) return
+        if (eventSid && payloadSid && eventSid !== payloadSid) {
+          const eventAliases = sessionAliases(eventSid)
+          if (!eventAliases.includes(payloadSid)) return
+        }
+
+        const eventProfile = normalizeProfile(event.profile)
+        const payloadProfile = normalizeProfile(payload.profile)
+        if (eventProfile && payloadProfile && eventProfile !== payloadProfile) return
+        const ownerProfile = eventProfile || payloadProfile || currentActiveProfile()
+        if (!ownerProfile) return
+        const ownerConnectionId = sanitizeField(event.connectionId, 128) || currentActiveConnectionId()
+
+        const action = sanitizeField(payload.action, 32)
+        if (action === 'clear') {
+          clearOffersForOwnerSession(ownerConnectionId, ownerProfile, sid, [eventSid, payloadSid])
+          return
+        }
+        if (action !== 'offer') return
+
+        const offerId = typeof payload.offer_id === 'string' ? payload.offer_id.trim() : ''
+        if (!offerId || !OFFER_ID_RE.test(offerId) || retiredOffers.has(offerId)) return
+
+        const scope = sanitizeField(payload.scope, 32)
+        if (scope !== 'session') return
+
+        const model = validateSwitchToken(payload.model, true)
+        const provider = validateSwitchToken(payload.provider, false)
+        const registryVersion = sanitizeField(payload.registry_version, 128)
+        const candidateId = sanitizeField(payload.candidate_id, 128)
+        const note = sanitizeField(payload.note, 200)
+        const expiresAtMs = parseExpiryMs(payload.expires_at)
+        if (!model || !provider || !registryVersion || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+          return
+        }
+
+        const canonical = canonicalSessionKey(sid)
+        const aliases = sessionAliases(sid)
+        const key = makeOfferKey(ownerConnectionId, ownerProfile, canonical)
+        const current = $modelOffers.get() || {}
+        const next = { ...current }
+        for (const alias of aliases) {
+          const aliasKey = makeOfferKey(ownerConnectionId, ownerProfile, alias)
+          if (Object.hasOwn(next, aliasKey)) {
+            clearOfferTimer(aliasKey)
+            const prev = next[aliasKey]
+            if (prev && prev.offerId && prev.offerId !== offerId) {
+              markOfferRetired(prev.offerId)
+              setOfferApplyState(prev.offerId, null)
+            }
+            delete next[aliasKey]
+          }
+        }
+        next[key] = {
+          offerKey: key,
+          offerId,
+          sessionId: canonical,
+          ownerProfile,
+          ownerConnectionId,
+          candidateId,
+          model,
+          provider,
+          registryVersion,
+          note,
+          expiresAtMs
+        }
+        const keys = Object.keys(next)
+        while (keys.length > MAX_MODEL_OFFERS) {
+          const evictedKey = keys.shift()
+          clearOfferTimer(evictedKey)
+          const evicted = next[evictedKey]
+          if (evicted && evicted.offerId) {
+            markOfferRetired(evicted.offerId)
+            setOfferApplyState(evicted.offerId, null)
+          }
+          delete next[evictedKey]
+        }
+        $modelOffers.set(next)
+        scheduleOfferExpiry(key, offerId, expiresAtMs)
+      }
+
+      function resolveOwnerForComposer(runtimeId, storedId, focusedRuntime, focusedStored, hasFocusedOwnerAtom, focusedOwner, activeProfile, activeConnectionId) {
+        const candidates = []
+        for (const key of [storedId, runtimeId, ...sessionAliases(storedId), ...sessionAliases(runtimeId)]) {
+          if (key && !candidates.includes(key)) candidates.push(key)
+        }
+        if (hasFocusedOwnerAtom) {
+          if ((focusedRuntime || focusedStored) && !candidates.includes(focusedRuntime) && !candidates.includes(focusedStored)) {
+            return null
+          }
+          if (!focusedOwner || typeof focusedOwner !== 'object') {
+            return null
+          }
+          const profile = normalizeProfile(focusedOwner.profile)
+          if (!profile) return null
+          return {
+            profile,
+            connectionId: sanitizeField(focusedOwner.connectionId, 128),
+            candidates
+          }
+        }
+        const profile = activeProfile || 'default'
+        return {
+          profile,
+          connectionId: activeConnectionId || '',
+          candidates
+        }
+      }
+
+      function matchesActiveGateway(ownerProfile, ownerConnectionId) {
+        const activeProfile = currentActiveProfile()
+        const activeConnectionId = currentActiveConnectionId()
+        if (ownerProfile !== activeProfile) return false
+        return ownerConnectionId === activeConnectionId
+      }
+
+      async function resolveOwnerRpc(offer) {
+        const hostApi = sdk.host
+        if (!hostApi) {
+          throw new Error('Hermes Desktop host API is unavailable; model unchanged.')
+        }
+        if (matchesActiveGateway(offer.ownerProfile, offer.ownerConnectionId)) {
+          if (typeof hostApi.request !== 'function') {
+            throw new Error('Session model switching is unavailable on this Hermes Desktop build; model unchanged.')
+          }
+          return (method, params) => hostApi.request(method, params)
+        }
+        if (typeof hostApi.profileRoutes !== 'function' || typeof hostApi.requestProfile !== 'function') {
+          throw new Error('Cross-profile session switching is unavailable on this Hermes Desktop build; model unchanged.')
+        }
+        const routes = await hostApi.profileRoutes()
+        const matches = (Array.isArray(routes) ? routes : []).filter(route => {
+          if (!route || typeof route !== 'object') return false
+          const routeConn = sanitizeField(route.connectionId, 128)
+          if (offer.ownerConnectionId && routeConn !== offer.ownerConnectionId) return false
+          return (
+            normalizeProfile(route.profile) === offer.ownerProfile ||
+            normalizeProfile(route.targetProfile) === offer.ownerProfile
+          )
+        })
+        if (matches.length !== 1) {
+          throw new Error('Could not resolve a unique gateway route for this session profile; model unchanged.')
+        }
+        const route = matches[0]
+        return (method, params) => hostApi.requestProfile(route, method, params, undefined, { spawnPriority: 'foreground' })
+      }
+
+      function isOfferStillCurrent(offer, runtimeId, storedId, initialModel) {
+        if (disposed || !offer || retiredOffers.has(offer.offerId)) return false
+        if (Date.now() >= offer.expiresAtMs) return false
+        const current = $modelOffers.get() || {}
+        const active = Object.hasOwn(current, offer.offerKey) ? current[offer.offerKey] : null
+        if (!active || active.offerId !== offer.offerId) return false
+        const hostState = sdk.host && sdk.host.state
+        if (hostState) {
+          const focusedOwnerAtom = hostState.focusedSessionOwner
+          if (focusedOwnerAtom && typeof focusedOwnerAtom.get === 'function') {
+            const focusedOwner = focusedOwnerAtom.get()
+            if (!focusedOwner || typeof focusedOwner !== 'object') return false
+            if (normalizeProfile(focusedOwner.profile) !== offer.ownerProfile) return false
+            const focusedConn = sanitizeField(focusedOwner.connectionId, 128)
+            if (offer.ownerConnectionId && focusedConn !== offer.ownerConnectionId) return false
+          }
+          const focusedRt = sanitizeField(readHostAtom('focusedSessionId'), MAX_SESSION_ID_LEN)
+          const focusedSt = sanitizeField(readHostAtom('focusedStoredSessionId'), MAX_SESSION_ID_LEN)
+          if (focusedRt || focusedSt) {
+            const aliases = [storedId, runtimeId, ...sessionAliases(storedId), ...sessionAliases(runtimeId)].filter(Boolean)
+            if (!aliases.includes(focusedRt) && !aliases.includes(focusedSt)) return false
+          }
+          if (initialModel) {
+            const liveModel = sanitizeField(readHostAtom('model'), 256)
+            if (liveModel && liveModel !== initialModel) return false
+          }
+        }
+        return true
+      }
+
+      function notifyInfo(message) {
+        if (sdk.host && typeof sdk.host.notify === 'function') {
+          try {
+            sdk.host.notify({ kind: 'info', message })
+          } catch {}
+        }
+      }
+
+      function notifyFailure(err, fallback) {
+        if (sdk.host && typeof sdk.host.notifyError === 'function') {
+          try {
+            sdk.host.notifyError(err, fallback)
+          } catch {}
+        }
+      }
+
+      function finalizeOfferApplied(offer, runtimeId, rpc, switchResult) {
+        removeOfferByKey(offer.offerKey, offer.offerId)
+        if (typeof rpc === 'function') {
+          Promise.resolve(
+            rpc(MODEL_ROUTE_DISMISS_RPC, {
+              session_id: runtimeId,
+              offer_id: offer.offerId,
+              outcome: 'applied'
+            })
+          ).catch(() => {})
+        }
+        const deferred = Boolean(switchResult && switchResult.deferred === true)
+        notifyInfo(
+          deferred
+            ? `Queued session model switch to ${offer.model} (${offer.provider}) for the next turn.`
+            : `Switched this session to ${offer.model} (${offer.provider}) for subsequent turns.`
+        )
+      }
+
+      function verifyBackendAuthorization(auth, offer) {
+        const expectedValue = `${offer.model} --provider ${offer.provider} --session`
+        if (
+          auth &&
+          typeof auth === 'object' &&
+          auth.ok === true &&
+          auth.authorized === true &&
+          auth.scope === 'session' &&
+          auth.model === offer.model &&
+          auth.provider === offer.provider &&
+          auth.config_set_value === expectedValue
+        ) {
+          return { ok: true, value: expectedValue }
+        }
+        const reason = auth && typeof auth === 'object' ? auth.reason : ''
+        const shouldClear = Boolean(auth && typeof auth === 'object' && auth.clear === true)
+        return { ok: false, reason, shouldClear }
+      }
+
+      async function dismissOffer(offer, runtimeId, storedId) {
+        if (!offer) return
+        clearOffersForOwnerSession(offer.ownerConnectionId, offer.ownerProfile, offer.sessionId, [runtimeId, storedId])
+        markOfferRetired(offer.offerId)
+        if (!runtimeId) return
+        try {
+          const rpc = await resolveOwnerRpc(offer)
+          await rpc(MODEL_ROUTE_DISMISS_RPC, {
+            session_id: runtimeId,
+            offer_id: offer.offerId,
+            outcome: 'dismissed'
+          })
+        } catch {}
+      }
+
+      async function applyOffer(offer, runtimeId, storedId) {
+        if (disposed || !offer || !runtimeId) return false
+        if (inFlightOffers.has(offer.offerId)) return false
+        const cleanModel = validateSwitchToken(offer.model, true)
+        const cleanProvider = validateSwitchToken(offer.provider, false)
+        if (!cleanModel || !cleanProvider) {
+          removeOfferByKey(offer.offerKey, offer.offerId)
+          return false
+        }
+        if (Date.now() >= offer.expiresAtMs) {
+          removeOfferByKey(offer.offerKey, offer.offerId)
+          notifyInfo(AUTH_REFUSAL_MESSAGES.offer_expired)
+          return false
+        }
+        if (!isOfferStillCurrent(offer, runtimeId, storedId, '')) {
+          notifyInfo('Approved model recommendation is no longer current for this session; model unchanged.')
+          return false
+        }
+
+        inFlightOffers.add(offer.offerId)
+        setOfferApplyState(offer.offerId, { status: 'applying' })
+        try {
+          const rpc = await resolveOwnerRpc(offer)
+          const authorizeWithBackend = async () => {
+            const auth = await rpc(MODEL_ROUTE_AUTHORIZE_RPC, {
+              session_id: runtimeId,
+              offer_id: offer.offerId,
+              model: cleanModel,
+              provider: cleanProvider,
+              registry_version: offer.registryVersion
+            })
+            return verifyBackendAuthorization(auth, offer)
+          }
+
+          const checked = await authorizeWithBackend()
+          if (!checked.ok) {
+            const message = refusalMessageFor(checked.reason)
+            if (checked.shouldClear) {
+              removeOfferByKey(offer.offerKey, offer.offerId)
+              notifyInfo(message)
+            } else {
+              setOfferApplyState(offer.offerId, { status: 'error', message })
+            }
+            return false
+          }
+
+          const initialModel = sanitizeField(readHostAtom('model'), 256)
+          const sendSessionSwitch = (confirmExpensiveModel) => rpc('config.set', {
+            session_id: runtimeId,
+            key: 'model',
+            value: checked.value,
+            ...(confirmExpensiveModel ? { confirm_expensive_model: true } : {})
+          })
+
+          const result = await sendSessionSwitch(false)
+          if (result && result.confirm_required === true) {
+            if (typeof sdk.surfaceModelSwitchConfirm !== 'function') {
+              const message = 'This model requires native confirmation, which is unavailable on this Hermes Desktop build; model unchanged.'
+              setOfferApplyState(offer.offerId, { status: 'error', message })
+              return false
+            }
+            const confirmed = await sdk.surfaceModelSwitchConfirm({
+              confirmMessage: sanitizeField(result.confirm_message, 500) || undefined,
+              failureMessage: 'Could not switch this session model.',
+              model: cleanModel,
+              isStale: () => !isOfferStillCurrent(offer, runtimeId, storedId, initialModel),
+              requestConfirmed: async () => {
+                if (!isOfferStillCurrent(offer, runtimeId, storedId, initialModel)) {
+                  throw new Error('Approved model recommendation became stale before confirmation; model unchanged.')
+                }
+                const rechecked = await authorizeWithBackend()
+                if (!rechecked.ok) {
+                  if (rechecked.shouldClear) {
+                    removeOfferByKey(offer.offerKey, offer.offerId)
+                  }
+                  throw new Error(refusalMessageFor(rechecked.reason))
+                }
+                const confirmedResult = await sendSessionSwitch(true)
+                if (confirmedResult && confirmedResult.ok === false) {
+                  throw new Error('Model switch was rejected by Hermes; model unchanged.')
+                }
+                return confirmedResult
+              },
+              finish: (confirmedResult) => {
+                finalizeOfferApplied(offer, runtimeId, rpc, confirmedResult)
+              }
+            })
+            if (!confirmed && !disposed && !retiredOffers.has(offer.offerId)) {
+              setOfferApplyState(offer.offerId, null)
+            }
+            return Boolean(confirmed)
+          }
+
+          if (result && result.ok === false) {
+            const message = 'Model switch was rejected by Hermes; model unchanged.'
+            setOfferApplyState(offer.offerId, { status: 'error', message })
+            return false
+          }
+
+          finalizeOfferApplied(offer, runtimeId, rpc, result)
+          return true
+        } catch (err) {
+          const fallback = 'Could not switch this session model; model unchanged.'
+          const rawMessage = err && typeof err.message === 'string' ? sanitizeField(err.message, 240) : ''
+          const message = rawMessage || fallback
+          if (!disposed && !retiredOffers.has(offer.offerId)) {
+            setOfferApplyState(offer.offerId, { status: 'error', message })
+          }
+          notifyFailure(err, fallback)
+          return false
+        } finally {
+          inFlightOffers.delete(offer.offerId)
+        }
+      }
+
       subscribeEvent(NOTICE_EVENT, recordNotice)
+      subscribeEvent(MODEL_ROUTE_EVENT, recordModelRouteEvent)
       subscribeEvent(MESSAGE_START_EVENT, handleMessageStart)
       subscribeEvent(MESSAGE_COMPLETE_EVENT, handleMessageComplete)
       subscribeEvent(SESSION_INFO_EVENT, handleSessionInfo)
@@ -745,12 +1438,21 @@ const plugin = {
       }
 
       resetState = () => {
+        disposed = true
+        for (const cancel of offerTimers.values()) {
+          if (typeof cancel === 'function') cancel()
+        }
+        offerTimers.clear()
         $notices.set({})
+        $modelOffers.set({})
+        $modelApplyState.set({})
         runtimeToStored.clear()
         storedToRuntimes.clear()
         retiredTurns.clear()
+        retiredOffers.clear()
         seenStarts.clear()
         busySessions.clear()
+        inFlightOffers.clear()
       }
 
       function SwitchyardComposerNotice() {
@@ -771,15 +1473,92 @@ const plugin = {
         })
       }
 
+      function SwitchyardModelRouteBanner() {
+        if (disposed) return null
+        const session = sdk.useComposerSession() || {}
+        const offers = sdk.useValue($modelOffers) || {}
+        const applyStates = sdk.useValue($modelApplyState) || {}
+        const hostState = sdk.host && sdk.host.state
+        const focusedRuntime = hostState && hostState.focusedSessionId && typeof hostState.focusedSessionId.get === 'function'
+          ? sanitizeField(sdk.useValue(hostState.focusedSessionId), MAX_SESSION_ID_LEN)
+          : ''
+        const focusedStored = hostState && hostState.focusedStoredSessionId && typeof hostState.focusedStoredSessionId.get === 'function'
+          ? sanitizeField(sdk.useValue(hostState.focusedStoredSessionId), MAX_SESSION_ID_LEN)
+          : ''
+        const hasFocusedOwnerAtom = Boolean(
+          hostState && hostState.focusedSessionOwner && typeof hostState.focusedSessionOwner.get === 'function'
+        )
+        const focusedOwner = hasFocusedOwnerAtom ? sdk.useValue(hostState.focusedSessionOwner) : undefined
+        const activeProfile = hostState && hostState.profile && typeof hostState.profile.get === 'function'
+          ? normalizeProfile(sdk.useValue(hostState.profile))
+          : ''
+        const activeConnectionId = hostState && hostState.connectionId && typeof hostState.connectionId.get === 'function'
+          ? sanitizeField(sdk.useValue(hostState.connectionId), 128)
+          : ''
+
+        const runtimeId = sanitizeField(session.sessionId, MAX_SESSION_ID_LEN)
+        const storedId = sanitizeField(session.storedSessionId, MAX_SESSION_ID_LEN)
+        if (!runtimeId) return null
+
+        const resolved = resolveOwnerForComposer(
+          runtimeId,
+          storedId,
+          focusedRuntime,
+          focusedStored,
+          hasFocusedOwnerAtom,
+          focusedOwner,
+          activeProfile,
+          activeConnectionId
+        )
+        if (!resolved) return null
+
+        let matchedOffer = null
+        for (const candidate of resolved.candidates) {
+          const key = makeOfferKey(resolved.connectionId, resolved.profile, candidate)
+          if (Object.hasOwn(offers, key)) {
+            matchedOffer = offers[key]
+            break
+          }
+        }
+        if (!matchedOffer) return null
+        if (retiredOffers.has(matchedOffer.offerId) || Date.now() >= matchedOffer.expiresAtMs) {
+          Promise.resolve().then(() => {
+            if (!disposed) {
+              removeOfferByKey(matchedOffer.offerKey, matchedOffer.offerId)
+            }
+          })
+          return null
+        }
+
+        const isActiveGw = matchesActiveGateway(matchedOffer.ownerProfile, matchedOffer.ownerConnectionId)
+        const canApply = isActiveGw
+          ? Boolean(sdk.host && typeof sdk.host.request === 'function')
+          : Boolean(sdk.host && typeof sdk.host.profileRoutes === 'function' && typeof sdk.host.requestProfile === 'function')
+
+        return jsx(SwitchyardModelRouteRow, {
+          offer: matchedOffer,
+          applyState: Object.hasOwn(applyStates, matchedOffer.offerId) ? applyStates[matchedOffer.offerId] : null,
+          canApply,
+          onApply: canApply ? () => applyOffer(matchedOffer, runtimeId, storedId) : null,
+          onDismiss: () => dismissOffer(matchedOffer, runtimeId, storedId)
+        })
+      }
+
       ctx.register({
         id: COMPOSER_NOTICE_ID,
         area: composerTop,
         render: () => jsx(SwitchyardComposerNotice, {})
       })
+      ctx.register({
+        id: MODEL_ROUTE_CONTRIB_ID,
+        area: composerTop,
+        render: () => jsx(SwitchyardModelRouteBanner, {})
+      })
     }
 
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
+        disposed = true
         removeStyle()
         while (disposers.length > 0) {
           const off = disposers.pop()
