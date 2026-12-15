@@ -458,6 +458,7 @@ PER_CALL_SETTINGS = (
     "browser_plan_cache",
     "jev_model",
     "jev_provider",
+    "predictive_field_projection_doc_chrome",
     "retrieved_screen_enabled",
 )
 
@@ -476,7 +477,8 @@ def _settings_activation_info(*, plugin_loaded: bool) -> dict[str, Any]:
         "This status checks the current process only and does not inspect already-running "
         "gateways or open chats. Per-call settings ("
         + ", ".join(PER_CALL_SETTINGS)
-        + ") apply on the next call; registration settings (hooks, middleware, adaptive effort, "
+        + ") apply on the next call. Doc-chrome changes require an already-registered projector. "
+        "Registration settings (hooks, middleware, adaptive effort, "
         "and load-time defaults) apply at plugin load — "
         + gateway_action
         + "; fresh-session changes (computer_use_enabled, system-prompt sections, "

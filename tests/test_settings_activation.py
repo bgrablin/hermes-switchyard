@@ -154,6 +154,7 @@ class StatusAndReloadCliTests(unittest.TestCase):
                 self.assertIs(info["other_processes_inspected"], False)
                 self.assertIs(info["gateway_plugin_reload_supported"], reload_supported)
                 self.assertEqual(info["per_call_settings"], list(plugin.PER_CALL_SETTINGS))
+                self.assertIn("predictive_field_projection_doc_chrome", info["per_call_settings"])
                 self.assertEqual(
                     info["gateway_reload_command"],
                     "hermes switchyard reload" if reload_supported else None,
@@ -167,6 +168,7 @@ class StatusAndReloadCliTests(unittest.TestCase):
                 self.assertEqual(out_txt, out_check_txt)
                 self.assertEqual(out_txt.split()[2], "exposure_unverified")
                 self.assertIn("Saved vs. active:", out_txt)
+                self.assertIn("predictive_field_projection_doc_chrome", out_txt)
                 self.assertNotIn("canary-secret-token", out_json + out_txt)
 
     def test_reload_outcomes_sanitization_and_exit_codes(self):
@@ -363,6 +365,8 @@ assert list(manager._middleware.get("llm_request", [])) == []
 assert "pre_tool_call" not in loaded_before.hooks_registered
 assert "transform_llm_output" not in loaded_before.hooks_registered
 assert [int(x) for x in sibling_loads.read_text(encoding="utf-8").splitlines()] == [os.getpid()]
+runtime_status = loaded_before.module.hermes_switchyard._runtime_status_value
+assert runtime_status("predictive_field_projection")["extended_doc_chrome"] is False
 
 catalog_before = sorted(
     d["function"]["name"]
@@ -394,13 +398,16 @@ save_plugin_settings(
     {
         "adaptive_reasoning_effort": True,
         "retrieved_screen_enabled": True,
+        "predictive_field_projection_doc_chrome": True,
         "computer_use_enabled": True,
     },
 )
 cfg_after_save = cfg_path.read_text(encoding="utf-8")
 assert cfg_after_save != cfg_before
 
-# 2a. Per-call setting (retrieved_screen_enabled) takes effect immediately on the next call!
+# 2a. Per-call settings take effect before reloading the manager.
+assert manager._plugins["hermes-switchyard"] is loaded_before
+assert runtime_status("predictive_field_projection")["extended_doc_chrome"] is True
 rerank_after_save = json.loads(rerank_entry.handler(rerank_args))
 assert rerank_after_save["retrieved_screen"]["mode"] == "enforce", rerank_after_save
 assert rerank_after_save["retrieved_screen"]["withheld"] == 1

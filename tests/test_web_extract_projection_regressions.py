@@ -966,7 +966,7 @@ class ExtendedDocChromeProjectionTests(unittest.TestCase):
             **SCOPE,
         )
 
-    def test_extended_doc_chrome_is_opt_in_default_off_and_projects_missed_clutter_when_enabled(self) -> None:
+    def test_extended_doc_chrome_live_toggle_changes_next_eligible_result(self) -> None:
         # 1. Fixture with ONLY extended doc chrome missed by #318 (zero #318 header/footer chrome).
         content, anchors = _extended_only_cluttered_doc(
             section_count=520,
@@ -989,27 +989,26 @@ class ExtendedDocChromeProjectionTests(unittest.TestCase):
         wrapped = f'<untrusted_tool_result source="web_extract">\n{inner_json}\n</untrusted_tool_result>'
         self.assertGreaterEqual(len(wrapped.encode("utf-8")), 50_000)
 
-        # Default projector (extended_doc_chrome=False) preserves exact #318 behavior: unchanged, policy_retain, no archive.
-        default_dir = self.tmp / "default-off"
-        default_dir.mkdir()
-        default_projector = self._make_projector(extended_doc_chrome=False, data_dir=default_dir)
-        self.assertIs(default_projector.status()["extended_doc_chrome"], False)
+        doc_chrome_enabled = False
+        projector = pp.PredictiveProjector(
+            lambda: self.client,
+            extended_doc_chrome=lambda: doc_chrome_enabled,
+            service=self.service,
+            data_dir=lambda: self.tmp,
+        )
+        self.assertIs(projector.status()["extended_doc_chrome"], False)
         self.assertEqual(pp._strip_page_chrome(content), content)
-        self.assertIsNone(self._run_tool(default_projector, wrapped, call_id="c-def"))
-        self.assertFalse((default_dir / pp.ARTIFACT_DIR).exists())
+        self.assertIsNone(self._run_tool(projector, wrapped, call_id="c-def"))
+        self.assertFalse((self.tmp / pp.ARTIFACT_DIR).exists())
         self.assertEqual(
-            [rec["outcome"] for rec in pp.read_projection_history(data_dir=default_dir)],
+            [rec["outcome"] for rec in pp.read_projection_history(data_dir=self.tmp)],
             ["policy_retain"],
         )
 
-        # Opt-in projector (extended_doc_chrome=True) trims the missed chrome, clears MIN_SAVED_BYTES,
-        # preserves 100% main-text recall, archives full original at 0600, supports repeat_bypass, and sends 0 B tool data.
-        optin_dir = self.tmp / "opt-in"
-        optin_dir.mkdir()
-        optin_projector = self._make_projector(extended_doc_chrome=True, data_dir=optin_dir)
-        self.assertIs(optin_projector.status()["extended_doc_chrome"], True)
+        doc_chrome_enabled = True
+        self.assertIs(projector.status()["extended_doc_chrome"], True)
         args = {"urls": ["https://docs.example.com/sdk"], "secret_arg": "never-egress-ext"}
-        projected = self._run_tool(optin_projector, wrapped, args=args, call_id="c-optin")
+        projected = self._run_tool(projector, wrapped, args=args, call_id="c-optin")
         self.assertIsNotNone(projected)
         assert projected is not None
 
@@ -1059,10 +1058,13 @@ class ExtendedDocChromeProjectionTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(archive.parent.stat().st_mode), 0o700)
 
         # Exact repeat call bypasses projection and returns full original
-        self.assertIsNone(self._run_tool(optin_projector, wrapped, args=args, call_id="c-optin-repeat"))
+        self.assertIsNone(self._run_tool(projector, wrapped, args=args, call_id="c-optin-repeat"))
+        doc_chrome_enabled = False
+        fresh_args = {**args, "urls": ["https://docs.example.com/sdk/overview"]}
+        self.assertIsNone(self._run_tool(projector, wrapped, args=fresh_args, call_id="c-disabled"))
         self.assertEqual(
-            [rec["outcome"] for rec in pp.read_projection_history(data_dir=optin_dir)],
-            ["projected", "repeat_bypass"],
+            [rec["outcome"] for rec in pp.read_projection_history(data_dir=self.tmp)],
+            ["policy_retain", "projected", "repeat_bypass", "policy_retain"],
         )
 
         # Zero tool-arg / tool-result egress to decision client
