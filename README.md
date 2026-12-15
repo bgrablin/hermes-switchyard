@@ -6,9 +6,9 @@ Version: 0.7.0
 
 During a conversation, an AI agent faces small logistical choices: *Which installed skill fits this task? Does "thanks!" really need maximum thinking effort? Which link on this public documentation page should I click next?* Asking a large frontier model to stop and deliberate over every small routing step wastes tokens and time. Switchyard hands those bounded questions to **Jev** — a fast decision model that answers in a few hundred milliseconds — then checks the answer against local rules before acting.
 
-![Hermes Desktop composer with Switchyard's opt-in inline activity notice banner displayed above the input bar, showing the Switchyard rail icon, "Preloaded database-migrations", "792 ms", a "/switchyard wow" hint, and a dismiss button](docs/assets/switchyard-inline-notice.png)
+![Switchyard shows a dismissible skill preload notice above the Hermes message box.](docs/assets/switchyard-inline-notice.png)
 
-*See Switchyard at work in Hermes Desktop with opt-in inline notices enabled (`activity_notice_enabled: true`, `activity_notice_style: inline`): a quiet, dismissible banner appears above the composer whenever Switchyard takes verified local action — like this single example skill preload (shown for illustration, not typical latency) — with `/switchyard wow` ready whenever you want the full local receipt report.*
+*Switchyard preloaded the `database-migrations` skill in 792 ms on this turn. For inline notices in Hermes Desktop or Web, set `activity_notice_enabled: true` and `activity_notice_style: inline`. Run `/switchyard wow` for a local summary.*
 
 ## New to Hermes? Start here
 
