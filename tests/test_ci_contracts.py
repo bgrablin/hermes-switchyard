@@ -785,6 +785,53 @@ class CiContractTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "trusted live-contract source validated\n")
         self.assertNotIn(source_sha, output.getvalue())
 
+    def test_pr_changelog_workflow_stays_read_only_safe_and_handles_pr_edits(self):
+        """PR changelog check runs cheaply on PR edits without secrets or PR-field interpolation."""
+        from ruamel.yaml import YAML
+
+        workflow_path = (
+            Path(__file__).resolve().parents[1] / ".github" / "workflows" / "pr-changelog.yml"
+        )
+        raw = workflow_path.read_text(encoding="utf-8")
+        workflow = YAML(typ="safe", pure=True).load(raw)
+
+        self.assertEqual(set(workflow["on"]), {"pull_request"})
+        self.assertNotIn("pull_request_target", workflow["on"])
+        pr_types = set(workflow["on"]["pull_request"]["types"])
+        self.assertEqual(pr_types, {"opened", "reopened", "synchronize", "edited"})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertIs(workflow["concurrency"]["cancel-in-progress"], True)
+
+        self.assertEqual(set(workflow["jobs"]), {"changelog"})
+        job = workflow["jobs"]["changelog"]
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertFalse(job.get("continue-on-error"))
+
+        steps = job["steps"]
+        checkout_steps = [
+            step
+            for step in steps
+            if isinstance(step, dict)
+            and isinstance(step.get("uses"), str)
+            and step["uses"].startswith("actions/checkout@")
+        ]
+        self.assertEqual(len(checkout_steps), 1)
+        checkout_with = checkout_steps[0].get("with", {})
+        self.assertEqual(checkout_with.get("fetch-depth"), 3)
+        self.assertIs(checkout_with.get("persist-credentials"), False)
+
+        commands = "\n".join(step.get("run", "") for step in steps if isinstance(step, dict))
+        self.assertIn("scripts/ci/check_pr_changelog.py", commands)
+        self.assertIn('"$GITHUB_WORKSPACE"', commands)
+        self.assertIn('"$GITHUB_EVENT_PATH"', commands)
+        self.assertIn('"$GITHUB_SHA"', commands)
+
+        # Never expose secrets or interpolate PR-controlled event fields in workflow shell.
+        self.assertNotIn("secrets.", raw)
+        self.assertNotIn("github.event.pull_request", raw)
+        self.assertNotIn("github.head_ref", raw)
+        self.assertNotIn("github.base_ref", raw)
+
     def test_live_receipt_requires_numeric_provider_usage(self):
         receipt = _usage_receipt({"cost": 0.01, "total_tokens": 12, "ignored": "not emitted"})
         self.assertEqual(receipt, {"cost": 0.01, "total_tokens": 12})

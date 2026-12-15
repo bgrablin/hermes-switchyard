@@ -42,7 +42,7 @@ A workflow artifact is not a public release. Inspect the downloaded ZIP, its out
 
 ## Changelog and scorecard policy
 
-At tag time, fold every shipped bullet from `## Unreleased` into the matching `## <version>` section. Keep `## Unreleased` empty of shipped work. Check each moved bullet against the introducing commit and the tags that contain it. Do not tag while shipped bullets remain under `## Unreleased`.
+Every pull request that changes user-visible behavior adds or updates a brief user-oriented bullet under `## Unreleased` in `CHANGELOG.md` in the same PR (or, for genuine internal-only changes touching shipped surfaces, states an explicit one-line `Changelog: internal-only — <reason>` rationale in the PR description). At tag time, fold every shipped bullet from `## Unreleased` into the matching `## <version>` section. Keep `## Unreleased` empty of shipped work; release-preparation folds into a new version heading matching `plugin.yaml` do not need filler bullets under `## Unreleased`. Check each moved bullet against the introducing commit and the tags that contain it. Do not tag while shipped bullets remain under `## Unreleased`.
 
 Re-measure the feature scorecard for each minor-version release candidate (`0.x.0`) before its tag. The release owner runs the collection or records a named benchmark operator in the release evidence. Patch releases do not trigger a new collection unless the feature or benchmark harness changes. When a release is not re-measured, `README.md` and `docs/BENCHMARKS.md` must name the last-collected release, list the exact measured commits, and state that the scorecard was not re-collected for the intervening releases.
 

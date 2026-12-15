@@ -1,0 +1,35 @@
+name: PR changelog check
+
+# Cheap read-only pull_request gate that also re-runs on PR description edits
+# without re-triggering the full native compatibility matrix.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-changelog-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changelog:
+    name: PR changelog
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out PR test merge commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Verify PR changelog evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_pr_changelog.py \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --event-path "$GITHUB_EVENT_PATH" \
+            --expected-sha "$GITHUB_SHA"

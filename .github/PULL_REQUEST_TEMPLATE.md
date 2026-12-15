@@ -2,6 +2,14 @@
 
 <!-- Describe the behavior changed and why. -->
 
+## Changelog
+
+- [ ] Added/updated a brief user-oriented bullet under `CHANGELOG.md` `## Unreleased` (for any user-visible change, even if only docs or scripts changed), folded `## Unreleased` for a release, or confirmed this PR is internal-only.
+
+<!-- If touching shipped files with no user-visible change, add one visible standalone line below (no placeholders):
+Changelog: internal-only — <specific reason user behavior is unchanged>
+-->
+
 ## Checks run
 
 - [ ] `"$HERMES_PYTHON" scripts/dev_check.py --json` (offline compile, portability, pinned Ruff, native `validate` / `doctor --ci` / schema & handler checks, parallel unit suite, and `evaluation/evaluate.py --validate`)

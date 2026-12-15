@@ -19,6 +19,7 @@ The parallel runner runs the installed synthetic effort replay once before start
 Every compatibility run also checks out current Hermes `main` on Ubuntu, records its SHA in the job summary, and runs the approval-review and OpenRouter model-alias suites against that checkout. A failing approval test fails the workflow.
 
 - **Lint** runs in every compatibility cell with the pinned runner and config: `uvx --from ruff==0.11.13 ruff check .` reads `ruff.toml`. Both files carry the same version, and `tests/test_ci_contracts.py` fails when the two drift.
+- **PR changelog check** (`.github/workflows/pr-changelog.yml`) is a standalone read-only `pull_request` workflow (`opened`, `reopened`, `synchronize`, `edited`) using `contents: read`, `fetch-depth: 3`, `persist-credentials: false`, and stdlib-only `scripts/ci/check_pr_changelog.py` with no secrets, network calls, or shell interpolation of PR-controlled fields. It diffs the PR test merge commit against its first parent (verifying commit identity against `GITHUB_EVENT_PATH`, including GitHub native stacked-PR merge parents) so fork PRs, stacked PRs, and PR description edits are checked without re-running the native compatibility matrix; adding it does not change repository branch protection or claim a new GitHub-required check.
 
 Superseded runs for the same pull request or branch are cancelled. Maintainers can still use `workflow_dispatch` for an explicit full-matrix rerun on any branch.
 
