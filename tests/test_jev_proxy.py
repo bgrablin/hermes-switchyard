@@ -11,7 +11,7 @@ import base64
 import contextlib
 import logging
 import os
-import select
+import selectors
 import shutil
 import socket
 import sys
@@ -167,8 +167,12 @@ class _Server(threading.Thread):
         raise NotImplementedError
 
     def stop(self) -> None:
+        # close() alone can leave a Linux accept() blocked in the listener thread.
+        with contextlib.suppress(OSError):
+            self.listener.shutdown(socket.SHUT_RDWR)
         with contextlib.suppress(OSError):
             self.listener.close()
+        self.join(1)
         for connection in self._connections:
             with contextlib.suppress(OSError):
                 connection.close()
@@ -237,6 +241,7 @@ class _Proxy(_Server):
         self.require_auth = require_auth
         self.connects: list[list[str]] = []
         self.captured = b""
+        self.plain_http_drained = threading.Event()
         # Set once a tunnel has been shut down and closed on both sides.
         self.relays_closed = threading.Event()
         super().__init__()
@@ -245,8 +250,23 @@ class _Proxy(_Server):
         if self.tls is not None:
             connection = self.tls.wrap_socket(connection, server_side=True)
         if self.mode == "plain_http_only":
-            connection.recv(1)
+            connection.settimeout(5)
+            # Capture both bytes used by the assertion before the HTTP reply
+            # lets a TLS client reset the connection and discard unread bytes.
+            prefix = bytearray()
+            while len(prefix) < 2:
+                chunk = connection.recv(2 - len(prefix))
+                if not chunk:
+                    return
+                prefix.extend(chunk)
+            self.captured += prefix
             connection.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            # Drain until the client closes. Closing with unread ClientHello bytes
+            # can reset TCP before the client sees the HTTP response.
+            with contextlib.suppress(ConnectionResetError):
+                while data := connection.recv(4096):
+                    self.captured += data
+            self.plain_http_drained.set()
             return
         head = _read_head(connection)
         if head is None:
@@ -281,6 +301,21 @@ class _Proxy(_Server):
             connection.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
             self._relay(connection, upstream)
 
+    @staticmethod
+    def _ready(readable, writable, timeout):
+        # A busy test process can have socket numbers beyond select()'s FD_SETSIZE.
+        with selectors.DefaultSelector() as selector:
+            interests = dict.fromkeys(readable, selectors.EVENT_READ)
+            for end in writable:
+                interests[end] = interests.get(end, 0) | selectors.EVENT_WRITE
+            for end, events in interests.items():
+                selector.register(end, events)
+            ready = selector.select(timeout)
+            return (
+                [key.fileobj for key, mask in ready if mask & selectors.EVENT_READ],
+                [key.fileobj for key, mask in ready if mask & selectors.EVENT_WRITE],
+            )
+
     def _relay(self, client_side: Any, upstream: socket.socket) -> None:
         """Copy bytes both ways from one thread, then tear both ends down in order.
 
@@ -300,7 +335,7 @@ class _Proxy(_Server):
                 readable = [end for end in sockets if len(outbox[upstream if end is client_side else client_side]) < 65536]
                 writable = [end for end in sockets if outbox[end]]
                 buffered = [end for end in readable if getattr(end, "pending", lambda: 0)()]
-                ready_read, ready_write, _ = select.select(readable, writable, [], 0 if buffered else 0.5)
+                ready_read, ready_write = self._ready(readable, writable, 0 if buffered else 0.5)
                 for end in dict.fromkeys(buffered + ready_read):
                     try:
                         data = end.recv(16384)
@@ -322,7 +357,7 @@ class _Proxy(_Server):
                     # Flush what was read before the other side ended, then stop.
                     for end in sockets:
                         while outbox[end]:
-                            _, ready_write, _ = select.select([], [end], [], 1.0)
+                            _, ready_write = self._ready([], [end], 1.0)
                             if not ready_write:
                                 break
                             try:
@@ -749,6 +784,11 @@ class ProxiedDecisionTests(_ProxyTestCase):
         client = DecisionClient(api_key=_API_KEY, proxy=self.settings(proxy, scheme="https"), timeout=2)
         error = self.failure_of(client)
         self.assertEqual(module.hosted_error_detail(error), "proxy_tls_failed")
+        self.assertTrue(proxy.plain_http_drained.wait(5), "plain HTTP proxy did not finish reading")
+        self.assertTrue(proxy.captured.startswith(b"\x16\x03"), "proxy did not receive a TLS handshake")
+        self.assertFalse(b"CONNECT " in proxy.captured, "proxy received a plaintext CONNECT")
+        self.assertEqual(self.dials, [("127.0.0.1", proxy.port)])
+        self.assertEqual(proxy.accepted, 1)
         self.assertEqual(target.accepted, 0)
 
     def test_untrusted_or_misnamed_target_certificates_are_rejected_through_either_proxy_kind(self):
@@ -902,6 +942,45 @@ class ProxyPoolIsolationTests(_ProxyTestCase):
 
 class ProxyDoubleRelayTests(_ProxyTestCase):
     """The relay double itself: it must propagate end of stream and never deadlock."""
+
+    def test_stop_releases_a_waiting_listener(self):
+        proxy = self.proxy(target=None)
+        proxy.stop()
+        self.assertFalse(proxy.is_alive())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux select descriptor limit")
+    def test_relay_flushes_to_a_socket_above_the_select_limit(self):
+        import fcntl
+        import resource
+
+        limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if limit != resource.RLIM_INFINITY and limit <= 1024:
+            self.skipTest("process descriptor limit is too low to exercise this case")
+        proxy = self.proxy(target=None)
+        sender, client = socket.socketpair()
+        upstream, reader = socket.socketpair()
+        for end in (sender, client, upstream, reader):
+            self.addCleanup(end.close)
+        high = self.enterContext(socket.socket(fileno=fcntl.fcntl(upstream, fcntl.F_DUPFD_CLOEXEC, 1024)))
+        upstream.close()
+        # Both ends are readable. EOF on the upstream side forces a final write.
+        sender.sendall(b"last")
+        reader.shutdown(socket.SHUT_WR)
+        reader.settimeout(2)
+        proxy._relay(client, high)
+        self.assertEqual(proxy.faults, [])
+        self.assertEqual(reader.recv(8), b"last")
+        self.assertEqual(reader.recv(8), b"")
+
+    def test_rejection_waits_for_a_fragmented_tls_prefix_before_reset(self):
+        proxy = self.proxy(target=None, mode="plain_http_only")
+        conn = mock.Mock()
+        conn.recv.side_effect = [b"\x16", b"\x03", ConnectionResetError()]
+        before_reply = []
+        conn.sendall.side_effect = lambda _: before_reply.append(proxy.captured)
+        proxy.handle(conn)
+        self.assertEqual(before_reply, [b"\x16\x03"])
+        self.assertTrue(proxy.plain_http_drained.is_set())
 
     def relay_pair(self):
         client_user, client_proxy = socket.socketpair()
