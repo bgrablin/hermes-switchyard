@@ -382,6 +382,19 @@ def _records(data: Any, version: str) -> tuple[str | tuple[str, str] | None, lis
     return container, records
 
 
+def _has_error_envelope(data: Any) -> bool:
+    return isinstance(data, dict) and bool(
+        data.get("error")
+        or data.get("errors")
+        or data.get("error_message")
+        or data.get("ok") is False
+        or data.get("success") is False
+        or data.get("isError") is True
+        or (isinstance(data.get("status"), str) and data["status"].lower() not in _OK_STATUSES)
+        or ANNOTATION in data
+    )
+
+
 def detect_outcome(data: Any) -> str:
     if not isinstance(data, dict):
         return "complete"
@@ -624,7 +637,11 @@ def _strip_page_chrome(
     strip_images: bool = False,
 ) -> str:
     """Strip explicit header/footer web-page chrome in O(n) while keeping article body and code fences verbatim."""
-    lines = text.splitlines()
+    if not text:
+        return ""
+    had_trailing_nl = text.endswith("\n")
+    body_text = text[:-1] if had_trailing_nl else text
+    lines = body_text.split("\n")
     if not lines:
         return ""
     fenced = [False] * len(lines)
@@ -724,7 +741,7 @@ def _strip_page_chrome(
             _flush_nav()
             blank_run += 1
             if blank_run <= 1 and out:
-                out.append("")
+                out.append(raw_line)
             continue
         if _is_chrome_boilerplate_line(
             stripped, strip_images=strip_images, include_header_controls=True
@@ -751,7 +768,7 @@ def _strip_page_chrome(
         if not stripped:
             blank_run += 1
             if blank_run <= 1 and out:
-                out.append("")
+                out.append(raw_line)
             continue
         if _is_inline_spa_error_widget(stripped):
             continue
@@ -762,10 +779,20 @@ def _strip_page_chrome(
     # re-attach any trailing Hermes truncation notice verbatim.
     while out and not out[-1].strip():
         out.pop()
-    if out and preserved_tail_start < len(lines):
-        out.append("")
+    if not out:
+        return ""
+    if preserved_tail_start < len(lines):
+        if footer_start < preserved_tail_start:
+            sep_line = lines[preserved_tail_start - 1]
+            local_blank = "\r" if out[-1].endswith("\r") else ""
+            out.append(sep_line if not sep_line.strip() else local_blank)
         out.extend(lines[preserved_tail_start:])
-    return "\n".join(out)
+    if out == lines:
+        return text
+    if not had_trailing_nl and out[-1].endswith("\r") and not lines[-1].endswith("\r"):
+        out[-1] = out[-1][:-1]
+    joined = "\n".join(out)
+    return f"{joined}\n" if had_trailing_nl else joined
 
 
 def _project_records(
@@ -1300,21 +1327,21 @@ class PredictiveProjector:
                 raw_bytes=size, session_id=session_id, turn_id=turn_id,
             )
             return None
-        if isinstance(data, dict) and (
-            data.get("error")
-            or data.get("errors")
-            or data.get("error_message")
-            or data.get("ok") is False
-            or data.get("success") is False
-            or data.get("isError") is True
-            or (isinstance(data.get("status"), str) and data["status"].lower() not in _OK_STATUSES)
-            or ANNOTATION in data
-        ):
+        if _has_error_envelope(data):
             return None
         outcome = detect_outcome(data)
         if outcome == "warning":
             return None
         match = _records(data, version)
+        if match is not None and isinstance(match[0], tuple):
+            inner = data.get(match[0][0])
+            if _has_error_envelope(inner):
+                return None
+            inner_outcome = detect_outcome(inner)
+            if inner_outcome == "warning":
+                return None
+            if inner_outcome == "partial" and outcome == "complete":
+                outcome = "partial"
         omitted = sorted(set(policy) & set(SCHEMAS[version][2]))
         if match is not None and match[0] is None:
             omitted = [gid for gid in omitted if gid in _ROOT_ARRAY_GROUPS]
