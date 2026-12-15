@@ -172,12 +172,120 @@ def _encode(record: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _is_safe_regular_file(info: os.stat_result) -> bool:
+    """Return True only for a regular single-link file that is not a Windows reparse point."""
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and not (getattr(info, "st_file_attributes", 0) & receipt_state._WINDOWS_REPARSE_POINT)
+    )
+
+
+def _is_safe_dir_stat(info: os.stat_result) -> bool:
+    return stat.S_ISDIR(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & receipt_state._WINDOWS_REPARSE_POINT
+    )
+
+
+def _directory_stop_roots(path: Path) -> set[Path]:
+    stop_roots: set[Path] = {Path(path.anchor)} if path.anchor else set()
+    home_dir = receipt_state._hermes_home()
+    if home_dir is not None:
+        stop_roots.add(home_dir)
+        try:
+            stop_roots.add(home_dir.resolve())
+        except OSError:
+            pass
+    try:
+        tmp_root = Path(tempfile.gettempdir())
+        stop_roots.add(tmp_root)
+        stop_roots.add(tmp_root.resolve())
+    except OSError:
+        pass
+    try:
+        user_home = Path.home()
+        stop_roots.add(user_home)
+        stop_roots.add(user_home.resolve())
+    except (OSError, RuntimeError):
+        pass
+    return stop_roots
+
+
+def _is_safe_directory(path: Path) -> bool:
+    """Return True only when *path* and checked ancestors are real non-reparse directories."""
+    stop_roots = _directory_stop_roots(path)
+    check = path
+    while True:
+        try:
+            info = check.lstat()
+        except OSError:
+            return False
+        if not _is_safe_dir_stat(info):
+            return False
+        if check in stop_roots or check == check.parent:
+            return True
+        check = check.parent
+        if check in stop_roots:
+            return True
+
+
+def _is_safe_parent_dir_for_write(path: Path) -> bool:
+    """Return True when every existing ancestor of *path* is a safe real directory.
+
+    Missing leaf components are allowed because the write path creates them via
+    ``receipt_state._ensure_private_dir`` and then re-verifies with
+    ``_is_safe_directory``. Any existing symlink, Windows reparse point, or
+    non-directory component fails closed before directory creation or locking.
+    """
+    stop_roots = _directory_stop_roots(path)
+    check = path
+    saw_existing = False
+    while True:
+        try:
+            info = check.lstat()
+        except FileNotFoundError:
+            if saw_existing:
+                return False
+        except OSError:
+            return False
+        else:
+            saw_existing = True
+            if not _is_safe_dir_stat(info):
+                return False
+        if check in stop_roots or check == check.parent:
+            return True
+        check = check.parent
+        if check in stop_roots:
+            return True
+
+
 def history_path(data_dir: Path | str | None = None) -> Path | None:
     """Return the profile-owned history path, never the installed source tree."""
     if data_dir is not None:
-        return Path(data_dir) / HISTORY_FILE_NAME
+        try:
+            return Path(data_dir).expanduser() / HISTORY_FILE_NAME
+        except (OSError, RuntimeError):
+            return None
     resolved = receipt_state._plugin_data_dir()
-    return resolved / HISTORY_FILE_NAME if resolved is not None else None
+    if resolved is None:
+        return None
+    try:
+        return resolved.expanduser() / HISTORY_FILE_NAME
+    except (OSError, RuntimeError):
+        return None
+
+
+def _existing_history_path(data_dir: Path | str | None = None) -> Path | None:
+    """Return a history path for read/update without creating missing directories."""
+    if data_dir is not None:
+        return history_path(data_dir)
+    home = receipt_state._hermes_home()
+    if home is not None:
+        candidate = home / "plugin-data" / receipt_state.PLUGIN_NAME
+        if not _is_safe_directory(candidate):
+            return None
+        return candidate / HISTORY_FILE_NAME
+    return history_path(None)
 
 
 class _HistoryLock:
@@ -190,9 +298,41 @@ class _HistoryLock:
 
     def __enter__(self) -> bool:
         try:
-            receipt_state._ensure_private_dir(self._path.parent)
-            self._fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
+            if not _is_safe_parent_dir_for_write(self._path.parent):
+                return False
+            directory = receipt_state._ensure_private_dir(self._path.parent)
+            if not _is_safe_directory(directory):
+                return False
+            try:
+                existing = self._path.lstat()
+            except FileNotFoundError:
+                existing = None
+            if existing is not None and not _is_safe_regular_file(existing):
+                return False
+            flags = (
+                os.O_RDWR
+                | os.O_CREAT
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            self._fd = os.open(self._path, flags, 0o600)
+            opened = os.fstat(self._fd)
+            current = self._path.lstat()
+            if (
+                not _is_safe_regular_file(opened)
+                or not _is_safe_regular_file(current)
+                or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                os.close(self._fd)
+                self._fd = None
+                return False
         except OSError:
+            if self._fd is not None:
+                try:
+                    os.close(self._fd)
+                except OSError:
+                    pass
             self._fd = None
             return False
         deadline = time.monotonic() + self._timeout
@@ -234,16 +374,64 @@ class _HistoryLock:
             self._fd = None
 
 
+def _open_safe_regular_read(path: Path) -> tuple[int, os.stat_result] | None:
+    """Open *path* read-only without following symlinks, hardlinks, or reparse points."""
+    if not _is_safe_directory(path.parent):
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd: int | None = None
+    try:
+        before = path.lstat()
+        if not _is_safe_regular_file(before):
+            return None
+        fd = os.open(path, flags)
+        opened = os.fstat(fd)
+        after = path.lstat()
+        if (
+            not _is_safe_regular_file(opened)
+            or not _is_safe_regular_file(after)
+            or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+            or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            os.close(fd)
+            fd = None
+            return None
+        return fd, opened
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+
+
 def _read_lines(path: Path, max_bytes: int) -> list[str]:
     """Read at most the last ``max_bytes`` of complete lines from ``path``."""
+    opened_pair = _open_safe_regular_read(path)
+    if opened_pair is None:
+        return []
+    fd, _info = opened_pair
     try:
-        with open(path, "rb") as handle:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
             start = max(0, size - max_bytes)
             handle.seek(start)
             data = handle.read(max_bytes)
     except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         return []
     if start > 0:
         # Drop the leading partial line created by the tail read.
@@ -285,8 +473,18 @@ def _write_lines(path: Path, lines: list[str]) -> bool:
     temporary: Path | None = None
     descriptor: int | None = None
     try:
-        receipt_state._ensure_private_dir(path.parent)
-        descriptor, raw_path = tempfile.mkstemp(prefix=".receipt-history-", suffix=".tmp", dir=path.parent)
+        if not _is_safe_parent_dir_for_write(path.parent):
+            return False
+        directory = receipt_state._ensure_private_dir(path.parent)
+        if not _is_safe_directory(directory):
+            return False
+        try:
+            existing = path.lstat()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not _is_safe_regular_file(existing):
+            return False
+        descriptor, raw_path = tempfile.mkstemp(prefix=".receipt-history-", suffix=".tmp", dir=directory)
         temporary = Path(raw_path)
         receipt_state._apply_private_permissions(temporary)
         with os.fdopen(descriptor, "w", encoding="ascii", newline="\n") as handle:
@@ -296,6 +494,14 @@ def _write_lines(path: Path, lines: list[str]) -> bool:
                 handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+        if not _is_safe_directory(directory):
+            return False
+        try:
+            target = path.lstat()
+        except FileNotFoundError:
+            target = None
+        if target is not None and not _is_safe_regular_file(target):
+            return False
         os.replace(temporary, path)
         temporary = None
         return True
@@ -320,6 +526,8 @@ def _append_line(path: Path, line: str, before: os.stat_result) -> bool:
     This best-effort diagnostic write does not fsync every turn. A partial
     write is reported as a failure and repaired on the next compaction.
     """
+    if not _is_safe_directory(path.parent) or not _is_safe_regular_file(before):
+        return False
     flags = (
         os.O_WRONLY
         | os.O_APPEND
@@ -334,7 +542,7 @@ def _append_line(path: Path, line: str, before: os.stat_result) -> bool:
     try:
         opened = os.fstat(fd)
         current = path.lstat()
-        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+        if not _is_safe_regular_file(opened) or not _is_safe_regular_file(current):
             return False
         if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
             return False
@@ -353,11 +561,23 @@ def _append_line(path: Path, line: str, before: os.stat_result) -> bool:
 def _ends_with_newline(path: Path, size: int) -> bool:
     if size == 0:
         return True
+    opened_pair = _open_safe_regular_read(path)
+    if opened_pair is None:
+        return False
+    fd, opened = opened_pair
     try:
-        with open(path, "rb") as handle:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            if opened.st_size == 0:
+                return True
             handle.seek(-1, os.SEEK_END)
             return handle.read(1) == b"\n"
     except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         return False
 
 
@@ -384,11 +604,25 @@ def append_receipt_history(
         )
         if record is None:
             return False
+        if data_dir is None:
+            home = receipt_state._hermes_home()
+            if home is not None and not _is_safe_parent_dir_for_write(
+                home / "plugin-data" / receipt_state.PLUGIN_NAME
+            ):
+                return False
         path = history_path(data_dir)
         if path is None:
             return False
         encoded = _encode(record)
         if len(encoded) > MAX_RECORD_BYTES or len(encoded) + 1 > max_bytes:
+            return False
+        if not _is_safe_parent_dir_for_write(path.parent):
+            return False
+        try:
+            precheck = path.lstat()
+        except FileNotFoundError:
+            precheck = None
+        if precheck is not None and not _is_safe_regular_file(precheck):
             return False
         with _HistoryLock(path.with_name(HISTORY_LOCK_NAME)) as locked:
             if not locked:
@@ -397,9 +631,9 @@ def append_receipt_history(
                 before = path.lstat()
             except FileNotFoundError:
                 before = None
-            if before is not None and (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1):
+            if before is not None and not _is_safe_regular_file(before):
                 return False
-            raw_lines = _read_lines(path, max_bytes)
+            raw_lines = _read_lines(path, max_bytes) if before is not None else []
             existing = _parse_records(raw_lines)
             key = (record["session_id"], record["turn_id"])
             duplicate = key[0] is not None and key[1] is not None and any(
@@ -462,8 +696,14 @@ def update_turn_receipt(
         canonical = receipt_state.canonicalize_receipt(receipt)
         if session is None or turn is None or canonical is None:
             return False
-        path = history_path(data_dir)
-        if path is None:
+        path = _existing_history_path(data_dir)
+        if path is None or not _is_safe_directory(path.parent):
+            return False
+        try:
+            precheck = path.lstat()
+        except FileNotFoundError:
+            return False
+        if not _is_safe_regular_file(precheck):
             return False
         with _HistoryLock(path.with_name(HISTORY_LOCK_NAME)) as locked:
             if not locked:
@@ -472,7 +712,7 @@ def update_turn_receipt(
                 before = path.lstat()
             except FileNotFoundError:
                 return False
-            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            if not _is_safe_regular_file(before):
                 return False
             records = _parse_records(_read_lines(path, max_bytes))
             found = False
@@ -510,14 +750,14 @@ def read_history(
     ``last`` keeps the newest N records after filtering. Invalid lines are
     skipped, never repaired or surfaced.
     """
-    path = history_path(data_dir)
-    if path is None:
+    path = _existing_history_path(data_dir)
+    if path is None or not _is_safe_directory(path.parent):
         return []
     try:
         info = path.lstat()
     except OSError:
         return []
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if not _is_safe_regular_file(info):
         return []
     records = _parse_records(_read_lines(path, max_bytes))
     if session_id is not None:
