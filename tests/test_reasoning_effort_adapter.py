@@ -1790,8 +1790,10 @@ class OpenRouterVerbosityAndRouterTests(unittest.TestCase):
 
         try:
             from agent.reasoning_effort import clamp_effort as real_host_clamp
-        except ImportError:
-            self.skipTest("Hermes host agent.reasoning_effort.clamp_effort not importable")
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"agent", "agent.reasoning_effort"}:
+                raise
+            self.skipTest(f"Hermes host agent.reasoning_effort.clamp_effort not importable: {exc}")
 
         catalog = {
             "anthropic/claude-opus-4.6": {

@@ -159,8 +159,10 @@ class HookContextLimitTests(unittest.TestCase):
     def test_real_host_hook_output_spill_import_when_available(self):
         try:
             import agent.hook_output_spill as real_spill
-        except ImportError:
-            self.skipTest("Hermes agent.hook_output_spill not importable")
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"agent", "agent.hook_output_spill"}:
+                raise
+            self.skipTest(f"Hermes agent.hook_output_spill not importable: {exc}")
         self.assertTrue(callable(getattr(real_spill, "get_spill_config", None)))
         limit = hook_context_max_chars()
         self.assertTrue(limit is None or (isinstance(limit, int) and limit > 0))
@@ -290,7 +292,9 @@ class SkillViewDispatchTests(HermesHomeTestCase):
     def _skills_api():
         try:
             from tools import skills_tool
-        except ImportError as exc:
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"tools", "tools.skills_tool"}:
+                raise
             raise unittest.SkipTest(f"Hermes skills API unavailable: {exc}") from exc
         return skills_tool
 

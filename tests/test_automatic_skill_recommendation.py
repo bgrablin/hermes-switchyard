@@ -114,7 +114,9 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
     def _skills_api():
         try:
             from tools import skills_tool
-        except ImportError as exc:
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"tools", "tools.skills_tool"}:
+                raise
             raise unittest.SkipTest(f"Hermes skills API unavailable: {exc}") from exc
         return skills_tool
 
@@ -1148,7 +1150,9 @@ class AutomaticRecommendationTests(HermesHomeTestCase):
     def test_real_hermes_loader_registers_hook_when_available(self):
         try:
             from hermes_cli.plugins import PluginManager
-        except ImportError as exc:
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"hermes_cli", "hermes_cli.plugins"}:
+                raise
             self.skipTest(f"Hermes loader unavailable in standalone test environment: {exc}")
 
         root = Path(__file__).resolve().parent.parent

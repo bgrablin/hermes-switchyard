@@ -213,8 +213,10 @@ class ProviderWireAuditTests(unittest.TestCase):
     def test_codex_capability_respects_installed_host_function_unknown_models(self):
         try:
             from agent.reasoning_effort import codex_supported_efforts
-        except ImportError:
-            self.skipTest("Hermes host capability helper unavailable")
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"agent", "agent.reasoning_effort"}:
+                raise
+            self.skipTest(f"Hermes host capability helper unavailable: {exc}")
         for model in ("gpt-6-luna-900k", "unknown-future-model"):
             allowed = codex_supported_efforts(model)
             for effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):

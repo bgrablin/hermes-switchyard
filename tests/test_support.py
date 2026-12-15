@@ -121,8 +121,10 @@ class SharedAuthIsolationTests(unittest.TestCase):
                     self.assertFalse((shared / "nous_auth.json").exists())
                     try:
                         from hermes_cli.auth import _auth_file_path, _load_auth_store, _read_shared_nous_state
-                    except ImportError:
-                        pass  # Standalone tests still enforce the shared-path isolation contract.
+                    except ModuleNotFoundError as exc:
+                        if exc.name not in {"hermes_cli", "hermes_cli.auth"}:
+                            raise
+                        # Standalone tests still enforce the shared-path isolation contract.
                     else:
                         read_text = Path.read_text
 

@@ -1625,7 +1625,9 @@ class PluginEntryPointTests(unittest.TestCase):
         try:
             import hermes_cli.config  # noqa: F401
             import hermes_cli.secret_prompt  # noqa: F401
-        except ImportError as exc:
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"hermes_cli", "hermes_cli.config", "hermes_cli.secret_prompt"}:
+                raise
             self.skipTest(f"Hermes CLI secret prompt unavailable: {exc}")
         ensure_result = {
             "ok": True,

@@ -268,7 +268,9 @@ class WindowsInstalledArchiveTests(unittest.TestCase):
         self.assertEqual(settings["automatic_skill_routing_mode"], "off")
         try:
             from hermes_cli.plugins_manifest import validate_config_schema
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"hermes_cli", "hermes_cli.plugins_manifest"}:
+                raise
             if os.environ.get("SWITCHYARD_REQUIRE_HERMES") == "1":
                 self.fail("required pinned Hermes config validator is unavailable")
         else:

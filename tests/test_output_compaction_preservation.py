@@ -284,7 +284,9 @@ class NativePreservationTests(unittest.TestCase):
 
         try:
             available = importlib.util.find_spec("hermes_cli.plugins") is not None
-        except ModuleNotFoundError:
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"hermes_cli", "hermes_cli.plugins"}:
+                raise
             available = False
         if not available:
             self.skipTest("Hermes is not installed")

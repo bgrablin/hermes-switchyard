@@ -14,8 +14,10 @@ class AssessSchemaTests(unittest.TestCase):
     def test_hermes_coercion_preserves_state_without_warnings(self):
         try:
             from tools import arg_coercion
-        except ImportError:
-            self.skipTest("Hermes argument coercion is unavailable")
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"tools", "tools.arg_coercion"}:
+                raise
+            self.skipTest(f"Hermes argument coercion is unavailable: {exc}")
 
         with mock.patch.object(arg_coercion.registry, "get_schema", return_value=schemas.ASSESS):
             for state in ("plain text", '{"example": 1}', '["example"]', {"example": 1}, ["example"]):

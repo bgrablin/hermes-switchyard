@@ -68,7 +68,13 @@ class PortabilityTests(unittest.TestCase):
         try:
             from hermes_cli.plugins_cmd import _check_manifest_version, _read_manifest
             from hermes_cli.plugins_manifest import parse_manifest_file
-        except ImportError as exc:
+        except ModuleNotFoundError as exc:
+            if exc.name not in {
+                "hermes_cli",
+                "hermes_cli.plugins_cmd",
+                "hermes_cli.plugins_manifest",
+            }:
+                raise
             self.skipTest(f"Hermes native parser unavailable: {exc}")
 
         raw_manifest = _read_manifest(ROOT)
