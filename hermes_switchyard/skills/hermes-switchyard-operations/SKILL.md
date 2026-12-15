@@ -302,10 +302,12 @@ arguments on every tool call, adds a request for human approval on code-defined
 indicators (its `approve` hook directive means **ask the human**, not permission
 to execute), and can trigger extra, repeated prompts because withheld/uninspectable
 previews apply only to that invocation even if Session or Always is selected.
-`smart_approval_provider` is a separate
-opt-in. It reviews commands for native smart approval only when explicitly selected
-as `auxiliary.approval` provider `switchyard-approvals`. It remains experimental and
-can escalate safe commands.
+`smart_approval_provider` is a separate **experimental** opt-in (default off;
+leave off for everyday use). It reviews commands for native smart approval only
+when explicitly selected as `auxiliary.approval` provider
+`switchyard-approvals`, preserves validated confident `DENY` verdicts over
+corroborating risk signals while failing closed to `ESCALATE` on ambiguity or
+fault, and can still escalate safe commands.
 
 - Normal prompts name the tool, trigger category, and field. They show redacted matched input, target/context, and a bounded input preview. Before redaction, each string in the preview keeps at most 1,024 input characters, cut at a word boundary. The matched-input and preview lines are then cut to 240 and 600 characters, and can end inside a word.
 - Allow once covers this call. Session/always covers only the same tool with identical input. Uninspectable approvals cover this invocation only; session/always cannot approve a later call.
@@ -344,7 +346,7 @@ All of these settings default **off** and need deliberate enablement:
 | `speculative_verification` | Opt-in; requires an explicit workspace root without symlinks and operator-approved recipes with exact `command`, `argv`, and `inputs` globs. |
 | `cohort_delegation_routing` | Opt-in; requires `delegation.backend: switchyard-cohort` and 2+ configured routes for 2–16 task parallel `delegate_task` batches. |
 | `retrieved_screen_enabled` | Bounded instruction/role-spoof indicators; search is shadow-only by default. Not a trust verdict or full injection defense. |
-| `consequential_tool_gate` / `smart_approval_provider` | Separate opt-ins; neither replaces native authorization. `consequential_tool_gate` is experimental (leave off for everyday use; inspects every tool call and can cause repeated invocation-only prompts even when Session or Always is selected if a safe preview cannot be shown). `smart_approval_provider` adds blocking Jev calls (`TYPESAFE_API_KEY` or `OPENROUTER_API_KEY`, routed by model slug with per-provider key isolation). Failed host hooks can be ignored by Hermes. |
+| `consequential_tool_gate` / `smart_approval_provider` | Separate experimental opt-ins (both default off; leave off for everyday use); neither replaces native authorization. `consequential_tool_gate` inspects every tool call and can cause repeated invocation-only prompts even when Session or Always is selected if a safe preview cannot be shown. `smart_approval_provider` adds blocking Jev calls (`TYPESAFE_API_KEY` or `OPENROUTER_API_KEY`, routed by model slug with per-provider key isolation) and can add extra human escalations on safe commands. Failed host hooks can be ignored by Hermes. |
 | `repeated_output_compaction` | Consecutive duplicate lines in eligible successful terminal output only (Hermes v1.0+ also compacts repetitive output natively). Leave off for byte-exact evidence. |
 | `cross_tool_stuck_detection` | Bounded advisory check across tool failures; adds up to a 0.8 s blocking Jev call with redacted error excerpts when triggered. Does not force retries or block tools. |
 | `browser_plan_cache` | Memory-only reuse of matching public link decisions; fresh action checks remain. Never caches DONE or certifies success. |

@@ -202,6 +202,31 @@ class PluginManifestSchemaTests(unittest.TestCase):
         self.assertTrue(gate["description"].startswith("Experimental"))
         self.assertIn("leave off for everyday use", gate["description"].lower())
 
+        smart = by_key["smart_approval_provider"]
+        self.assertIs(smart["default"], False)
+        self.assertTrue(smart["label"].startswith("Experimental"))
+        self.assertTrue(smart["description"].startswith("Experimental"))
+        self.assertIn("leave off for everyday use", smart["description"].lower())
+
+    def test_smart_approval_provider_manifest_marks_experimental_and_warns(self):
+        spec = _load_manifest()["config_schema"]["smart_approval_provider"]
+        self.assertEqual(spec["type"], "bool")
+        self.assertIs(spec["default"], False)
+        self.assertTrue(spec["label"].startswith("Experimental"))
+
+        description = spec["description"]
+        lowered = description.lower()
+        self.assertTrue(description.startswith("Experimental"))
+        self.assertIn("leave off for everyday use", lowered)
+        self.assertIn("switchyard-approvals", description)
+        self.assertIn("auxiliary.approval", description)
+        self.assertIn("TYPESAFE_API_KEY", description)
+        self.assertIn("OPENROUTER_API_KEY", description)
+        self.assertIn("strict per-provider credential isolation", lowered)
+        self.assertIn("does not change the host approval provider automatically", lowered)
+        self.assertIn("extra human escalations", lowered)
+        self.assertIn("blocking jev network call", lowered)
+
     def test_consequential_tool_gate_manifest_marks_experimental_and_warns(self):
         spec = _load_manifest()["config_schema"]["consequential_tool_gate"]
         self.assertEqual(spec["type"], "bool")
