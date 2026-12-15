@@ -250,6 +250,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             self.assertIn("docs/AUTOMATIC-SETUP.md", names)
             self.assertIn("docs/AUTOMATIC-INTEGRATION.md", names)
             self.assertIn("docs/assets/hermes-switchyard-branding.png", names)
+            self.assertIn("docs/assets/switchyard-inline-notice.png", names)
 
     def test_readme_references_are_present_after_archive_extraction(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -262,6 +263,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             self.assertTrue((extracted / "docs/AUTOMATIC-SETUP.md").is_file())
             self.assertTrue((extracted / "docs/AUTOMATIC-INTEGRATION.md").is_file())
             self.assertTrue((extracted / "docs/assets/hermes-switchyard-branding.png").is_file())
+            self.assertTrue((extracted / "docs/assets/switchyard-inline-notice.png").is_file())
 
     def test_packaged_changelog_references_resolve_inside_archive(self):
         with zipfile.ZipFile(self._shared_archive) as opened:

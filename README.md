@@ -6,7 +6,9 @@ Version: 0.7.0
 
 During a conversation, an AI agent faces small logistical choices: *Which installed skill fits this task? Does "thanks!" really need maximum thinking effort? Which link on this public documentation page should I click next?* Asking a large frontier model to stop and deliberate over every small routing step wastes tokens and time. Switchyard hands those bounded questions to **Jev** — a fast decision model that answers in a few hundred milliseconds — then checks the answer against local rules before acting.
 
-![Rail-yard map of Hermes Switchyard: Hermes acts directly on the Hermes Path with zero default middleware while Switchyard Track off-critical-path helpers handle field projection, idle skill staging, and cache-locked compaction](docs/assets/hermes-switchyard-overview.png)
+![Hermes Desktop composer with Switchyard's opt-in inline activity notice banner displayed above the input bar, showing the Switchyard rail icon, "Preloaded database-migrations", "792 ms", a "/switchyard wow" hint, and a dismiss button](docs/assets/switchyard-inline-notice.png)
+
+*See Switchyard at work in Hermes Desktop with opt-in inline notices enabled (`activity_notice_enabled: true`, `activity_notice_style: inline`): a quiet, dismissible banner appears above the composer whenever Switchyard takes verified local action — like this single example skill preload (shown for illustration, not typical latency) — with `/switchyard wow` ready whenever you want the full local receipt report.*
 
 ## New to Hermes? Start here
 
@@ -23,6 +25,8 @@ If any of these terms are new, here is everything you need to read the rest of t
 ## How Switchyard behaves out of the box
 
 **A fresh install turns on Switchyard's proven, zero-middleware wins automatically once you save a Jev API key, while keeping high-risk or mixed-trade-off features opt-in.** Out of the box, Switchyard registers **zero `llm_request` or `tool_execution` middleware**, **zero `pre_tool_call` gates**, and **never** appends status text under Hermes' replies.
+
+![Rail-yard map of Hermes Switchyard: Hermes acts directly on the Hermes Path with zero default middleware while Switchyard Track off-critical-path helpers handle field projection, idle skill staging, and cache-locked compaction](docs/assets/hermes-switchyard-overview.png)
 
 - **On by default (active once a Jev key is saved):**
   - **Predictive field projection (`predictive_field_projection: true`):** While eligible read-only GitHub, web-search, web-extract, or MCP list/search/extract/doc tools run, asks Jev in the background which bulky optional JSON field groups (such as raw HTML, web-page chrome, or lower-ranked search tail snippets) your turn does not need and omits or compacts them before the payload enters context (`0` bytes of tool arguments or results leave the host; full raw output archived locally with private permissions). Never waits for Jev.
