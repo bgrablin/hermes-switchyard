@@ -2043,6 +2043,7 @@ def register(ctx):
     approved_registry = ctx_get_config(ctx, "approved_model_registry", default=[])
     approved_registry_version = ctx_get_config(ctx, "approved_model_registry_version", default="")
     approved_registry_valid_until = ctx_get_config(ctx, "approved_model_registry_valid_until", default="")
+    from .desktop_model_apply import register_desktop_model_route_apply
     if hasattr(ctx, "register_cli_command"):
         ctx.register_cli_command(
             name="switchyard",
@@ -2475,6 +2476,12 @@ def register(ctx):
     # bind a future seam) without changing the active model. Coordinators use
     # recommend_model_route / jev_model_route_approved for typed receipts.
     _RUNTIME_STATUS["model_route_adapter"] = register_model_route_adapter(ctx)
+    desktop_model_offers, _RUNTIME_STATUS["approved_model_desktop_apply"] = (
+        register_desktop_model_route_apply(
+            ctx,
+            enabled=setting_bool("approved_model_desktop_apply", False),
+        )
+    )
 
     # Hermes 0.21 exposes llm_request middleware + reasoning_effort. Adaptive
     # effort is the apply-able win; model route stays advisory (applied: false).
@@ -2654,18 +2661,31 @@ def register(ctx):
     def approved_route_handler(args, **kwargs):
         try:
             _require_public_data_ack(args, standing=standing_ack)
+            live_registry = ctx_get_config(ctx, "approved_model_registry", default=approved_registry)
+            live_version = ctx_get_config(
+                ctx, "approved_model_registry_version", default=approved_registry_version
+            )
+            live_valid_until = ctx_get_config(
+                ctx, "approved_model_registry_valid_until", default=approved_registry_valid_until
+            )
             result = recommend_approved_model(
                 task=str(args.get("task") or ""),
                 requirements=dict(args.get("requirements") or {}),
-                registry=approved_registry,
-                registry_version=approved_registry_version,
-                valid_until=approved_registry_valid_until,
+                registry=live_registry,
+                registry_version=live_version,
+                valid_until=live_valid_until,
                 client_factory=client,
                 capability_fit_threshold=args.get(
                     "capability_fit_threshold", schemas.DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD
                 ),
                 public_or_sanitized_data_ack=_resolved_public_data_ack(args, standing_ack),
             )
+            if desktop_model_offers is not None:
+                desktop_model_offers.publish_recommendation(
+                    result,
+                    session_id=kwargs.get("session_id"),
+                    conversation_id=kwargs.get("conversation_id"),
+                )
             return json.dumps(result)
         except Exception as exc:  # noqa: BLE001 -- tool handlers return structured errors
             return _error(exc)

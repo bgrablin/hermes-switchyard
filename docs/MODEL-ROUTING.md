@@ -92,11 +92,20 @@ A selected response includes the exact registry ID and local provider/model/acco
 
 ## Applying a recommendation
 
-Switchyard does not apply it. The operator or coordinator must use Hermes' normal explicit model-selection workflow and its account, quota, and data controls. A recommendation grants no new provider, model, account, credential, or paid-fallback authority.
+By default, Switchyard does not apply a recommendation. The operator or coordinator uses Hermes' normal explicit model-selection workflow and its account, quota, and data controls. A recommendation grants no new provider, model, account, credential, or paid-fallback authority.
+
+### Opt-in Desktop explicit-accept action (`approved_model_desktop_apply`, default `false`)
+
+On **Hermes Agent v1.0.0+ Desktop and Web** (hosts that expose `ctx.emit_to_session`, `ctx.register_rpc`, `COMPOSER_AREAS.top`, `host.request`, and `surfaceModelSwitchConfirm` for guarded models), you can opt into a separate composer-top action banner by setting `approved_model_desktop_apply: true` in your profile's `plugins.entries.hermes-switchyard.settings` (restart the gateway and start a fresh session after changing):
+
+- **`jev_model_route_approved` only, unchanged tool contract:** Only selected results from `jev_model_route_approved` emit a recommendation offer (`plugin.hermes-switchyard.model_route_recommendation`). `jev_model_route_approved` still returns `applied: false` and never mutates the model when called; `jev_model_route`, assistant text, and transcript directives never render an apply action.
+- **Separate UI lifecycle:** The banner registers its own `COMPOSER_AREAS.top` contribution (`switchyard-model-route-recommendation`), separate from inline activity notices (`activity_notice_enabled`) and their next-message preload expiry logic. It honors explicit **Dismiss**, backend clear/supersede events, bounded offer expiry (capped at 15 minutes and `approved_model_registry_valid_until`), and `ctx.onDispose` cleanup.
+- **Deliberate click, session-only scope, native confirmation:** No implicit switch ever runs. Clicking **Switch for this session** first re-verifies the session-bound offer nonce, expiry, and current live profile approval constraints through `plugin.hermes-switchyard.model_route.authorize_apply` (`ctx.register_rpc`), then calls Hermes Desktop's `config.set` (`key: "model"`, `value: "<model> --provider <provider> --session"`) on the session's owning gateway (`host.request` for the active gateway, or `host.profileRoutes()` + `host.requestProfile()` for a uniquely matched secondary profile/connection; ambiguous or mismatched owners fail closed). This switches only the current session for subsequent turns (queued for the next turn when busy) and never silently edits global `config.yaml`. When Hermes returns `confirm_required: true` (expensive-model, data-policy, or large-context guard), the action routes through Hermes's native `surfaceModelSwitchConfirm` dialog and re-checks backend approval before resending `confirm_expensive_model: true`; builds without `surfaceModelSwitchConfirm` fail closed rather than bypassing confirmation.
+- **Unsupported or older hosts:** Hosts without `ctx.emit_to_session` / `ctx.register_rpc` record `host_desktop_rpc_seam_unavailable` and stay recommend-only; Desktop builds without `host.request` show a non-actionable notice instead of an apply button.
 
 ## Verification boundary
 
-Offline tests prove registry validation, expiry, cheapest-qualified selection, provider-failure classification, and no automatic switch. They do not prove that a recommended model can complete an arbitrary task or that its account currently has quota.
+Offline tests prove registry validation, expiry, cheapest-qualified selection, provider-failure classification, no automatic switch, synthetic offline Node Desktop banner interactions (session-only apply, native confirmation confirm/decline/stale/revoked/unsupported, replay/spoof/expiry/cross-profile/cross-session rejections, clear/dismiss/dispose), and pinned Hermes `PluginContext` RPC dispatch, `--session` argument parsing, and Desktop surface admission lint. They do not prove that a recommended model can complete an arbitrary task, that its account currently has quota, or live GUI rendering inside a running Electron Desktop window (real GUI check still pending).
 
 ## Hermes model-selection apply seam
 
