@@ -65,6 +65,10 @@ HERMES_HOME="$(mktemp -d)" "$HERMES_VENV/bin/python" "$SWITCHYARD_ROOT/scripts/c
 
 The upstream setup deliberately keeps the venv outside the source checkout. This prevents a relative cleanup command from deleting the active interpreter and matches the pinned Hermes contributor guidance.
 
+Run `"$HERMES_VENV/bin/python" scripts/dev_check.py --json --workers 1` from the checkout for the offline developer gate. It runs the strict Doctor check with the resolved upstream checkout and pinned SHA, and validates the redacted receipt. On Linux it also runs all four Tier 1 loopback scenarios once, with a 90-second deadline per child, and requires successful teardown with zero leaks, skips, retries, or external calls. Other platforms run the remaining checks, including strict Doctor.
+
+A dirty checkout is checked through a temporary clean Git snapshot of the working files. It includes tracked files and nonignored `.py`, `.js`, `.mjs`, `.cjs`, `.md`, `.sh`, and `.ps1` files under `desktop/`, `docs/`, `evaluation/`, `hermes_switchyard/`, `scripts/`, and `tests/`, plus workflow `.yml` and `.yaml` files. Data fixtures such as JSON are included once Git tracks their paths. The runner uses a private index and preserves the caller's index and working files.
+
 ## Live Jev contract
 
 `.github/workflows/live-jev.yml` is `workflow_dispatch` only and must be dispatched from the finalized `main` workflow source. It does not use `pull_request_target`, does not run for forks, and does not read a repository secret. The live job declares the protected environment `jev-live`; `OPENROUTER_API_KEY` must be defined only in that environment, with the environment's required reviewers and branch restrictions configured by the repository owner. If the secret is absent, the job fails with an error. It never reports a skipped live test as success.
