@@ -29,9 +29,11 @@ import copy
 import importlib
 import inspect
 import os
+import re
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 
@@ -372,20 +374,13 @@ def _settings_from_entry(raw: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _entry_settings(ctx: Any) -> dict[str, Any]:
-    plugin_id = plugin_entry_id(ctx)
-    load_config = host_attr("hermes_cli.config", "load_config")
-    if not callable(load_config):
-        return {}
-    try:
-        cfg = load_config() or {}
-    except Exception:
-        return {}
+def _extract_entry_settings(ctx: Any, cfg: Any) -> dict[str, Any]:
     if not isinstance(cfg, dict):
         return {}
     entries = ((cfg.get("plugins") or {}).get("entries") or {})
     if not isinstance(entries, dict):
         return {}
+    plugin_id = plugin_entry_id(ctx)
     candidates: list[str] = []
     if plugin_id:
         candidates.append(plugin_id)
@@ -400,6 +395,47 @@ def _entry_settings(ctx: Any) -> dict[str, Any]:
         if isinstance(raw, dict):
             return _settings_from_entry(raw)
     return {}
+
+
+def _entry_settings(ctx: Any) -> dict[str, Any]:
+    load_config = host_attr("hermes_cli.config", "load_config")
+    if not callable(load_config):
+        return {}
+    try:
+        cfg = load_config() or {}
+    except Exception:
+        return {}
+    return _extract_entry_settings(ctx, cfg)
+
+
+def _entry_settings_readonly(ctx: Any) -> dict[str, Any]:
+    """Read plugin entry settings strictly read-only without creating HERMES_HOME files."""
+    get_path = host_attr("hermes_cli.config", "get_config_path")
+    if not callable(get_path):
+        return {}
+    try:
+        raw_path = get_path()
+        if not raw_path:
+            return {}
+        cfg_path = Path(raw_path)
+        if not cfg_path.is_file():
+            return {}
+        text = cfg_path.read_text(encoding="utf-8")
+    except Exception:  # unreadable or non-Hermes host
+        return {}
+    loader = host_attr("hermes_cli.config", "fast_safe_load") or host_attr("hermes_yaml", "safe_load")
+    if not callable(loader):
+        try:
+            import yaml
+
+            loader = yaml.safe_load
+        except ImportError:
+            return {}
+    try:
+        cfg = loader(text)
+    except Exception:  # corrupt or unreadable config stays safe
+        return {}
+    return _extract_entry_settings(ctx, cfg or {})
 
 
 def ctx_get_config(ctx: Any, key: str, default: Any = None) -> Any:
@@ -418,6 +454,21 @@ def ctx_get_config(ctx: Any, key: str, default: Any = None) -> Any:
             return getter(key, default)
 
     settings = _entry_settings(ctx)
+    if key in settings:
+        return settings[key]
+    return default
+
+
+def ctx_get_config_readonly(ctx: Any, key: str, default: Any = None) -> Any:
+    """Read a plugin config key without triggering ``ensure_hermes_home()`` side effects."""
+    getter = getattr(ctx, "get_config", None)
+    if callable(getter):
+        try:
+            return getter(key, default=default)
+        except TypeError:
+            return getter(key, default)
+
+    settings = _entry_settings_readonly(ctx)
     if key in settings:
         return settings[key]
     return default
@@ -561,3 +612,106 @@ def register_auxiliary_task(ctx: Any, key: str, **kwargs: Any) -> bool:
         method(key, **kwargs)
         return True
     return False
+
+
+_SAFE_RELOAD_ID_RE = re.compile(r"^[A-Za-z0-9._:@+-]{1,128}$")
+_ACTIVATED_NOW_KEYS = ("gateway_commands", "gateway_transforms", "hooks", "callbacks", "locales", "provider")
+_DEFERRED_KEYS = ("tools", "prompt", "mcp_servers")
+
+
+def _sanitize_activation_bucket(raw: Any, allowed_keys: tuple[str, ...]) -> dict[str, list[str]]:
+    if not isinstance(raw, Mapping):
+        return {}
+    cleaned: dict[str, list[str]] = {}
+    for key in allowed_keys:
+        values = raw.get(key)
+        if not isinstance(values, (list, tuple, set)):
+            continue
+        items = sorted({
+            text
+            for item in values
+            if isinstance(item, str) and (text := item.strip()) and _SAFE_RELOAD_ID_RE.fullmatch(text)
+        })
+        if items:
+            cleaned[key] = items
+    return cleaned
+
+
+def gateway_plugin_reload_supported() -> bool:
+    """Return True when Hermes exposes the explicit gateway plugin reload helper."""
+    return callable(host_attr("hermes_cli.plugins_activation", "reload_running_gateway"))
+
+
+def reload_gateway_plugins(plugin_name: str = "hermes-switchyard") -> dict[str, Any]:
+    """Explicitly ask a running Hermes gateway to reload all plugins in the active profile.
+
+    Never called automatically. Returns a closed-set, path-free status mapping.
+    """
+    reloader = host_attr("hermes_cli.plugins_activation", "reload_running_gateway")
+    if not callable(reloader):
+        return {
+            "ok": False,
+            "supported": False,
+            "gateway_reloaded": False,
+            "reason": "host_reload_unsupported",
+            "scope": None,
+            "activated_now": {},
+            "deferred": {},
+        }
+    try:
+        answer = reloader()
+    except Exception:  # socket/host error must not leak raw traces or paths
+        answer = None
+    if answer is None:
+        return {
+            "ok": False,
+            "supported": True,
+            "gateway_reloaded": False,
+            "reason": "no_running_gateway",
+            "scope": "profile_plugins",
+            "activated_now": {},
+            "deferred": {},
+        }
+    if not isinstance(answer, Mapping) or answer.get("reloaded") is not True:
+        return {
+            "ok": False,
+            "supported": True,
+            "gateway_reloaded": False,
+            "reason": "gateway_reload_refused",
+            "scope": "profile_plugins",
+            "activated_now": {},
+            "deferred": {},
+        }
+    activations = answer.get("activations")
+    finder = host_attr("hermes_cli.plugins_activation", "find_activation")
+    summary = None
+    if callable(finder) and isinstance(activations, (list, tuple)):
+        try:
+            summary = finder(list(activations), plugin_name)
+        except Exception:  # a failed summary lookup falls back to the plain activation scan
+            summary = None
+    if summary is None and isinstance(activations, (list, tuple)):
+        for entry in activations:
+            if not isinstance(entry, Mapping):
+                continue
+            key = str(entry.get("key") or "")
+            if plugin_name in (entry.get("name"), key, key.rsplit("/", 1)[-1]):
+                summary = entry
+                break
+    activated_now = _sanitize_activation_bucket(
+        summary.get("activated_now") if isinstance(summary, Mapping) else None,
+        _ACTIVATED_NOW_KEYS,
+    )
+    deferred = _sanitize_activation_bucket(
+        summary.get("deferred") if isinstance(summary, Mapping) else None,
+        _DEFERRED_KEYS,
+    )
+    return {
+        "ok": True,
+        "supported": True,
+        "gateway_reloaded": True,
+        "reason": "reloaded",
+        "scope": "profile_plugins",
+        "activated_now": activated_now,
+        "deferred": deferred,
+    }

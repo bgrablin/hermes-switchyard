@@ -20,7 +20,18 @@ List values are passed as one quoted YAML/JSON argument, for example `'["typesaf
 
 On Hermes **0.21.6+**, you can also view and edit settings interactively with `hermes plugins config hermes-switchyard` or Desktop **Settings → Plugins**.
 
-> **Restart after every change.** Settings are read when the plugin loads. Start a fresh Hermes session, and restart the gateway (`hermes gateway restart`) if you use messaging platforms. A running session keeps its old values.
+### When saved settings take effect
+
+`hermes config set`, `hermes plugins config hermes-switchyard`, and Desktop **Settings → Plugins** write `config.yaml` (or `.env` for API keys) without reloading running processes. `hermes switchyard status` runs in its own fresh CLI process and previews a **fresh** session's tool catalog — it cannot inspect an already-running gateway or open chat.
+
+| Timing | Settings & actions | How to apply |
+| --- | --- | --- |
+| **Next call** | `retrieved_screen_enabled`, `browser_plan_cache`, `browser_executable`, valid `jev_provider` / `api_endpoint` / `jev_model` changes, `/switchyard effort auto\|pin`, plus live off-revocation on already-registered background/provider helpers (`predictive_field_projection`, `predictive_skill_staging`, `cache_locked_compaction`, `cache_locked_compaction_send_excerpts`, `speculative_verification`, `cohort_delegation_routing`, `smart_approval_provider`, `cross_tool_stuck_detection`) | Takes effect automatically on the next tool/model call in the loaded process (turning an off helper **on** still requires plugin registration). |
+| **Plugin registration (`register()`)** | Hooks, `llm_request` / `tool_execution` middleware, providers, context-engine registration, slash commands, standing consent (`public_or_sanitized_data_ack`, `automatic_skill_public_or_sanitized_data_ack` across explicit tools, automatic skill routing, and adaptive effort), `adaptive_reasoning_effort*`, `automatic_skill_*`, enabling `predictive_field_projection` / `predictive_skill_staging` / `cache_locked_compaction*` / `activity_notice_*` / gates / output compaction / stuck detection / `speculative_verification*` / `cohort_delegation_routing` / `evidence_finder_*` / `defer_switchyard_tool_schemas` / `expose_operations_skill`, and captured defaults (`computer_max_steps`, `approved_model_registry*`, `session_search_rerank_*`) | **Running gateway:** run `hermes switchyard reload` on Hermes v1.0+ (profile-wide plugin rediscovery), or `hermes gateway restart`. **Standalone CLI/TUI & Desktop backends:** start a fresh session / restart the process. |
+| **Fresh session** | `computer_use_enabled`, `preloaded-skills` system-prompt section, `ensure-toolsets` / `platform_toolsets` / `agent.disabled_toolsets`, and `hermes switchyard compaction enable\|disable` (`context.engine`) | Start a fresh Hermes session (open chats keep their initial tool catalog, system prompt, and `ContextEngine` instance). |
+
+- **Modern explicit gateway reload (Hermes v1.0+):** `hermes switchyard reload` (or `--json`) asks the running gateway to reload **all enabled plugins in the active profile** (not a single setting). The text and `activated_now` / `deferred` JSON report only what the host returned for `hermes-switchyard`: a hook name (many features share one) does not show a specific setting is on, and middleware is not in the host summary, so confirm with `hermes switchyard status`. If the host returns no Switchyard details, check that the plugin is enabled; a deferred-only reply means only fresh-session changes were reported. New `.env` API keys in open chats still need `/reload` or `hermes gateway restart`.
+- **Fallback on older hosts (`0.21.x`) and separate processes:** Older hosts without the gateway `reload-plugins` control verb, gateways that do not answer, and disabling already-wired platform callbacks fall back to `hermes gateway restart`. Standalone `hermes chat` / TUI processes and separate Desktop/dashboard backends do not reload via `hermes switchyard reload` and need a restart or fresh session.
 
 An empty string (`""`) or empty list (`[]`) means "nothing configured." The defaults below match this release's `plugin.yaml`.
 
@@ -79,7 +90,7 @@ Turn off notices in Hermes **Settings → Plugins** or run the following command
 hermes config set plugins.entries.hermes-switchyard.settings.activity_notice_enabled false
 ```
 
-Switchyard reads the enable and style settings when it registers. Start a fresh session after changing either setting. For gateway-backed sessions, run `hermes gateway restart` first. Quiet turns stay silent. Notices reuse existing callbacks and add zero provider calls or permissions.
+Switchyard reads the enable and style settings when it registers. Start a fresh session after changing either setting. For gateway-backed sessions, run `hermes switchyard reload` on Hermes v1.0+ or `hermes gateway restart` first. Use a restart when disabling already-wired callbacks. Quiet turns stay silent. Notices reuse existing callbacks and add zero provider calls or permissions.
 
 Choose the display format with `activity_notice_style` (read at registration time):
 
