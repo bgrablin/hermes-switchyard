@@ -148,6 +148,24 @@ class CtxGetConfigTests(unittest.TestCase):
                 3,
             )
 
+    def test_legacy_notice_opt_out_survives_unrelated_current_settings(self):
+        ctx = SimpleNamespace(manifest=SimpleNamespace(name="hermes-switchyard"))
+        entry = {
+            "settings": {"activity_notice_style": "inline"},
+            "config": {
+                "activity_notice_enabled": False,
+                "activity_notice_style": "toast",
+                "adaptive_reasoning_effort": True,
+            },
+        }
+        fake_cfg = {"plugins": {"entries": {"hermes-switchyard": entry}}}
+        with mock.patch.dict(sys.modules, _install_fake_hermes_cli(fake_cfg)):
+            self.assertIs(host_compat.ctx_get_config(ctx, "activity_notice_enabled", default=True), False)
+            self.assertEqual(host_compat.ctx_get_config(ctx, "activity_notice_style"), "inline")
+            self.assertIs(host_compat.ctx_get_config(ctx, "adaptive_reasoning_effort", default=False), False)
+            entry["settings"]["activity_notice_enabled"] = None
+            self.assertIsNone(host_compat.ctx_get_config(ctx, "activity_notice_enabled", default=True))
+
 
 class RegisterWithoutGetConfigTests(unittest.TestCase):
     def setUp(self):

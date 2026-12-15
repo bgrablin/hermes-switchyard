@@ -174,6 +174,13 @@ class PluginManifestSchemaTests(unittest.TestCase):
             fields = plugin_settings_fields("hermes-switchyard", ROOT)
 
         by_key = {field["key"]: field for field in fields}
+        notices = by_key["activity_notice_enabled"]
+        self.assertEqual(notices["type"], "boolean")
+        self.assertIs(notices["default"], True)
+        self.assertIs(notices["value"], True)
+        self.assertIs(notices["required"], False)
+        self.assertEqual(by_key["activity_notice_style"]["value"], "inline")
+
         for key, env_name in (
             ("typesafe_api_key", "TYPESAFE_API_KEY"),
             ("openrouter_api_key", "OPENROUTER_API_KEY"),

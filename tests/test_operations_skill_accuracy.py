@@ -391,19 +391,19 @@ class OperationsSkillAccuracyTests(unittest.TestCase):
         notice_enabled_line = next(
             line for line in self.manifest.splitlines() if line.startswith("  activity_notice_enabled:")
         )
-        self.assertIn("default: false", notice_enabled_line)
+        self.assertIn("default: true", notice_enabled_line)
         self.assertIn("ctx.emit_to_session", notice_enabled_line)
         self.assertIn("ctx.post_message", notice_enabled_line)
         self.assertNotIn("ctx.post_card", notice_enabled_line)
 
-        opt_in = _normalize_ws(_section(self.skill, "Approval prompts and opt-in features"))
-        self.assertIn("`activity_notice_enabled`", opt_in)
-        self.assertIn("`activity_notice_style`", opt_in)
-        self.assertIn("ctx.emit_to_session", opt_in)
-        self.assertIn("ctx.post_message", opt_in)
-        self.assertIn("plugin.hermes-switchyard.notice", opt_in)
-        self.assertIn("ctx.post_card", opt_in)
-        self.assertRegex(opt_in, r"no session-FIFO.*transcript rows.*`ctx\.post_card`")
+        notices = _normalize_ws(_section(self.skill, "Local activity notices"))
+        self.assertIn("`activity_notice_enabled` defaults to `true`", notices)
+        self.assertIn("Set it to `false`", notices)
+        self.assertIn("`activity_notice_style`", notices)
+        self.assertIn("ctx.emit_to_session", notices)
+        self.assertIn("ctx.post_message", notices)
+        self.assertIn("plugin.hermes-switchyard.notice", notices)
+        self.assertRegex(notices, r"no session-FIFO.*transcript rows.*`ctx\.post_card`")
 
 
 if __name__ == "__main__":

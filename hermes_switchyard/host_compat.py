@@ -357,9 +357,16 @@ def _settings_from_entry(raw: dict[str, Any]) -> dict[str, Any]:
     ``allow_tool_override``; those are not plugin config_schema keys.
     """
     settings = raw.get("settings")
-    if isinstance(settings, dict):
-        return dict(settings)
     legacy = raw.get("config")
+    if isinstance(settings, dict):
+        settings = dict(settings)
+        if isinstance(legacy, dict):
+            # Match modern Hermes for notice keys on older hosts with both subtrees.
+            # An unrelated edit in settings must not restore default-on notices.
+            for key in ("activity_notice_enabled", "activity_notice_style"):
+                if key in legacy:
+                    settings.setdefault(key, legacy[key])
+        return settings
     if isinstance(legacy, dict):
         return dict(legacy)
     return {}

@@ -8,7 +8,7 @@ no ``test*.py`` files) so ``python -m unittest discover -s tests`` and
 What crosses real HTTP vs what is stubbed:
 - Real host (caller-supplied pinned Hermes interpreter; this script does not duplicate pin
   validation): ``PluginManager`` loading an installed ``RELEASE_FILES`` copy of
-  ``hermes-switchyard`` from a disposable ``HERMES_HOME``, unmodified
+  ``hermes-switchyard`` from a disposable ``HERMES_HOME`` with notice settings unset, unmodified
   ``AIAgent.run_conversation`` loop, ``pre_llm_call`` hook, ``tools.skills_tool.skill_view``,
   local receipt persistence, and ``ActivityNoticeTracker`` -> unmodified
   ``PluginContext.emit_to_session`` -> ``hermes_cli.plugin_events.emit_plugin_session_event``.
@@ -371,8 +371,6 @@ def _stage_installed_plugin_workspace(workspace: Path) -> tuple[Path, Path, Path
         "  entries:\n"
         "    hermes-switchyard:\n"
         "      settings:\n"
-        "        activity_notice_enabled: true\n"
-        "        activity_notice_style: inline\n"
         "        automatic_skill_recommendation: true\n"
         "        automatic_skill_routing_mode: hosted_sanitized\n"
         "        automatic_skill_consumer_mode: load\n"
@@ -663,6 +661,10 @@ def _child_run(workspace: Path, plugin_dir: Path, outside_probe_dir: Path) -> di
 
             if not recorded_after_turn2[1].get("expected_auth_header_seen"):
                 raise AssertionError("Turn 2 HTTP transport did not carry expected model Authorization header")
+
+            with tracker.lock:
+                if len(tracker.turns) != 1 or len(emitted_events) != 1:
+                    raise AssertionError("expected one notice from Turn 1 and silence on Turn 2")
 
             turn2_body = recorded_after_turn2[1]["body"]
             _assert_ordered_role_messages(
