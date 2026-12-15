@@ -132,7 +132,7 @@ class CiContractTests(unittest.TestCase):
     EXPECTED_SETUP_UV_COUNTS = {
         "live-jev.yml": 1,
         "release-candidate.yml": 2,
-        "switchyard-compatibility.yml": 3,
+        "switchyard-compatibility.yml": 4,
     }
 
     def _assert_setup_uv_pins(self, workflows: Path) -> str:
@@ -372,7 +372,10 @@ class CiContractTests(unittest.TestCase):
             {"push", "pull_request", "schedule", "workflow_dispatch"},
         )
         self.assertEqual(workflow["permissions"], {"contents": "read"})
-        self.assertEqual(set(workflow["jobs"]), {"compatibility", "approval-main", "upstream-head"})
+        self.assertEqual(
+            set(workflow["jobs"]),
+            {"compatibility", "loopback-e2e", "approval-main", "upstream-head"},
+        )
         job = workflow["jobs"]["upstream-head"]
         self.assertEqual(
             job["if"],
@@ -539,10 +542,36 @@ class CiContractTests(unittest.TestCase):
         job_names = re.findall(r"(?m)^  ([a-zA-Z0-9_-]+):\n", jobs_section)
         self.assertEqual(
             job_names,
-            ["compatibility", "approval-main", "upstream-head"],
-            "the pinned compatibility sequence must remain one job; the "
-            "upstream report is a separate non-gating job",
+            ["compatibility", "loopback-e2e", "approval-main", "upstream-head"],
+            "the pinned compatibility sequence must remain one job; loopback-e2e "
+            "and the upstream report are separate non-required jobs",
         )
+
+    def test_loopback_e2e_job_stays_separate_from_required_compatibility_lane(self):
+        """Tier 1 loopback E2E runs as a separate Linux job reusing the workflow pin without secrets."""
+        from ruamel.yaml import YAML
+
+        raw = self._workflow_text()
+        workflow = YAML(typ="safe", pure=True).load(raw)
+        self.assertEqual(len(self.HERMES_UPSTREAM_PIN.findall(raw)), 1)
+        job = workflow["jobs"]["loopback-e2e"]
+        self.assertEqual(job["name"], "Tier 1 loopback E2E / Python 3.14 / native Hermes")
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertNotIn("if", job)
+        self.assertNotIn("needs", job)
+        self.assertFalse(job.get("continue-on-error"))
+        checkout = job["steps"][0]
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        commands = "\n".join(step.get("run", "") for step in job["steps"] if isinstance(step, dict))
+        self.assertIn("$HERMES_UPSTREAM_SHA", commands)
+        self.assertIn("tests/e2e/loopback_scenarios.py", commands)
+        self.assertIn("--summary-markdown", commands)
+        self.assertIn("unset OPENROUTER_API_KEY TYPESAFE_API_KEY", commands)
+        upload = job["steps"][-1]
+        self.assertEqual(upload.get("if"), "always()")
+        self.assertEqual(upload.get("with", {}).get("retention-days"), 7)
+        self.assertNotIn("secrets.", raw)
+        self.assertNotIn("github.event.pull_request", raw)
 
     def test_release_candidate_windows_job_consumes_the_ubuntu_artifact(self):
         """The Windows release job installs the Ubuntu-built archive."""
