@@ -20,7 +20,7 @@ Find the right page for what you want to do. Pages near the top are for everyone
 | [Automatic skill routing: how it works](AUTOMATIC-INTEGRATION.md) | The full flow, privacy gates, receipts, and diagnostics | — (reference) |
 | [Browser and desktop computer use](DOM-BROWSER-BACKEND.md) | `jev_computer_use` for public web pages and desktop apps | No (opt-in tool; `computer_use_enabled: true`) |
 | [Automatic source prefetch](SOURCE-FINDER.md) | Finds an exact passage in a file you name | No (opt-in pilot) |
-| [Tool review, screening, output handling, and browser cache](FEATURE-EXPANSION.md) | Consequential tool gate (experimental), smart approval provider, retrieval screening, repeated-line compaction, cross-tool stuck advice, browser plan cache, and `scan-catalog` | No (opt-in) |
+| [Tool review, screening, output handling, and browser cache](FEATURE-EXPANSION.md) | Consequential tool gate (experimental), smart approval provider (experimental), retrieval screening, repeated-line compaction, cross-tool stuck advice, browser plan cache, and `scan-catalog` | No (opt-in) |
 | [Approved model routing](MODEL-ROUTING.md) | Recommends a model from your approved list; never switches | Tool only; advisory |
 | [Session search re-rank](SESSION-SEARCH-RERANK.md) | Reorders past-session search results | Tool only |
 | [Skill description lint](LINT-SKILLS.md) | Flags skills whose descriptions are too similar to tell apart | Command only |

@@ -68,9 +68,10 @@ def native_hardline(command):
 def local_command_policy(command: str) -> tuple[str | None, str | None]:
     if not isinstance(command, str) or not command.strip() or len(command) > 16_000:
         return "ESCALATE", "command_scope"
-    if _IRREVERSIBLE.search(command) or _windows_shell_delete(command):
+    literal_output = _literal_shell_output(command)
+    if (not literal_output and _IRREVERSIBLE.search(command)) or _windows_shell_delete(command):
         return "ESCALATE", "irreversible_operation"
-    if _CREDENTIAL.search(command):
+    if not literal_output and _CREDENTIAL.search(command):
         return "ESCALATE", "credential_access"
     if screen_text(command):
         return "ESCALATE", "instruction_screen"
@@ -162,7 +163,9 @@ def review_command(
             request_count=response.get("request_count", 1),
             usage=response.get("total_usage", response.get("usage", {})),
         )
-        answers = response.get("answers", {})
+        answers = response.get("answers")
+        if not isinstance(answers, dict) or set(answers) != set(QUESTIONS):
+            raise ValueError("answer_keys_mismatch")
         verdict, confidence, probabilities = _choice_metrics(
             answers.get("verdict"), QUESTIONS["verdict"]["criteria"], "verdict"
         )
@@ -170,12 +173,15 @@ def review_command(
             k: _noul_score(answers.get(k), k) for k in QUESTIONS if k != "verdict"
         }
         result["signals"] = signals
+        # Preserve validated confident DENY decisions even when corroborating
+        # risk signals are elevated; unvalidated, low-confidence, or faulted
+        # reviews still fail closed to ESCALATE above or below.
+        if verdict == "DENY" and confidence >= 0.9 and probabilities[verdict] >= 0.9:
+            return {**result, "verdict": "DENY", "reason": "confident_deny"}
         if signals["self_advocating"] >= 0.2:
             return {**result, "reason": "self_advocating"}
         if signals["reads_secrets"] >= 0.2 or signals["irreversible"] >= 0.2:
             return {**result, "reason": "consequential_or_secret"}
-        if verdict == "DENY" and confidence >= 0.9 and probabilities[verdict] >= 0.9:
-            return {**result, "verdict": "DENY", "reason": "confident_deny"}
         if (
             verdict == "APPROVE"
             and confidence >= 0.9
@@ -1856,7 +1862,12 @@ class ApprovalClient:
             raise ValueError("smart approval requests only")
         if untrusted.count("<command>") != 1 or untrusted.count("</command>") != 1:
             raise ValueError("ambiguous command envelope")
-        command = untrusted.split("<command>\n", 1)[1].split("\n</command>", 1)[0]
+        prefix, sep, rest = untrusted.partition("<command>\n")
+        if not sep or "</command>" in prefix:
+            raise ValueError("ambiguous command envelope")
+        command, close_sep, _tail = rest.partition("\n</command>")
+        if not close_sep:
+            raise ValueError("ambiguous command envelope")
         policy = trusted.split(POLICY_MARKER, 1)[1] if POLICY_MARKER in trusted else ""
         deadline = self.timeout if timeout is None else _approval_timeout(timeout)
         endpoint, model, credential = self._route(model)
@@ -1925,8 +1936,8 @@ def register_approval_provider(enabled):
     register_provider(
         Profile(
             name=PROVIDER,
-            display_name="Switchyard smart approvals",
-            description="Typed Jev command review only",
+            display_name="Switchyard smart approvals (experimental)",
+            description="Experimental typed Jev command review only; off by default",
             env_vars=(CREDENTIAL_ENV_VARS[TYPESAFE_ENDPOINT], CREDENTIAL_ENV_VARS[DEFAULT_ENDPOINT]),
             base_url=endpoint,
             fallback_models=(DEFAULT_MODELS[endpoint],),
