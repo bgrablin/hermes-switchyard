@@ -4233,6 +4233,20 @@ def _register_report_only_command(ctx: Any, reason: str) -> bool:
                 return handle_slash(str(raw_args), effort_adapter=reason)
             except Exception:  # noqa: BLE001 -- a report must not crash Hermes
                 return "Switchyard wow: report unavailable."
+        if reason == "disabled":
+            from . import host_compat
+
+            if host_compat.ctx_get_config_readonly(ctx, "adaptive_reasoning_effort", default=False) is True:
+                gateway_cmd = (
+                    "`hermes switchyard reload` (or `hermes gateway restart`)"
+                    if host_compat.gateway_plugin_reload_supported()
+                    else "`hermes gateway restart`"
+                )
+                return (
+                    "Adaptive reasoning effort is disabled in this running process, though saved as true in "
+                    f"config. Run {gateway_cmd} for a running gateway, or start a fresh session in standalone "
+                    "CLI/TUI. Use /switchyard wow (or /hermes-switchyard wow) for retained observations."
+                )
         return (
             f"Adaptive reasoning effort is {reason}. "
             "Use /switchyard wow (or /hermes-switchyard wow) for retained observations."

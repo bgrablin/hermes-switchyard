@@ -135,7 +135,7 @@ hermes switchyard status --json                                    # a session s
 hermes switchyard status --json --toolsets hermes_switchyard       # a session started with that exact pin
 ```
 
-`status` asks Hermes' own catalog builder what a **fresh** session would get. It cannot see inside a session that's already running, so restart after changing anything. Without `--check`, the status report exits with code 0, so read the JSON. `status --json` also includes a `toolset_composition` object that names the required toolsets.
+`status` loads saved settings in a fresh CLI process and asks Hermes' own catalog builder what a **fresh** session would get. It cannot inspect an already-running gateway or open chat; see [When saved settings take effect](CONFIGURATION.md#when-saved-settings-take-effect) for per-call vs. reload vs. fresh-session steps. Without `--check`, the status report exits with code 0, so read the JSON. `status --json` also includes `toolset_composition` and `settings_activation`.
 
 Use `--check` to set the exit code from the same local-readiness report:
 

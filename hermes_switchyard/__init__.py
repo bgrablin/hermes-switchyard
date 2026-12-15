@@ -53,10 +53,12 @@ from . import egress_redaction
 from .host_compat import (
     computer_use_backend_name,
     ctx_get_config,
+    gateway_plugin_reload_supported,
     host_attr,
     host_redactor,
     platform_tools,
     register_auxiliary_task as register_host_auxiliary_task,
+    reload_gateway_plugins,
     require_host_attr,
 )
 
@@ -448,6 +450,89 @@ def _toolset_composition() -> dict[str, Any]:
             "before platform_toolsets; pin --toolsets or leave focus mode after ensure-toolsets."
         ),
     }
+
+
+PER_CALL_SETTINGS = (
+    "api_endpoint",
+    "browser_executable",
+    "browser_plan_cache",
+    "jev_model",
+    "jev_provider",
+    "predictive_field_projection_doc_chrome",
+    "retrieved_screen_enabled",
+)
+
+
+def _settings_activation_info(*, plugin_loaded: bool) -> dict[str, Any]:
+    """Describe saved-vs-active scope and host reload options without probing other processes."""
+    reload_supported = bool(gateway_plugin_reload_supported())
+    gateway_action = (
+        "for a running gateway, `hermes switchyard reload` asks it to reload all enabled "
+        "profile plugins now (`hermes gateway restart` if no gateway answers or to clear "
+        "already-wired platform callbacks)"
+        if reload_supported
+        else "for a running gateway, restart it (`hermes gateway restart`)"
+    )
+    note = (
+        "This status checks the current process only and does not inspect already-running "
+        "gateways or open chats. Per-call settings ("
+        + ", ".join(PER_CALL_SETTINGS)
+        + ") apply on the next call. Doc-chrome changes require an already-registered projector. "
+        "Registration settings (hooks, middleware, adaptive effort, "
+        "and load-time defaults) apply at plugin load — "
+        + gateway_action
+        + "; fresh-session changes (computer_use_enabled, system-prompt sections, "
+        "ensure-toolsets / platform_toolsets, context.engine, and standalone CLI/TUI sessions) "
+        "require starting a new session."
+    )
+    return {
+        "inspection_scope": "current_process" if plugin_loaded else "unregistered_process",
+        "tool_catalog_scope": "fresh_session",
+        "other_processes_inspected": False,
+        "gateway_plugin_reload_supported": reload_supported,
+        "per_call_settings": list(PER_CALL_SETTINGS),
+        "gateway_reload_command": "hermes switchyard reload" if reload_supported else None,
+        "gateway_fallback_command": "hermes gateway restart",
+        "note": note,
+    }
+
+
+def _reload_report_lines(result: dict[str, Any]) -> list[str]:
+    """Describe only what the host reported for a profile-wide gateway plugin reload."""
+
+    def _fmt(bucket: Any) -> str:
+        return "; ".join(f"{key}: {', '.join(names)}" for key, names in bucket.items() if names)
+
+    now = _fmt(result.get("activated_now") or {})
+    later = _fmt(result.get("deferred") or {})
+    lines = [
+        "The running gateway reloaded all enabled plugins for this profile (profile-wide "
+        "rediscovery, not a single setting)."
+    ]
+    if now:
+        lines.append(
+            f"The host reported these Switchyard items active now: {now}. Anything not listed "
+            "(for example llm_request/tool_execution middleware, which the host summary does "
+            "not report) is not confirmed by this reload."
+        )
+    elif later:
+        lines.append(
+            "The host reported no Switchyard item active now, only fresh-session changes."
+        )
+    else:
+        lines.append(
+            "The host returned no Switchyard activation details, so nothing is confirmed for "
+            "Switchyard. Run `hermes switchyard status` and check that hermes-switchyard is "
+            "enabled for this profile."
+        )
+    if later:
+        lines.append(f"Deferred to a fresh session: {later}.")
+    lines.append(
+        "Tool catalog, system-prompt, and context.engine changes apply in fresh sessions; "
+        "standalone CLI/TUI sessions and separate Desktop/dashboard backends are not reloaded "
+        "and keep their current state until restarted."
+    )
+    return lines
 
 
 def _coding_focus_override(config: dict[str, Any]) -> dict[str, Any]:
@@ -1296,6 +1381,7 @@ def _cli_handler(args):
             _runtime_status_value("predictive_field_projection"),
             _runtime_status_value("cache_locked_compaction"),
         )
+        activation_info = _settings_activation_info(plugin_loaded=bool(_RUNTIME_STATUS["plugin_loaded"]))
         payload = {
             "plugin": "hermes-switchyard",
             "plugin_version": _plugin_version(),
@@ -1319,6 +1405,7 @@ def _cli_handler(args):
             "cache_locked_compaction": cache_status,
             "tool_exposure": exposure,
             "toolset_composition": _toolset_composition(),
+            "settings_activation": activation_info,
         }
         try:
             legacy_warnings = legacy_cleanup.status_warnings()
@@ -1379,6 +1466,7 @@ def _cli_handler(args):
             + "; jev_computer_use also requires computer_use_enabled: true."
         )
         emit(composition["plugin_doctor"])
+        emit("Saved vs. active: " + activation_info["note"])
         if status != "credential_required" and credential_missing:
             emit(f"Credential: credential_required. {setup_hint}")
         if browser_diagnostic is not None:
@@ -1399,6 +1487,35 @@ def _cli_handler(args):
             emit(
                 f"Cache-locked compaction: registered but inactive (host context.engine: {host_engine}); "
                 "run 'hermes switchyard compaction enable' to activate."
+            )
+        return exit_code
+    if command == "reload":
+        result = reload_gateway_plugins("hermes-switchyard")
+        exit_code = 0 if result.get("ok") else 1
+        if getattr(args, "json_output", False):
+            print(json.dumps(result, sort_keys=True))
+            return exit_code
+        reason = result.get("reason")
+        if reason == "reloaded":
+            for line in _reload_report_lines(result):
+                emit(line)
+        elif reason == "no_running_gateway":
+            emit(
+                "No running gateway answered for this profile; nothing was reloaded. "
+                "If a gateway is running, restart it with `hermes gateway restart`, and start "
+                "a fresh session for standalone CLI/TUI or tool/prompt/context.engine changes."
+            )
+        elif reason == "gateway_reload_refused":
+            emit(
+                "The running gateway refused plugin reload; only saved config remains on disk. "
+                "Run `hermes gateway restart` to apply registration changes, and start a fresh "
+                "session for tool/prompt/context.engine changes."
+            )
+        else:
+            emit(
+                "This Hermes version does not support live gateway plugin reload. "
+                "Run `hermes gateway restart` for a running gateway, and start a fresh session "
+                "for standalone CLI/TUI or tool/prompt/context.engine changes."
             )
         return exit_code
     if command == "compaction":
@@ -1439,7 +1556,10 @@ def _cli_handler(args):
             if json_out:
                 print(json.dumps(report, sort_keys=True))
             elif active_in_host is True:
-                emit(f"Cache-locked compaction: active (context.engine: {CACHE_LOCKED_ENGINE_NAME}).")
+                emit(
+                    f"Cache-locked compaction: active for fresh sessions in this process "
+                    f"(context.engine: {CACHE_LOCKED_ENGINE_NAME}; open chats keep the engine they started with)."
+                )
             elif host_engine == CACHE_LOCKED_ENGINE_NAME and registered is False:
                 emit(
                     f"Cache-locked compaction: configured in Hermes ({CACHE_LOCKED_ENGINE_NAME}), "
@@ -1476,7 +1596,10 @@ def _cli_handler(args):
             print(json.dumps(res, sort_keys=True))
         elif res["ok"]:
             if res["changed"]:
-                emit(f"Set Hermes context.engine to {res['engine']}. Start a fresh session.")
+                emit(
+                    f"Set Hermes context.engine to {res['engine']}. "
+                    "Start a fresh session (existing sessions keep their current context engine)."
+                )
             elif action == "enable":
                 emit(f"Hermes context.engine is already set to {CACHE_LOCKED_ENGINE_NAME}.")
             else:
@@ -1665,7 +1788,8 @@ def _cli_handler(args):
                     "Ensured session toolsets "
                     + ", ".join(result["toolsets"])
                     + f" on platforms {', '.join(result['platforms'])}. "
-                    "Added: " + ", ".join(result["added"]) + ". Start a fresh session."
+                    "Added: " + ", ".join(result["added"]) + ". "
+                    "Start a fresh session (open chats keep their initial toolset catalog)."
                 )
             else:
                 emit(
@@ -1704,7 +1828,7 @@ def _cli_handler(args):
     if command != "setup":
 
         emit(
-            "Usage: hermes switchyard <status|cleanup|compaction|guide|setup|ensure-toolsets|receipt|stats|wow|lint-skills|scan-catalog|test> "
+            "Usage: hermes switchyard <status|reload|cleanup|compaction|guide|setup|ensure-toolsets|receipt|stats|wow|lint-skills|scan-catalog|test> "
             "[--provider ...|--json]"
         )
         return 2
@@ -1769,7 +1893,10 @@ def _cli_handler(args):
                 "Could not activate cache-locked compaction automatically; "
                 "run `hermes switchyard compaction enable`."
             )
-    emit("Start a fresh session.")
+    emit(
+        "Start a fresh session (and run `/reload` in an open chat or `hermes gateway restart` "
+        "if a running gateway needs the new .env key)."
+    )
     return 0
 
 
@@ -1877,6 +2004,11 @@ def _setup_cli(parser):
         ),
     )
     ensure.add_argument("--json", action="store_true", dest="json_output")
+    reload_cmd = commands.add_parser(
+        "reload",
+        help="Ask a running modern Hermes gateway to reload profile plugins without restarting",
+    )
+    reload_cmd.add_argument("--json", action="store_true", dest="json_output", help="Emit compact JSON")
     commands.add_parser("guide", help="Show local usage guidance")
     test = commands.add_parser("test", help="Run the explicitly billed live provider test")
     test.add_argument("--human", action="store_true", dest="human_output", help="Show a brief connectivity result")
