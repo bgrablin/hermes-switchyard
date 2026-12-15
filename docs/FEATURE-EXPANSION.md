@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Retrieved-text screen | Locally withholds session-search cards with explicit instruction-override or role-spoof indicators, including provider-failure fallback. Stops the DOM loop on the same indicators in its observations. | Enforcement off; search indicators shadow-only |
 | Catalog review | `hermes switchyard scan-catalog PATH` reads a local package or MCP config directory and reports content hashes, rule locations, and coverage gaps. | Explicit command only |
-| Consequential tool gate | Requests native human approval on code-defined credential, deletion, or irreversible-operation indicators. | Off |
+| Consequential tool gate | Experimental (leave off for everyday use). Requests native human approval on code-defined credential, deletion, or irreversible-operation indicators; can trigger repeated invocation-only prompts when a safe preview cannot be shown. | Off (experimental) |
 | Smart approval provider | Six typed Jev questions feed a deterministic APPROVE/DENY/ESCALATE decision for native `auxiliary.approval`. | Off; separate provider selection required |
 | Repeated output compaction | Replaces consecutive identical successful-terminal-output lines with one line and an explicit repetition count. | Off |
 | Cross-tool stuck advice | After three errors across at least two tools, asks once whether they share an unresolved prerequisite. A strong answer adds advice. | Off |
@@ -31,7 +31,7 @@ Settings live under `plugins.entries.hermes-switchyard.settings`:
 
 ```yaml
 retrieved_screen_enabled: true
-consequential_tool_gate: true
+# consequential_tool_gate: false  # experimental; leave off for everyday use
 repeated_output_compaction: true
 cross_tool_stuck_detection: true
 browser_plan_cache: true
@@ -40,13 +40,17 @@ browser_plan_cache: true
 Start a fresh session after changing settings. These switches are independent.
 The two new native tool hooks have no registered listeners when disabled.
 
-`pre_tool_call` covers `terminal`, `execute_code`, `write_file`, `patch`, and
-`delegate_task`. Hermes' `approve` directive means **request human approval**;
-it never means this plugin approved execution. Persistent approval keys bind the
-tool and entire bounded input; incomplete inspection uses an invocation-only key.
-Native permissions still apply.
-Hermes may ignore a failed or timed-out plugin hook, so this additive check is
-not a complete authorization boundary.
+`consequential_tool_gate` is **experimental**—leave it off for everyday use.
+When enabled, `pre_tool_call` inspects arguments on every tool call and covers
+`terminal`, `execute_code`, `write_file`, `patch`, and `delegate_task`. Hermes'
+`approve` directive means **request human approval**; it never means this plugin
+approved execution. Normal prompts bind persistent approval keys to the tool and
+identical bounded input; when a complete safe preview cannot be shown (for
+example, oversized/uninspectable inputs or redaction/truncation limits),
+approval applies only to this invocation even if Session or Always is selected,
+which can cause extra, repeated approval prompts. Native permissions still
+apply. Hermes may ignore a failed or timed-out plugin hook, so this additive
+check is not a complete authorization boundary.
 
 Python and shell parsing rules for `consequential_tool_gate`:
 

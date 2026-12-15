@@ -14,6 +14,7 @@
 - **Cache-locked compaction scoring and excerpt guards (#313).** Policy-rejected blocks stay verbatim while cached, incomplete score batches fail closed, opt-in excerpt consent is rechecked before dispatch, and `compaction-history.jsonl` records payload modes and typed errors.
 - **Local history compatibility and validation (#313, #320, #325).** Downgrading to `v0.7.0` drops `receipt-history.jsonl` rows with `setup_needed` (rejected by earlier versions too) and `compaction-history.jsonl` rows with `payload_mode` or `hosted_error_detail` on compaction. Current versions refuse symlinks, reparse points, and unsafe parents for `receipt-history.jsonl`, skip directory creation on reads, and drop malformed `effort-history.jsonl` lines while keeping valid `v0.5.4` and `v0.7.0` records.
 - **Contributor checks and CI (#304, #306, #313, #319, #321, #322, #323, #324).** Added Windows PR runs, Plugin Doctor drift gating, `scripts/dev_check.py`, a standalone offline `tests/e2e/` notice harness outside required CI, dynamic Action pin checks with Dependabot cooldown and grouping (`setup-uv` 10.4.2), Ruff `B033`, and stricter test import guards.
+- Mark `consequential_tool_gate` as experimental in `plugin.yaml`, documentation, and the operations skill, recommending leaving it off for everyday use and noting that withheld/uninspectable previews trigger invocation-only approvals even when Session or Always is selected (runtime behavior and `default: false` are unchanged).
 
 ### Fixed
 
