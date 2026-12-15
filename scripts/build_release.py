@@ -104,6 +104,7 @@ RELEASE_FILES = (
     "hermes_switchyard/desktop_model_apply.py",
     "hermes_switchyard/destination_policy.py",
     "hermes_switchyard/host_compat.py",
+    "hermes_switchyard/jev_proxy.py",
     "hermes_switchyard/legacy_cleanup.py",
     "hermes_switchyard/model_policy.py",
     "hermes_switchyard/model_route_adapter.py",

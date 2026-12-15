@@ -18,6 +18,12 @@ optional_env:
     description: Direct TypeSafe API key; preferred for the lowest-latency Jev route
     url: https://console.typesafe.ai/keys
     secret: true
+  - name: SWITCHYARD_JEV_HTTPS_PROXY
+    description: "Optional operator proxy for outbound Jev HTTPS calls (http:// or https:// URL, optional user:password). Off when unset; ambient HTTPS_PROXY is ignored."
+    secret: true
+  - name: SWITCHYARD_JEV_NO_PROXY
+    description: "Optional comma-separated hosts or domain suffixes that skip SWITCHYARD_JEV_HTTPS_PROXY and connect directly. The Jev destination is always one of the fixed Jev hosts."
+    secret: false
 provides_tools:
   - jev_assess
   - jev_computer_use
@@ -46,6 +52,7 @@ config_schema:
   speculative_verification_recipes: {type: list, default: [], description: "Up to 24 operator-approved recipes with an id, version, public or sanitized description, terminal command, argv list, and relative input paths or globs. Optional env_keys and timeout_seconds control subprocess execution.", label: "Verification recipes"}
   typesafe_api_key: {type: str, secret: true, env: TYPESAFE_API_KEY, description: "Direct TypeSafe API key (preferred for lowest-latency Jev calls). Stored in your Hermes profile .env, never config.yaml. After saving in Desktop or plugins config (Hermes 0.21.6+), run `hermes switchyard ensure-toolsets` and start a fresh session (restart the gateway if used).", label: "TypeSafe API key"}
   openrouter_api_key: {type: str, secret: true, env: OPENROUTER_API_KEY, description: "OpenRouter API key for Jev Decisions (optional when TYPESAFE_API_KEY is set). Stored in your Hermes profile .env, never config.yaml. After saving in Desktop or plugins config (Hermes 0.21.6+), run `hermes switchyard ensure-toolsets` and start a fresh session (restart the gateway if used).", label: "OpenRouter API key"}
+  jev_https_proxy: {type: str, secret: true, env: SWITCHYARD_JEV_HTTPS_PROXY, description: "Opt-in (default unset: direct connections). Operator proxy for outbound Jev HTTPS calls: http:// or https:// URL with optional user:password, reached with CONNECT and verified TLS to the fixed Jev host (and to the proxy for https://). The proxy is also contacted; a TLS-inspecting proxy whose CA you trust can read the Jev API key and payloads, so use only a proxy you trust. Stored in your Hermes profile .env, never config.yaml, and never accepted from tool arguments. A bad value or proxy setup failure fails the call and never falls back to a direct connection. Start a fresh session after changing it.", label: "Jev HTTPS proxy (opt-in)"}
   retrieved_screen_enabled: {type: bool, default: false, description: "Opt-in (default off). Enable local instruction-pattern screening in session-search cards and DOM observations. Performance/UX note: adds per-card/DOM regex checks and may withhold results on false positives. When off, search receipts retain shadow indicators without withholding evidence and DOM behavior is unchanged.", label: "Screen retrieved text (opt-in)"}
   browser_plan_cache:
     type: bool
