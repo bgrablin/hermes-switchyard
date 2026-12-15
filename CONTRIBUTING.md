@@ -68,7 +68,10 @@ Use the repository pull request template (`.github/PULL_REQUEST_TEMPLATE.md`) wh
 In the description:
 
 - describe the behavior you changed and the checks you ran;
-- state any test boundary that remains.
+- state any test boundary that remains;
+- for every PR that changes user-visible behavior (including operator-facing docs or behavior outside code paths), add or update a brief user-oriented bullet under `## Unreleased` in `CHANGELOG.md` in the same PR.
+
+Changes strictly to tests, CI/workflows, contributor docs, or internal scripts do not need filler changelog bullets. When a PR touches shipped plugin surfaces (`hermes_switchyard/`, bundled skills, `__init__.py`, `plugin.yaml`, `desktop/`, or install/setup/configuration guides) without changing user-visible behavior, include one visible standalone line in the PR description explaining why (`Changelog: internal-only — <specific reason>`). The standalone read-only `PR changelog check` workflow (`scripts/ci/check_pr_changelog.py`) mechanically verifies changelog evidence (or that internal-only rationale) on pull request updates and description edits when a PR touches those shipped surfaces; user-visible changes outside those paths (such as `README.md` or other docs) remain covered by the PR template and PR review.
 
 Be explicit when:
 
