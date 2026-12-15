@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -66,6 +67,7 @@ class CacheEvidence:
     cached_tokens: int | None
     uncached_input_tokens: int | None
     unavailable_reason: str | None
+    expires_at: float | None
 
 
 def _token_count(value: Any) -> int:
@@ -135,14 +137,18 @@ def parse_cache_context(raw: Any) -> CacheEvidence:
     if ttl == 0:
         raise ValueError("cache_context.ttl_seconds must be positive")
 
+    lifetime = min(ttl, CACHE_EVIDENCE_MAX_AGE_SECONDS) if ttl is not None else CACHE_EVIDENCE_MAX_AGE_SECONDS
+    expires_at = None
     reason = None
     if phase != "warm" or age is None or cached is None:
         reason = "cache_context_incomplete" if phase in (None, "warm") else f"cache_phase_{phase}"
-    elif age >= min(ttl if ttl is not None else CACHE_EVIDENCE_MAX_AGE_SECONDS, CACHE_EVIDENCE_MAX_AGE_SECONDS):
+    elif age >= lifetime:
         reason = "stale_cache_context"
     elif cached == 0:
         reason = "zero_cached_tokens"
-    return CacheEvidence(identifier, cached, uncached, reason)
+    else:
+        expires_at = time.monotonic() + (lifetime - age)
+    return CacheEvidence(identifier, cached, uncached, reason, expires_at)
 
 
 PricingLookup = Callable[[str, str, str], ModelPricing | None]
@@ -263,6 +269,10 @@ def evaluate_model_route_cache_advice(
             return advice
     current_price = _route_pricing(current)
     alternative_price = _route_pricing(alternative)
+    # Scoring and local rate lookup both consume the remaining cache lifetime.
+    if evidence.expires_at is None or time.monotonic() >= evidence.expires_at:
+        advice["reason"] = "stale_cache_context"
+        return advice
     if current_price is None or alternative_price is None:
         advice["reason"] = "missing_model_rate"
         return advice

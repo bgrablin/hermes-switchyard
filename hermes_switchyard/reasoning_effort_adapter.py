@@ -2375,13 +2375,27 @@ class ReasoningEffortController:
             if kind == "write":
                 state.turn_wrote = True
 
-    def _publish(self, receipt: Mapping[str, Any], state: _SessionEffortState) -> dict[str, Any]:
+    def _publish(
+        self,
+        receipt: Mapping[str, Any],
+        state: _SessionEffortState,
+        *,
+        sent_request: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         global _LAST_RECEIPT, _LAST_RECEIPT_OWNER
         payload = dict(receipt)
         # Host request/route metadata for post_api_request usage; kept out of receipts and records.
         api_request_id = payload.pop("_api_request_id", None)
-        cache_cost_request = payload.pop("_cache_cost_request", None)
+        cost_route = payload.pop("_cache_cost_route", None)
         payload.pop("_previous_cache_observation", None)
+        # A failed decision can still be followed by a successful model request.
+        # Fingerprint only the high payload actually sent, including unchanged retries.
+        cache_cost_request = None
+        if cost_route is not None and sent_request is not None and payload.get("effort") == "high":
+            prefix = prompt_prefix(sent_request)
+            if prefix is not None:
+                cache_cost_request = (cost_route, prefix, self._clock())
+                state.cache_cost_request_id = _identifier(api_request_id)
         with _LAST_RECEIPT_LOCK:
             if payload.get("session_id") not in self._retired_sessions:
                 _LAST_RECEIPT = dict(payload)
@@ -3140,6 +3154,7 @@ class ReasoningEffortController:
         requested: str | None,
         base: Mapping[str, Any],
         extra: Mapping[str, Any] | None = None,
+        sent_request: Mapping[str, Any] | None = None,
     ) -> None:
         receipt = {
             **base,
@@ -3152,7 +3167,7 @@ class ReasoningEffortController:
         }
         if extra:
             receipt.update(extra)
-        self._publish(receipt, state)
+        self._publish(receipt, state, sent_request=sent_request)
         return None
 
     def on_llm_request(
@@ -3315,6 +3330,8 @@ class ReasoningEffortController:
             if requested_wire not in ladder:
                 # Host sent a level outside the route ladder after clamp — preserve.
                 return self._unchanged(state, reason="no_room", requested=requested, base=base)
+            if self.cache_cost_protection and not state.delegated and _identifier(base.get("_api_request_id")) is not None:
+                base["_cache_cost_route"] = effort_cache_route(provider, model, api_mode, base_url, raw_request)
             cap_index = ladder.index(requested_wire)
             if self.allow_raise and state.turn_raise in ladder and ladder.index(state.turn_raise) > cap_index:
                 # A raise after a failed tool holds for the rest of the turn: no mid-turn drop.
@@ -3475,12 +3492,15 @@ class ReasoningEffortController:
                         requested=requested,
                         base=base,
                         extra=extra,
+                        sent_request=raw_request,
                     )
                 effort = str(choice.get("effort"))
                 if effort not in candidates:
                     state.choice_effort = None
                     state.turn_stakes = None
-                    return self._unchanged(state, reason="invalid_choice", requested=requested, base=base)
+                    return self._unchanged(
+                        state, reason="invalid_choice", requested=requested, base=base, sent_request=raw_request
+                    )
                 state.choice_effort = effort
                 state.turn_stakes = _finite_or_none(choice.get("stakes"))
                 state.turn_decisions.append(effort)
@@ -3535,7 +3555,9 @@ class ReasoningEffortController:
                     effort = state.step_choice
                     receipt = {**base, "status": "cached", "reason_code": "cached"}
                 elif state.choice_effort is None:
-                    return self._unchanged(state, reason="cached_unchanged", requested=requested, base=base)
+                    return self._unchanged(
+                        state, reason="cached_unchanged", requested=requested, base=base, sent_request=raw_request
+                    )
                 else:
                     effort = state.choice_effort
                     reason = (
@@ -3570,12 +3592,7 @@ class ReasoningEffortController:
     ) -> dict[str, Any] | None:
         """Apply *effort* to the request and publish the receipt; the caller holds ``state.lock``."""
         previous_cache = receipt.pop("_previous_cache_observation", None)
-        request_id = _identifier(receipt.get("_api_request_id"))
-        cost_route = (
-            effort_cache_route(provider, model, api_mode, base_url, raw_request)
-            if self.cache_cost_protection and not state.delegated and request_id is not None
-            else None
-        )
+        cost_route = receipt.get("_cache_cost_route")
         if (
             cost_route is not None and requested == receipt.get("cap") == "high"
             and effort == "low" and previous_cache is not None
@@ -3620,11 +3637,6 @@ class ReasoningEffortController:
             capabilities=capabilities,
             capability_resolver=self._capabilities,
         )
-        if cost_route is not None and effort == "high":
-            prefix = prompt_prefix(modified)
-            if prefix is not None:
-                receipt["_cache_cost_request"] = (cost_route, prefix, self._clock())
-                state.cache_cost_request_id = request_id
         receipt["applied"] = self._effort_changed(raw_request, modified, provider, api_mode)
         result = None
         if modified == dict(raw_request):
@@ -3641,7 +3653,7 @@ class ReasoningEffortController:
         # usage accounting can observe it. Publication cannot undo the decision.
         if receipt.get("session_id") in self._retired_sessions:
             return self._unchanged(state, reason="session_deleted", requested=requested, base=receipt)
-        self._publish(receipt, state)
+        self._publish(receipt, state, sent_request=modified)
         return result
 
     # -- step-level adaptation ------------------------------------------------

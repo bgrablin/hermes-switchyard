@@ -218,6 +218,32 @@ class ModelRoutingCacheAdviceTests(unittest.TestCase):
         tiered[1]["pricing"].update(tier_threshold_tokens=9_000, input_above=2)
         self.assertEqual(self.recommend(registry=tiered)["cache_advice"]["cold_prefix_cost"], 0.02)
 
+    def test_cache_evidence_must_still_be_fresh_after_scoring(self):
+        for age, ttl, elapsed, expected in (
+            (299, 300, 0.5, "warm"),
+            (299, 300, 2, "cold"),
+            (299, 3600, 1, "cold"),
+            (4.5, 5, 0.5, "cold"),
+        ):
+            with self.subTest(age=age, ttl=ttl, elapsed=elapsed), mock.patch("time.monotonic", return_value=10) as clock:
+                class TimedClient(FitClient):
+                    def decide(self, *args, **kwargs):
+                        clock.return_value += elapsed
+                        return super().decide(*args, **kwargs)
+
+                result = self.recommend(
+                    client=TimedClient(), deadline_seconds=10,
+                    cache_context={**CONTEXT, "age_seconds": age, "ttl_seconds": ttl},
+                )
+                self.assertEqual(result["selected"], expected)
+                self.assertIs(result["applied"], False)
+                self.assertEqual(result["request_count"], 1)
+                if expected == "cold":
+                    self.assertEqual(result["cache_advice"]["reason"], "stale_cache_context")
+                    self.assertFalse(result["cache_advice"]["protected"])
+                    self.assertNotIn("incremental_cold_input_cost", result["cache_advice"])
+                    self.assertNotIn("alternative_selected", result)
+
     def test_unavailable_prefix_evidence_leaves_normal_advice(self):
         for evidence, reason in (
             (None, "no_cache_evidence"),
@@ -350,6 +376,57 @@ class EffortReplayTests(unittest.TestCase):
                         self.assertNotIn("Synthetic stable system prefix", json.dumps(receipt))
                     else:
                         self.assertEqual(expected, "low")
+
+    def test_timeout_preserves_wire_and_uses_subsequent_model_usage(self):
+        for case in ("matched", "cached_unchanged", "no_usage", "wrong_request", "opted_out"):
+            with self.subTest(case=case):
+                controller, client = self.controller(enabled=case != "opted_out")
+                client.error = TimeoutError()
+                capture_turn(controller, session_id=SESSION, task_id=SESSION, turn_id="t1")
+                payload = request()
+                attempts = ("r1", "retry") if case == "cached_unchanged" else ("r1",)
+                for request_id in attempts:
+                    result = controller.on_llm_request(
+                        payload, session_id=SESSION, task_id=SESSION, turn_id="t1", api_request_id=request_id, **ROUTE,
+                    )
+                    self.assertIsNone(result)
+                    self.assertEqual(payload, request())
+                    receipt = last_receipt()
+                    reason = "cached_unchanged" if request_id == "retry" else "kept_requested_on_jev_timeout"
+                    self.assertEqual(receipt["reason_code"], reason)
+                    self.assertEqual(receipt["effort"], "high")
+                    self.assertFalse(receipt["applied"])
+                    self.assertFalse(any(key.startswith("_") for key in receipt))
+                    self.assertNotIn("Synthetic stable system prefix", json.dumps(receipt))
+                if case != "no_usage":
+                    self.usage(controller, 3_502, request_id="other" if case == "wrong_request" else attempts[-1])
+                followup = self.send(controller, request(followup=True), "t2", "r2", text="thanks")
+                self.assertEqual(len(client.calls), 1)
+                if case in ("matched", "cached_unchanged"):
+                    self.assertEqual(followup, "high")
+                    self.assertEqual(last_receipt()["reason_code"], CACHE_COST_PROTECTED_REASON)
+                    self.assertEqual(last_receipt()["cache_advice"]["incremental_cold_input_cost"], 0.0066538)
+                else:
+                    self.assertEqual(followup, "low")
+
+    def test_pinned_and_delegated_high_requests_do_not_capture_prefixes(self):
+        for pinned in (True, False):
+            with self.subTest(pinned=pinned):
+                controller, client = self.controller()
+                if pinned:
+                    controller.set_mode("pinned", session_id=SESSION)
+                with mock.patch("hermes_switchyard.reasoning_effort_adapter.prompt_prefix") as fingerprint:
+                    result = controller.on_llm_request(
+                        request(), session_id=SESSION, task_id=SESSION if pinned else "child",
+                        turn_id="t1", api_request_id="r1", **ROUTE,
+                    )
+                self.assertIsNone(result)
+                self.assertFalse(client.calls)
+                fingerprint.assert_not_called()
+                self.usage(controller, 3_502)
+                if pinned:
+                    controller.set_mode("auto", session_id=SESSION)
+                self.assertEqual(self.send(controller, request(followup=True), "t2", "r2", text="thanks"), "low")
 
     def test_missing_stale_changed_or_unmatched_read_does_not_hold(self):
         for case in (
