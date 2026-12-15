@@ -1060,6 +1060,7 @@ EFFORT_HISTORY_LOCK_NAME = "effort-history.lock"
 EFFORT_HISTORY_SCHEMA = 1
 EFFORT_HISTORY_MAX_RECORDS = 2_000
 EFFORT_HISTORY_MAX_BYTES = 2 * 1024 * 1024
+EFFORT_HISTORY_MAX_RECORD_CHARS = 4_096
 # Records appended past the cap before one compaction trims back to it; a compaction
 # also leaves an eighth of the byte cap free. Appends in between are one write each.
 EFFORT_HISTORY_COMPACT_SLACK_RECORDS = 250
@@ -3679,8 +3680,9 @@ class ReasoningEffortController:
 # Decision records and statistics
 # ---------------------------------------------------------------------------
 
+_EFFORT_MODE_SET = frozenset(EFFORT_MODES)
 _RECORD_ENUMS = {
-    "mode": frozenset(EFFORT_MODES),
+    "mode": _EFFORT_MODE_SET,
     "requested": ALLOWED_EFFORTS,
     "sent": ALLOWED_EFFORTS,
     "cap": ALLOWED_EFFORTS,
@@ -3690,16 +3692,66 @@ _RECORD_ENUMS = {
 def _finite_or_none(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
-    return round(number, 4) if number == number and number not in (float("inf"), float("-inf")) else None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return round(number, 4) if math.isfinite(number) else None
+
+
+def _finite_nonneg_number(value: Any) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _finite_nonneg_rounded(value: Any) -> float | None:
+    number = _finite_nonneg_number(value)
+    return round(number, 4) if number is not None else None
 
 
 _JEV_PROVIDERS = {DEFAULT_ENDPOINT: "openrouter", TYPESAFE_ENDPOINT: "typesafe"}
+_JEV_PROVIDER_VALUES = frozenset(_JEV_PROVIDERS.values())
 # Record field -> main-model post_api_request usage keys (Hermes canonical name first).
 _CACHE_USAGE_FIELDS = {
     "cache_read_input_tokens": ("cache_read_tokens", "cache_read_input_tokens"),
     "cache_creation_input_tokens": ("cache_write_tokens", "cache_creation_input_tokens"),
 }
+# Base schema-1 fields written since v0.5.4; ``stakes`` was added in v0.5.5 and
+# accounting / cache fields in v0.6.2, so all six remain optional on readback.
+EFFORT_RECORD_REQUIRED_FIELDS = frozenset(
+    {
+        "schema",
+        "recorded_at",
+        "session_id",
+        "turn_id",
+        "model",
+        "mode",
+        "requested",
+        "sent",
+        "cap",
+        "reason_code",
+        "jev_called",
+        "jev_latency_ms",
+        "confidence",
+        "stuck",
+    }
+)
+EFFORT_RECORD_OPTIONAL_FIELDS = frozenset(
+    {
+        "stakes",
+        "jev_provider",
+        "jev_usage",
+        "jev_cost_usd",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    }
+)
+EFFORT_RECORD_FIELDS = EFFORT_RECORD_REQUIRED_FIELDS | EFFORT_RECORD_OPTIONAL_FIELDS
 
 
 def _cache_usage(usage: Any) -> dict[str, int]:
@@ -3721,7 +3773,7 @@ def _jev_accounting(choice: Mapping[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     if isinstance(choice.get("usage"), Mapping):
         result["jev_usage"] = choice["usage"]
-    if choice.get("jev_provider") in _JEV_PROVIDERS.values():
+    if choice.get("jev_provider") in _JEV_PROVIDER_VALUES:
         result["jev_provider"] = choice["jev_provider"]
     return result
 
@@ -3731,6 +3783,8 @@ def build_effort_record(receipt: Mapping[str, Any], *, now: Any = None) -> dict[
     from . import receipt_history, receipt_state
 
     moment = now or receipt.get("_recorded_at") or datetime.now(timezone.utc)
+    confidence = receipt_state.unit_probability(receipt.get("confidence"))
+    stakes = receipt_state.unit_probability(receipt.get("stakes"))
     record: dict[str, Any] = {
         "schema": EFFORT_HISTORY_SCHEMA,
         "recorded_at": receipt_history.format_timestamp(moment),
@@ -3745,16 +3799,16 @@ def build_effort_record(receipt: Mapping[str, Any], *, now: Any = None) -> dict[
         "cap": receipt.get("cap"),
         "reason_code": receipt_state.safe_identifier(receipt.get("reason_code"), max_length=64),
         "jev_called": receipt.get("jev_called") is True,
-        "jev_latency_ms": _finite_or_none(receipt.get("jev_latency_ms")),
-        "confidence": _finite_or_none(receipt.get("confidence")),
-        "stakes": _finite_or_none(receipt.get("stakes")),
+        "jev_latency_ms": _finite_nonneg_rounded(receipt.get("jev_latency_ms")),
+        "confidence": round(confidence, 4) if confidence is not None else None,
+        "stakes": round(stakes, 4) if stakes is not None else None,
         "stuck": receipt.get("stuck_signal") is True,
     }
     for key, allowed in _RECORD_ENUMS.items():
         if record[key] not in allowed:
             record[key] = None
     # Optional accounting fields; older records omit them.
-    if receipt.get("jev_provider") in _JEV_PROVIDERS.values():
+    if receipt.get("jev_provider") in _JEV_PROVIDER_VALUES:
         record["jev_provider"] = receipt["jev_provider"]
     usage = receipt_state.safe_usage(receipt.get("jev_usage"))
     if usage:
@@ -3769,6 +3823,91 @@ def build_effort_record(receipt: Mapping[str, Any], *, now: Any = None) -> dict[
     return record
 
 
+def _validated_effort_timestamp(record: Any) -> datetime | None:
+    """Validate one effort-history record against schema 1 and return its UTC timestamp."""
+    from . import receipt_history, receipt_state
+
+    if not isinstance(record, dict):
+        return None
+    keys = set(record)
+    if not (EFFORT_RECORD_REQUIRED_FIELDS <= keys <= EFFORT_RECORD_FIELDS):
+        return None
+    if type(record["schema"]) is not int or record["schema"] != EFFORT_HISTORY_SCHEMA:
+        return None
+    stamp = receipt_history.parse_timestamp(record["recorded_at"])
+    if stamp is None:
+        return None
+    session_value = record["session_id"]
+    if session_value is not None and receipt_history.sanitize_session_id(session_value) != session_value:
+        return None
+    turn_value = record["turn_id"]
+    if turn_value is not None and receipt_history.sanitize_turn_id(turn_value) != turn_value:
+        return None
+    model_value = record["model"]
+    if model_value is not None and receipt_state.safe_identifier(model_value) != model_value:
+        return None
+    reason_value = record["reason_code"]
+    if reason_value is not None and receipt_state.safe_identifier(reason_value, max_length=64) != reason_value:
+        return None
+    mode = record["mode"]
+    if mode is not None and (type(mode) is not str or mode not in _EFFORT_MODE_SET):
+        return None
+    for key in ("requested", "sent", "cap"):
+        value = record[key]
+        if value is not None and (type(value) is not str or value not in ALLOWED_EFFORTS):
+            return None
+    if type(record["jev_called"]) is not bool or type(record["stuck"]) is not bool:
+        return None
+    latency = record["jev_latency_ms"]
+    if latency is not None and _finite_nonneg_number(latency) is None:
+        return None
+    confidence = record["confidence"]
+    if confidence is not None and receipt_state.unit_probability(confidence) is None:
+        return None
+    if "stakes" in record:
+        stakes = record["stakes"]
+        if stakes is not None and receipt_state.unit_probability(stakes) is None:
+            return None
+    if "jev_provider" in record:
+        provider = record["jev_provider"]
+        if type(provider) is not str or provider not in _JEV_PROVIDER_VALUES:
+            return None
+    if "jev_usage" in record:
+        usage = record["jev_usage"]
+        if not isinstance(usage, dict) or not usage:
+            return None
+        for usage_key, usage_value in usage.items():
+            if type(usage_key) is not str or usage_key not in receipt_state.USAGE_NUMERIC_KEYS:
+                return None
+            if usage_key == "cost":
+                if usage_value is not None and _finite_nonneg_number(usage_value) is None:
+                    return None
+            elif _finite_nonneg_number(usage_value) is None:
+                return None
+        usage_cost = _finite_nonneg_number(usage.get("cost")) if usage.get("cost") is not None else None
+        if usage_cost is not None:
+            if "jev_cost_usd" not in record:
+                return None
+            cost_value = _finite_nonneg_number(record["jev_cost_usd"])
+            if cost_value is None or cost_value != usage_cost:
+                return None
+        elif "jev_cost_usd" in record:
+            return None
+    elif "jev_cost_usd" in record:
+        return None
+    for field in _CACHE_USAGE_FIELDS:
+        if field in record:
+            token_count = record[field]
+            if type(token_count) is not int or token_count < 0:
+                return None
+    return stamp
+
+
+def validate_effort_record(record: Any) -> bool:
+    """Return True only when ``record`` strictly matches closed effort-history schema 1."""
+    return _validated_effort_timestamp(record) is not None
+
+
 def effort_history_path(data_dir: Any = None) -> Path | None:
     from . import receipt_state
 
@@ -3776,6 +3915,24 @@ def effort_history_path(data_dir: Any = None) -> Path | None:
         return Path(data_dir) / EFFORT_HISTORY_FILE_NAME
     resolved = receipt_state._plugin_data_dir()
     return resolved / EFFORT_HISTORY_FILE_NAME if resolved is not None else None
+
+
+def _readonly_effort_history_path(data_dir: Any = None) -> Path | None:
+    """Resolve ``effort-history.jsonl`` for read-only lookups without creating directories."""
+    from . import receipt_state
+    from .automatic import _active_hermes_home
+
+    if data_dir is not None:
+        return Path(data_dir) / EFFORT_HISTORY_FILE_NAME
+    home = _active_hermes_home()
+    if home is None:
+        home = receipt_state._hermes_home()
+    if home is None:
+        return None
+    plugin_data_root = home / "plugin-data"
+    if not _is_history_dir(plugin_data_root):
+        return None
+    return plugin_data_root / receipt_state.PLUGIN_NAME / EFFORT_HISTORY_FILE_NAME
 
 
 def _is_history_file(info: os.stat_result) -> bool:
@@ -3814,7 +3971,8 @@ def append_effort_record(
     """Append one decision record to the bounded history; never raises.
 
     A normal call is one ``O_APPEND`` write. The file is rewritten only when it would
-    pass ``max_bytes`` or holds ``max_records + slack_records`` lines.
+    pass ``max_bytes`` or holds ``max_records + slack_records`` lines. Compaction drops
+    invalid or malformed lines and canonically re-encodes retained schema-1 records.
     """
     try:
         global _LAST_EFFORT_LINE_COUNT
@@ -3823,13 +3981,18 @@ def append_effort_record(
         path = effort_history_path(data_dir)
         if path is None:
             return False
+        record = build_effort_record(receipt, now=now)
+        if not validate_effort_record(record):
+            return False
         encoded = json.dumps(
-            build_effort_record(receipt, now=now),
+            record,
             ensure_ascii=True,
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,
         )
+        if len(encoded) > EFFORT_HISTORY_MAX_RECORD_CHARS or len(encoded) + 1 > max_bytes:
+            return False
         # Refuse a symlinked or junctioned data directory before the lock file is created in it.
         if not _is_history_dir(receipt_state._ensure_private_dir(path.parent)):
             return False
@@ -3861,9 +4024,28 @@ def append_effort_record(
                     size = before.st_size + len(encoded) + 1
                     _LAST_EFFORT_LINE_COUNT = (key, before.st_dev, before.st_ino, size, count + 1)
                     return True
-            lines = receipt_history._read_lines(path, max_bytes) if before is not None else []
-            lines.append(encoded)
-            kept = receipt_history._trim(lines, max_records, max_bytes - max_bytes // 8)
+            raw_lines = receipt_history._read_lines(path, max_bytes) if before is not None else []
+            valid_lines: list[str] = []
+            for line in raw_lines:
+                if len(line) > EFFORT_HISTORY_MAX_RECORD_CHARS:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if validate_effort_record(parsed):
+                    valid_lines.append(
+                        json.dumps(
+                            parsed,
+                            ensure_ascii=True,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        )
+                    )
+            valid_lines.append(encoded)
+            compact_bytes = max(len(encoded) + 1, max_bytes - max_bytes // 8)
+            kept = receipt_history._trim(valid_lines, max_records, compact_bytes)
             if not receipt_history._write_lines(path, kept):
                 return False
             after = path.lstat()
@@ -3876,7 +4058,7 @@ def append_effort_record(
 def read_effort_history(*, data_dir: Any = None, since: Any = None, now: Any = None) -> list[dict[str, Any]]:
     from . import receipt_history
 
-    path = effort_history_path(data_dir)
+    path = _readonly_effort_history_path(data_dir)
     if path is None or not _is_history_dir(path.parent):
         return []
     try:
@@ -3888,17 +4070,18 @@ def read_effort_history(*, data_dir: Any = None, since: Any = None, now: Any = N
     records: list[dict[str, Any]] = []
     cutoff = None
     if since is not None:
-        cutoff = (now or datetime.now(timezone.utc)) - since
+        moment = now or datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        cutoff = moment - since
     for line in receipt_history._read_lines(path, EFFORT_HISTORY_MAX_BYTES):
-        if len(line) > 4096:
+        if len(line) > EFFORT_HISTORY_MAX_RECORD_CHARS:
             continue
         try:
             record = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if not isinstance(record, dict) or record.get("schema") != EFFORT_HISTORY_SCHEMA:
-            continue
-        stamp = receipt_history.parse_timestamp(record.get("recorded_at"))
+        stamp = _validated_effort_timestamp(record)
         if stamp is None:
             continue
         if cutoff is not None and stamp < cutoff:
@@ -3928,9 +4111,9 @@ def compute_effort_stats(records: Sequence[Mapping[str, Any]], *, truncated: boo
                 unchanged += 1
     jev = [item for item in items if item.get("jev_called") is True]
     latencies = [
-        float(item["jev_latency_ms"])
+        latency
         for item in jev
-        if isinstance(item.get("jev_latency_ms"), (int, float)) and not isinstance(item.get("jev_latency_ms"), bool)
+        if (latency := _finite_nonneg_number(item.get("jev_latency_ms"))) is not None
     ]
     from . import receipt_state
 
@@ -3942,7 +4125,13 @@ def compute_effort_stats(records: Sequence[Mapping[str, Any]], *, truncated: boo
     stamps = sorted(str(item["recorded_at"]) for item in items if isinstance(item.get("recorded_at"), str))
     return {
         "records": len(items),
-        "sessions": len({item.get("session_id") for item in items if item.get("session_id")}),
+        "sessions": len(
+            {
+                item["session_id"]
+                for item in items
+                if type(item.get("session_id")) is str and item["session_id"]
+            }
+        ),
         "by_mode": dict(sorted(Counter(str(item.get("mode")) for item in items).items())),
         "by_reason": dict(sorted(Counter(str(item.get("reason_code")) for item in items).items())),
         "requested_levels": dict(sorted(Counter(str(item.get("requested")) for item in items).items())),
@@ -3984,7 +4173,7 @@ def is_effort_window_truncated(
 def effort_stats(*, since: Any = None, data_dir: Any = None, now: Any = None) -> dict[str, Any]:
     from . import receipt_history
 
-    path = effort_history_path(data_dir)
+    path = _readonly_effort_history_path(data_dir)
     file_size = None
     if path is not None:
         try:
@@ -3996,7 +4185,10 @@ def effort_stats(*, since: Any = None, data_dir: Any = None, now: Any = None) ->
     retained = read_effort_history(data_dir=data_dir)
     records = retained
     if since is not None:
-        cutoff = (now or datetime.now(timezone.utc)) - since
+        moment = now or datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        cutoff = moment - since
         records = [
             item for item in retained
             if (stamp := receipt_history.parse_timestamp(item.get("recorded_at"))) is not None and stamp >= cutoff
