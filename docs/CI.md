@@ -29,7 +29,7 @@ Each pinned compatibility matrix job:
 1. Fetches Hermes Agent at `2e0157dd930767521e3f9ed1a7f61a7b59a0576d` into the runner's temporary directory outside the candidate workspace.
 2. Creates a venv outside the Hermes checkout with `uv venv`.
 3. Installs the pinned checkout from the upstream lockfile with `uv sync --frozen --extra all --extra anthropic`.
-4. Runs `hermes plugins validate --json` and `hermes plugins doctor --ci` against this candidate.
+4. Runs `hermes plugins validate --json` and `scripts/ci/check_plugin_doctor.py --no-raw-output` against this candidate. The Doctor drift check calls Hermes' public `hermes_cli.plugin_dev.doctor_plugin` once, verifies the imported Doctor module comes from the checked-out pin, suppresses direct Doctor stdout/stderr/logging during the call in CI mode, prints and writes only a closed-set JSON receipt (fixed codes, bounded counts, known identifiers, and the four known opt-in hook warnings) to `plugin-doctor.json`, and fails on Doctor errors, unexpected warnings, or default hook count drift. Omit `--no-raw-output` (or pass `--log`) locally when you want raw Doctor text for diagnostics.
 5. Runs `scripts/ci/check_native_hermes.py`, which uses Hermes' real manifest parser, directory loader, registration path, registry entries, and tool schemas. This proves every declared tool is registered with a well-formed schema; it does not call a handler.
 6. Runs `scripts/ci/check_native_tool_invocation.py`, which loads the same real registry entries and calls all seven registered handlers (`jev_skill_select`, `jev_skill_select_many`, `jev_model_route`, `jev_assess`, `jev_model_route_approved`, `jev_session_search_rerank`, and `jev_computer_use`). Jev decisions use a synthetic HTTPS transport; computer-use actions use an in-memory synthetic native dispatcher that rejects every unexpected target instead of forwarding it to the host. No live network call, GUI action, credential, or cost; it exercises the real handler closures and validates meaningful terminal outcomes. A synthetic fixture does not prove live Jev or desktop behavior; those remain separate manual contracts.
 7. Runs the plugin's offline tests with that native Hermes Python, so the native parser test cannot become a green import skip.
@@ -45,7 +45,13 @@ HERMES_VENV="$(mktemp -d)/hermes-switchyard-ci-venv"
 uv venv "$HERMES_VENV" --python 3.14
 UV_NO_CONFIG=1 UV_PROJECT_ENVIRONMENT="$HERMES_VENV" uv sync --project "$HERMES_SOURCE_ROOT" --frozen --python 3.14 --extra all --extra anthropic
 HERMES_HOME="$(mktemp -d)" "$HERMES_VENV/bin/hermes" plugins validate --json "$SWITCHYARD_ROOT"
-HERMES_HOME="$(mktemp -d)" "$HERMES_VENV/bin/hermes" plugins doctor --ci "$SWITCHYARD_ROOT"
+DOCTOR_REPORT="$(mktemp)"
+HERMES_HOME="$(mktemp -d)" "$HERMES_VENV/bin/python" "$SWITCHYARD_ROOT/scripts/ci/check_plugin_doctor.py" \
+  --plugin-root "$SWITCHYARD_ROOT" \
+  --upstream-root "$HERMES_SOURCE_ROOT" \
+  --upstream-sha 2e0157dd930767521e3f9ed1a7f61a7b59a0576d \
+  --no-raw-output \
+  --report "$DOCTOR_REPORT"
 REPORT="$(mktemp)"
 HERMES_HOME="$(mktemp -d)" "$HERMES_VENV/bin/python" "$SWITCHYARD_ROOT/scripts/ci/check_native_hermes.py" \
   --plugin-root "$SWITCHYARD_ROOT" \
