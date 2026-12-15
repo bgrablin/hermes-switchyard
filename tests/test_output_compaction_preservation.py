@@ -20,6 +20,18 @@ def result(**extra):
                        "exit_code": 0, "stderr": "", **extra})
 
 
+PROGRESS_LINE = "Waiting for fixture service checkpoint 07\n"
+PROGRESS_FOOTER = "All tests ok."
+PROGRESS_TEXT = PROGRESS_LINE * 120 + PROGRESS_FOOTER
+CSV_TEXT = "1234567890\n" * 400 + "9876543210"
+assert len(PROGRESS_LINE.rstrip("\n")) == 41 and len(PROGRESS_FOOTER) == 13
+assert len(PROGRESS_TEXT) == 5053 and len(CSV_TEXT) == 4410
+
+
+def envelope(text, **extra):
+    return json.dumps({"output": text, "exit_code": 0, "error": None, **extra})
+
+
 class PreservationTests(unittest.TestCase):
     def setUp(self):
         from hermes_switchyard.output_pruning import OutputCompactionGuard
@@ -145,6 +157,130 @@ class PreservationTests(unittest.TestCase):
         self.assertIsNone(self.prune(task_id="k" * 129, turn_id="t-ok"))
 
 
+class TerminalRowFidelityTests(unittest.TestCase):
+    """Exact lines and machine-readable rows survive, ordinary progress logs still shrink (#350)."""
+
+    NEUTRAL = "Report the final status."
+
+    def setUp(self):
+        from hermes_switchyard.output_pruning import OutputCompactionGuard
+
+        self.guard = OutputCompactionGuard()
+        self.scope = {"session_id": "session", "task_id": "task", "turn_id": "turn"}
+
+    def prune(self, text, request=NEUTRAL, args=None, **extra):
+        self.guard.capture(user_message=request, **self.scope)
+        return self.guard.prune(tool_name="terminal", status="ok", result=envelope(text, **extra),
+                                args=args, **self.scope)
+
+    def test_exact_line_request_keeps_every_progress_line(self):
+        self.assertIsNone(self.prune(PROGRESS_TEXT, "Return every line exactly as emitted."))
+
+    def test_csv_ready_request_keeps_every_row(self):
+        self.assertIsNone(self.prune(CSV_TEXT, "Give me the rows in a CSV-ready format."))
+
+    def test_unchanged_results_keep_exact_row_counts(self):
+        for text, request, rows in ((PROGRESS_TEXT, "Return every line exactly as emitted.", 121),
+                                    (CSV_TEXT, "Give me the rows in a CSV-ready format.", 401)):
+            with self.subTest(rows=rows):
+                raw = envelope(text)
+                out = self.prune(text, request) or raw
+                self.assertEqual(out, raw)
+                self.assertEqual(len(json.loads(out)["output"].splitlines()), rows)
+
+    def test_exactness_and_data_cues_in_user_request_preserve_output(self):
+        for request in ("Show all lines.", "I need each row.", "Give me NDJSON.", "Output it as TSV.",
+                        "Print it line by line.", "How many lines did it print?",
+                        "What is the row count?", "Make it machine-readable.",
+                        "Keep it byte-for-byte.", "Return it exactly as printed.",
+                        "List every single record."):
+            with self.subTest(request=request):
+                self.assertIsNone(self.prune(PROGRESS_TEXT, request))
+
+    def test_ordinary_requests_still_compact_progress_logs(self):
+        for request in (self.NEUTRAL, "Summarize the build status.", "Did the tests pass?",
+                        "Report the artifact digest."):
+            with self.subTest(request=request):
+                out = self.prune(PROGRESS_TEXT, request)
+                self.assertIsNotNone(out)
+                data = json.loads(out)
+                self.assertEqual(data["output"].count("119 additional times"), 1)
+                self.assertEqual(data["output"].count(PROGRESS_LINE.rstrip("\n")), 1)
+                self.assertTrue(data["output"].endswith(PROGRESS_FOOTER))
+                self.assertEqual({k: v for k, v in data.items() if k != "output"},
+                                 {"exit_code": 0, "error": None})
+                self.assertLess(len(out), len(envelope(PROGRESS_TEXT)) // 10)
+
+    def test_command_text_can_request_exact_rows(self):
+        for command in ("emit # return every line exactly as emitted", "export-data --format csv",
+                        "report --rows", "dump | jq -c .  # ndjson", "gen  # keep it byte-for-byte"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.prune(PROGRESS_TEXT, args={"command": command}))
+        self.assertIsNotNone(self.prune(PROGRESS_TEXT, args={"command": "make build"}))
+
+    def test_repeated_machine_data_is_not_progress_even_with_a_neutral_request(self):
+        shapes = {
+            "digits": "1234567890\n",
+            "single_token_id": "e3b0c44298fc1c14\n",
+            "address": "203.0.113.17\n",
+            "csv_no_spaces": "alice,42,admin\n",
+            "csv_with_name": "John Smith,42\n",
+            "csv_spaced_fields": "id, name, role\n",
+            "semicolon_rows": "alice;42;admin\n",
+            "tab_rows": "alice\t42\tadmin\n",
+            "json_object_lines": '{"event": "tick", "ok": true}\n',
+            "json_array_lines": '["tick", 1, true]\n',
+        }
+        for name, line in shapes.items():
+            with self.subTest(shape=name):
+                text = line * 400 + "end of data rows"
+                self.assertGreaterEqual(len(text), 4000)
+                self.assertIsNone(self.prune(text))
+
+    def test_progress_prose_with_numbers_and_commas_is_still_compacted(self):
+        for line in ("Waiting for fixture service checkpoint 07\n",
+                     "Retrying, attempt pending for the fixture service\n",
+                     "downloading package archive 45% complete\n"):
+            with self.subTest(line=line):
+                self.assertIsNotNone(self.prune(line * 200 + "done and ok\n"))
+
+    def test_native_spill_and_truncation_evidence_is_untouched(self):
+        marker = "\n\n... [OUTPUT TRUNCATED - 9,000 chars omitted out of 14,000 total] ...\n\n"
+        control = self.prune(PROGRESS_TEXT)
+        self.assertIsNotNone(control)
+        for name, text, extra in (
+                ("spill_path_without_truncated_flag", PROGRESS_TEXT,
+                 {"full_output_path": "cache/terminal-output/out-1.log"}),
+                ("spill_path_with_false_flag", PROGRESS_TEXT,
+                 {"full_output_path": "cache/terminal-output/out-1.log", "truncated": False}),
+                ("spill_total_chars", PROGRESS_TEXT, {"output_total_chars": 9000}),
+                ("host_truncation_notice", PROGRESS_LINE * 60 + marker + PROGRESS_LINE * 60, {}),
+                ("spill_cap_notice", PROGRESS_TEXT + "\n... [spill capped at 5,000,000 chars] ...\n", {})):
+            with self.subTest(name=name):
+                self.assertIsNone(self.prune(text, **extra))
+
+    def test_distinct_stderr_and_error_lines_survive_in_place(self):
+        diagnostics = ["ERROR: disk quota exceeded for fixture volume\n",
+                       "warning: retry budget low for fixture batch\n"]
+        text = (PROGRESS_LINE * 60 + diagnostics[0] + PROGRESS_LINE * 60 + diagnostics[1]
+                + PROGRESS_LINE * 60 + PROGRESS_FOOTER)
+        out = json.loads(self.prune(text))["output"]
+        self.assertEqual([line for line in out.splitlines() if line.startswith(("ERROR", "warning"))],
+                         [line.rstrip("\n") for line in diagnostics])
+        self.assertLess(out.index(diagnostics[0]), out.index(diagnostics[1]))
+        self.assertTrue(out.endswith(PROGRESS_FOOTER))
+        self.assertEqual(out.count("59 additional times"), 3)
+        self.assertIsNone(self.prune(PROGRESS_TEXT, stderr="separate stream warning"))
+
+    def test_combined_output_never_infers_stderr_from_text(self):
+        # A backend may merge stderr into output. Without a separate field the plugin
+        # does not guess: identical consecutive lines collapse with an exact count.
+        line = "ERROR: repeated fixture warning from combined stream\n"
+        out = json.loads(self.prune(line * 120 + PROGRESS_FOOTER))["output"]
+        self.assertEqual(out.count(line.rstrip("\n")), 1)
+        self.assertIn("119 additional times", out)
+
+
 class EnvelopeTests(unittest.TestCase):
     def prune(self, raw, **extra):
         from hermes_switchyard.output_pruning import prune_terminal_result
@@ -245,7 +381,10 @@ def _native_child(plugin: Path) -> None:
                               ("mixed_multimodal", [
                                   {"type": "text", "text": "Report the artifact digest."},
                                   {"type": [], "text": "show full output"}]),
-                              ("ordinary", "Report the artifact digest.")):
+                              ("ordinary", "Report the artifact digest."),
+                              ("every_line", "Return every line exactly as emitted."),
+                              ("csv_rows", "Give me the rows in a CSV-ready format."),
+                              ("neutral", "Report the final status.")):
             scope = {"session_id": "shared", "task_id": task, "turn_id": "turn"}
             invoke_hook("pre_llm_call", user_message=message, **scope)
         for task in ("full", "ordinary", "uncaptured", "blank_multimodal", "mixed_multimodal"):
@@ -266,12 +405,31 @@ def _native_child(plugin: Path) -> None:
             assert out == failure
             outputs[name] = {"chars": len(out), "unchanged": out == failure,
                              "digest_retained": "REQUIRED_SYNTHETIC_VALUE" in out}
+        progress = envelope(PROGRESS_TEXT)
+        rows = envelope(CSV_TEXT)
+        spill = envelope(PROGRESS_TEXT, full_output_path="cache/terminal-output/out-1.log")
+        for name, task, raw_result, row_count in (
+                ("every_line_rows", "every_line", progress, 121),
+                ("csv_request_rows", "csv_rows", rows, 401),
+                ("csv_shape_rows", "neutral", rows, 401),
+                ("spill_evidence", "neutral", spill, 121)):
+            ids = _CallIds(task_id=task, session_id="shared", turn_id="turn", tool_call_id=name)
+            out = _apply_transform_tool_result_hook("terminal", {"command": "build"}, raw_result, 1, ids)
+            assert out == raw_result, name
+            assert len(json.loads(out)["output"].splitlines()) == row_count, name
+            outputs[name] = {"chars": len(out), "unchanged": True, "rows": row_count}
+        ids = _CallIds(task_id="neutral", session_id="shared", turn_id="turn", tool_call_id="progress")
+        out = _apply_transform_tool_result_hook("terminal", {"command": "build"}, progress, 1, ids)
+        assert out != progress, "neutral progress was not compacted"
+        assert PROGRESS_FOOTER in json.loads(out)["output"]
+        assert "119 additional times" in json.loads(out)["output"]
+        outputs["neutral_progress"] = {"chars": len(out), "unchanged": False}
         assert wire.call_count == 0
     assert outputs["full"]["unchanged"] and outputs["uncaptured"]["unchanged"]
     assert outputs["blank_multimodal"]["unchanged"]
     assert outputs["mixed_multimodal"]["unchanged"]
     assert outputs["ordinary"]["chars"] < len(raw)
-    assert all(item["digest_retained"] for item in outputs.values())
+    assert all(item.get("digest_retained", True) for item in outputs.values())
     manager.unload()
     print(json.dumps({"installed_plugin": True, "installed_output_module": True,
                       "native_result_transform": True,
@@ -319,6 +477,11 @@ class NativePreservationTests(unittest.TestCase):
             self.assertTrue(proof["installed_output_module"])
             self.assertEqual(proof["https_request_attempts"], 0)
             self.assertTrue(proof["outputs"]["full"]["unchanged"])
+            for name in ("every_line_rows", "csv_request_rows", "csv_shape_rows", "spill_evidence"):
+                self.assertTrue(proof["outputs"][name]["unchanged"], name)
+            self.assertEqual(proof["outputs"]["every_line_rows"]["rows"], 121)
+            self.assertEqual(proof["outputs"]["csv_shape_rows"]["rows"], 401)
+            self.assertFalse(proof["outputs"]["neutral_progress"]["unchanged"])
 
 
 if __name__ == "__main__":
