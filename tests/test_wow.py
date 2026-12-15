@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import re
 import statistics
 import tempfile
 import time
@@ -117,9 +118,11 @@ class WowCommandTests(unittest.TestCase):
                      "extractive_compactions", "fallback_compactions"):
             self.assertEqual(metrics[name], {"count": 1, "n": 7, "status": "partial"})
         text = wow.format_text(report)
-        self.assertIn("2/3 failed (66.7%)", text)
+        self.assertIn("Scoring failures: 2/3 (66.7%)", text)
         self.assertIn("http_403_policy", text)
         self.assertIn("metadata_only", text)
+        self.assertNotIn("unknown 1", text)
+        self.assertNotIn("Mode unrecorded", text)
         self.assertNotIn("fixture-private", text + json.dumps(report))
 
     def test_reading_a_fresh_profile_creates_no_plugin_data(self):
@@ -168,11 +171,11 @@ class WowCommandTests(unittest.TestCase):
             self.assertEqual(metrics[key], {"count": count, "n": n, "status": "observed"})
         self.assertEqual(report["sources"]["routing"]["abstention_gate_reasons"], {"needs_skill_below_threshold": 5})
         text = wow.format_text(report)
-        self.assertIn("5/5 abstained (100.0%)", text)
+        self.assertIn("Hosted abstentions: 5/5 (100.0%)", text)
         self.assertIn("3/4", text)
         self.assertIn("1/2", text)
-        self.assertIn("1/9 turns (11.1%)", text)
-        self.assertIn("deferred 1, setup needed 1, failed 1", text)
+        self.assertIn("Verified preloads: 1/9 (11.1%)", text)
+        self.assertIn("Setup needed 1, Deferred 1, Failed 1", text)
         self.assertNotIn("fixture-", text + json.dumps(report))
 
     def test_tool_latency_separates_costed_samples_from_elapsed_times_and_partial_subtotals(self):
@@ -355,8 +358,9 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(slash_json["metrics"], json.loads(cli_text)["metrics"])
         self.assertEqual(slash_json["plugin_state"], "registered_here")
-        self.assertIn("n=0", slash_text)
-        self.assertIn("3d", slash_text)
+        self.assertIn("3 days requested", slash_text)
+        self.assertIn("No recorded activity in this window.", slash_text)
+        self.assertNotIn("unknown", slash_text.lower())
         self.assertNotIn("saved", slash_text.lower())
         self.assertIn("Usage", controller.handle_command("wow --days no"))
 
@@ -546,14 +550,61 @@ class WowCommandTests(unittest.TestCase):
                           "effort_records": 5, "raw_ms": samples_ms}))
         self.assertLess(median_ms, 200)
 
-    def assert_cost_lines_have_no_unmeasured_claims(self, text: str):
+    def assert_cost_lines_have_no_unmeasured_claims(self, text: str, *, expect_cost_section: bool = True):
         lower = text.lower()
         for forbidden in ("$", "usd", "cheaper", "saved"):
             self.assertNotIn(forbidden, lower)
         cost_lines = [line for line in text.splitlines() if "Recorded Jev cost" in line or "Not costed here" in line]
-        self.assertEqual(len(cost_lines), 2)
+        self.assertEqual(len(cost_lines), 2 if expect_cost_section else 0)
         for line in cost_lines:
             self.assertNotIn("saving", line.lower())
+
+    def _unwrap_text(self, text: str) -> str:
+        stripped = re.sub(r"(?m)^(?:│  |╰─ |   )", "", text)
+        return " ".join(stripped.split())
+
+    def assert_no_orphan_or_placeholder_sections(self, text: str, *, is_dashboard: bool):
+        lines = text.splitlines()
+        if is_dashboard:
+            section_indices = [i for i, line in enumerate(lines) if line.startswith("├─ ")]
+            for idx, start in enumerate(section_indices):
+                end = section_indices[idx + 1] if idx + 1 < len(section_indices) else len(lines)
+                body = [line for line in lines[start + 1:end] if line.strip()]
+                self.assertTrue(body, f"orphan dashboard section: {lines[start]}")
+                has_measured = any(
+                    re.search(r"\d", line) or "partial" in line or "available" in line
+                    for line in body
+                )
+                self.assertTrue(has_measured, f"label-only dashboard section: {lines[start]} -> {body}")
+        else:
+            known_headings = {
+                "Skill routing",
+                "Projection and effort",
+                "Compaction",
+                "Elapsed time (p50)",
+                "Jev calls",
+                "Recorded Jev cost (provider-reported)",
+                "Retained history (UTC)",
+            }
+            for i, line in enumerate(lines):
+                if line in known_headings:
+                    body = []
+                    for nxt in lines[i + 1:]:
+                        if not nxt.strip():
+                            break
+                        body.append(nxt)
+                    self.assertTrue(body, f"orphan plain section: {line}")
+                    has_measured = any(
+                        re.search(r"\d", item) or "partial" in item or "available" in item
+                        for item in body
+                    )
+                    self.assertTrue(has_measured, f"label-only plain section: {line} -> {body}")
+        for forbidden in (
+            "Mode unrecorded",
+            "Total spend, token savings and task quality remain unknown",
+            "0/0",
+        ):
+            self.assertNotIn(forbidden, text)
 
     def test_recorded_cost_unknown_when_hosted_turns_lack_cost_even_with_local_turns(self):
         clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
@@ -594,7 +645,8 @@ class WowCommandTests(unittest.TestCase):
             },
         )
         text = wow.format_text(report)
-        self.assertIn("Recorded Jev cost (routing receipts only, provider-reported): unknown (0/3 hosted turns costed; n=5, 7d, unknown)", text)
+        self.assertIn("Routing: 3 unpriced (3 hosted turns)", text)
+        self.assertNotIn("unknown", text.lower())
         self.assert_cost_lines_have_no_unmeasured_claims(text)
 
     def test_effort_records_with_jev_cost_are_costed_not_counted_as_uncosted(self):
@@ -611,8 +663,9 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["sources"]["effort"]["state"], "available")
         self.assertEqual((cost["effort_jev_cost"], cost["costed_effort_jev_calls"]), (0.00002, 1))
         self.assertEqual(cost["uncosted_effort_jev_calls"], 1)
-        self.assertIn("Recorded adaptive-effort Jev cost (provider-reported): 0.00002 (1 calls costed)",
-                      wow.format_text(report))
+        effort_text = wow.format_text(report)
+        self.assertIn("Provider-reported effort cost: 0.00002 across 1 call.", effort_text)
+        self.assertIn("Effort: 0.00002 (1 costed, 1 unpriced)", effort_text)
 
     def test_recorded_cost_failed_hosted_attempt_with_zero_requests_is_unknown_not_zero(self):
         clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
@@ -680,8 +733,9 @@ class WowCommandTests(unittest.TestCase):
             },
         )
         partial_text = wow.format_text(partial)
-        self.assertIn("0.000165 (2/3 hosted turns costed; n=3, 7d, partial)", partial_text)
-        self.assertIn("Not costed here: 2 adaptive-effort Jev calls", partial_text)
+        self.assertIn("Provider-reported routing cost: 0.000165 across 2 of 3 hosted turns.", partial_text)
+        self.assertIn("Routing: 0.000165 (2 costed, 1 unpriced)", partial_text)
+        self.assertIn("Effort: 2 unpriced", partial_text)
         self.assert_cost_lines_have_no_unmeasured_claims(partial_text)
 
         receipt_r3 = build_routing_receipt({
@@ -699,7 +753,8 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(complete["recorded_cost"]["status"], "observed")
         self.assertEqual(complete["recorded_cost"]["unknown_cost_turns"], 0)
         complete_text = wow.format_text(complete)
-        self.assertIn("0.0002 (3/3 hosted turns costed; n=3, 7d, observed)", complete_text)
+        self.assertIn("Provider-reported routing cost: 0.0002 across 3 of 3 hosted turns.", complete_text)
+        self.assertIn("Routing: 0.0002 (3 costed)", complete_text)
         self.assert_cost_lines_have_no_unmeasured_claims(complete_text)
 
     def test_recorded_cost_tiny_nonzero_value_does_not_round_to_zero_in_text(self):
@@ -722,7 +777,8 @@ class WowCommandTests(unittest.TestCase):
                 self.assertEqual(report["recorded_cost"]["value"], tiny)
                 self.assertGreater(report["recorded_cost"]["value"], 0)
                 text = wow.format_text(report)
-                self.assertIn(": <0.000001 (1/1 hosted turns costed", text)
+                self.assertIn("Routing: <0.000001 (1 costed)", text)
+                self.assertIn("Provider-reported routing cost: <0.000001 across 1 of 1 hosted turn.", text)
                 self.assert_cost_lines_have_no_unmeasured_claims(text)
 
     def test_recorded_cost_empty_valid_and_unavailable_and_malformed_sources(self):
@@ -737,10 +793,10 @@ class WowCommandTests(unittest.TestCase):
         self.assertIsNone(unavailable["recorded_cost"]["uncosted_effort_jev_calls"])
         self.assertEqual(unavailable["recorded_cost"]["uncosted_effort_jev_calls_status"], "unknown")
         unavailable_text = wow.format_text(unavailable)
-        self.assertIn("routing history unavailable", unavailable_text)
+        self.assertIn("No local Switchyard history found yet.", unavailable_text)
         self.assertNotIn("0/0", unavailable_text)
-        self.assertIn("effort history unavailable", unavailable_text)
-        self.assert_cost_lines_have_no_unmeasured_claims(unavailable_text)
+        self.assertNotIn("unknown", unavailable_text.lower())
+        self.assert_cost_lines_have_no_unmeasured_claims(unavailable_text, expect_cost_section=False)
 
         # Empty valid files -> 0.0 observed, 0 uncosted effort calls
         (self.data / "receipt-history.jsonl").write_text("", encoding="utf-8")
@@ -752,8 +808,9 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(empty["recorded_cost"]["uncosted_effort_jev_calls"], 0)
         self.assertEqual(empty["recorded_cost"]["uncosted_effort_jev_calls_status"], "observed")
         empty_text = wow.format_text(empty)
-        self.assertIn("0 (0 hosted routing turns; n=0, 7d, observed)", empty_text)
-        self.assert_cost_lines_have_no_unmeasured_claims(empty_text)
+        self.assertIn("No recorded activity in this window.", empty_text)
+        self.assertNotIn("0/0", empty_text)
+        self.assert_cost_lines_have_no_unmeasured_claims(empty_text, expect_cost_section=False)
 
         # Malformed-only routing -> partial source with n=0 keeps turn counts unknown, not 0
         (self.data / "receipt-history.jsonl").write_text('{"bad": true}\n', encoding="utf-8")
@@ -764,9 +821,11 @@ class WowCommandTests(unittest.TestCase):
         self.assertIsNone(malformed["recorded_cost"]["costed_hosted_turns"])
         self.assertIsNone(malformed["recorded_cost"]["unknown_cost_turns"])
         malformed_text = wow.format_text(malformed)
-        self.assertIn("routing history incomplete", malformed_text)
+        self.assertIn("partial local history", malformed_text)
+        self.assertIn("No valid records in this window (partial history).", malformed_text)
+        self.assertIn("routing: partial", malformed_text)
         self.assertNotIn("0/0", malformed_text)
-        self.assert_cost_lines_have_no_unmeasured_claims(malformed_text)
+        self.assert_cost_lines_have_no_unmeasured_claims(malformed_text, expect_cost_section=False)
 
     def test_recorded_cost_slash_cli_parity_and_top_level_schema_keys(self):
         clock = datetime.now(timezone.utc).replace(microsecond=0)
@@ -894,7 +953,7 @@ class WowCommandTests(unittest.TestCase):
         encoded = json.dumps(report, sort_keys=True, allow_nan=False)
         self.assertIn('"value": null', encoded)
         text = wow.format_text(report)
-        self.assertIn("unknown (2/2 hosted turns costed; n=2, 7d, unknown)", text)
+        self.assertIn("Routing: out of range (2/2 hosted turns)", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)
 
     def test_recorded_cost_preserves_full_precision_beyond_eight_decimals_in_json(self):
@@ -915,7 +974,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["recorded_cost"]["value"], 0.00012345679)
         self.assertEqual(report["recorded_cost"]["status"], "observed")
         text = wow.format_text(report)
-        self.assertIn(": 0.000123 (2/2 hosted turns costed", text)
+        self.assertIn("Routing: 0.000123 (2 costed)", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)
 
     def test_recorded_cost_effort_partial_and_malformed_empty_status(self):
@@ -936,7 +995,7 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(partial["recorded_cost"]["uncosted_effort_jev_calls"], 1)
         self.assertEqual(partial["recorded_cost"]["uncosted_effort_jev_calls_status"], "partial")
         partial_text = wow.format_text(partial)
-        self.assertIn("Not costed here: 1 adaptive-effort Jev calls (partial)", partial_text)
+        self.assertIn("Effort: 1 unpriced (partial)", partial_text)
         self.assert_cost_lines_have_no_unmeasured_claims(partial_text)
 
         (self.data / "effort-history.jsonl").write_text('{"bad": true}\n', encoding="utf-8")
@@ -944,8 +1003,9 @@ class WowCommandTests(unittest.TestCase):
         self.assertIsNone(malformed["recorded_cost"]["uncosted_effort_jev_calls"])
         self.assertEqual(malformed["recorded_cost"]["uncosted_effort_jev_calls_status"], "unknown")
         malformed_text = wow.format_text(malformed)
-        self.assertIn("effort history partial, unknown count", malformed_text)
-        self.assert_cost_lines_have_no_unmeasured_claims(malformed_text)
+        self.assertIn("effort: partial", malformed_text)
+        self.assertIn("No valid records in this window (partial history).", malformed_text)
+        self.assert_cost_lines_have_no_unmeasured_claims(malformed_text, expect_cost_section=False)
 
     def test_local_150_char_turn_id_counts_below_cap_turns_and_rejects_over_256(self):
         clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
@@ -1039,10 +1099,10 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["projection_errors"], {"count": 0, "n": 2, "status": "observed"})
         self.assertEqual(report["metrics"]["projection_omitted_bytes"], {"count": 4200, "n": 2, "status": "observed"})
         text = wow.format_text(report)
-        self.assertIn("Sources: routing available; effort available; projection available; tools unavailable", text)
-        self.assertIn("Staged skill hits: 3 (n=8, 7d, observed)", text)
-        self.assertIn("Field projection hits: 1 (n=2, 7d, observed)", text)
-        self.assertIn("Field projection bytes omitted: 4200 (n=2, 7d, observed)", text)
+        self.assertIn("Staged hits: 3/8 (37.5%)", text)
+        self.assertIn("Field projection: 1/2 projected, 4,200 local bytes omitted", text)
+        self.assertIn("Trimmed 1 of 2 tool results, leaving 4.1 KiB out of context.", text)
+        self.assertNotIn("tools: unavailable", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)
 
     def test_projection_errors_count_worker_errors_in_the_reporting_window(self):
@@ -1064,7 +1124,12 @@ class WowCommandTests(unittest.TestCase):
             report = wow.build_report(days=7, data_dir=self.data, now=clock)
 
         self.assertEqual(report["metrics"]["projection_errors"], {"count": 1, "n": 2, "status": "observed"})
-        self.assertIn("Field projection errors: 1 (n=2, 7d, observed)", wow.format_text(report))
+        proj_text = wow.format_text(report)
+        self.assertIn("No trimmed tool results recorded in this window.", proj_text)
+        self.assertNotIn("skill preloads", proj_text)
+        self.assertNotIn("below-cap effort", proj_text)
+        self.assertIn("Field projection: 0/2 projected, 1 error", proj_text)
+        self.assertIn("Attention: 1 projection error", proj_text)
 
     def test_wow_reports_explicit_tool_jev_cost_and_uncosted_counts(self):
         from hermes_switchyard import tool_history
@@ -1101,9 +1166,9 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(rc["uncosted_explicit_tool_calls"], 1)
         self.assertEqual(rc["uncosted_explicit_tool_calls_status"], "observed")
         text = wow.format_text(report)
-        self.assertIn("Explicit Jev tool elapsed p50 (all one-request records, ms): 258.15 (n=2, 7d, observed)", text)
-        self.assertIn("Recorded explicit-tool Jev cost (provider-reported): 0.000043 (2 calls costed)", text)
-        self.assertIn("1 uncosted explicit Jev tool calls", text)
+        self.assertIn("Explicit Jev tools: 258.15 ms (n=2)", text)
+        self.assertIn("Tools: 0.000043 (2 costed, 1 unpriced)", text)
+        self.assertIn("Provider-reported tool cost: 0.000043 across 2 calls.", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)
 
         # Partial-accounting error records preserve known spend and flag incomplete calls separately.
@@ -1131,7 +1196,8 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(rc2["uncosted_explicit_tool_calls"], 2)
         self.assertEqual(rc2["uncosted_explicit_tool_calls_status"], "partial")
         text2 = wow.format_text(report_partial)
-        self.assertIn("(2 calls costed + 1 incomplete)", text2)
+        self.assertIn("Tools: 0.000083 (2 costed + 1 incomplete, 1 unpriced (partial))", text2)
+        self.assertIn("Incomplete tool calls: 1 (known subtotals included)", text2)
         self.assert_cost_lines_have_no_unmeasured_claims(text2)
 
         # A failed first request has no known subtotal; it is still an incomplete call.
@@ -1163,11 +1229,8 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(ledger["uncosted_calls"], rc3["uncosted_explicit_tool_calls"])
         self.assertAlmostEqual(ledger["total_cost"], rc3["explicit_tool_jev_cost"], places=9)
         text3 = wow.format_text(report_unknown)
-        self.assertIn(
-            "Recorded explicit-tool Jev cost (provider-reported): 0.000083 (2 calls costed + 2 incomplete)",
-            text3,
-        )
-        self.assertIn("3 uncosted explicit Jev tool calls (partial)", text3)
+        self.assertIn("Tools: 0.000083 (2 costed + 2 incomplete, 1 unpriced (partial))", text3)
+        self.assertIn("Incomplete tool calls: 2 (known subtotals included)", text3)
         self.assert_cost_lines_have_no_unmeasured_claims(text3)
 
     def test_wow_unknown_cost_explicit_tool_calls_alone_show_no_recorded_tool_cost(self):
@@ -1198,9 +1261,316 @@ class WowCommandTests(unittest.TestCase):
         self.assertEqual(rc["uncosted_explicit_tool_calls"], 1)
         self.assertEqual(rc["uncosted_explicit_tool_calls_status"], "partial")
         text = wow.format_text(wow.build_report(days=7, data_dir=self.data, now=clock))
-        self.assertNotIn("Recorded explicit-tool Jev cost", text)
-        self.assertIn("1 uncosted explicit Jev tool calls (partial)", text)
+        self.assertNotIn("Provider-reported tool cost", text)
+        self.assertIn("Tools: 1 incomplete unpriced (partial)", text)
         self.assert_cost_lines_have_no_unmeasured_claims(text)
+
+    def _build_synthetic_partial_profile_report(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        return {
+            "schema_version": 1,
+            "plugin_state": "registered_here",
+            "window": {
+                "days": 7,
+                "from": receipt_history.format_timestamp(clock - timedelta(days=7)),
+                "to": receipt_history.format_timestamp(clock),
+            },
+            "coverage": wow.COVERAGE,
+            "sources": {
+                "routing": {
+                    "state": "partial",
+                    "first_recorded_at": "2026-09-27T14:00:00Z",
+                    "last_recorded_at": "2026-09-29T17:00:00Z",
+                    "abstention_gate_reasons": {"needs_skill_below_threshold": 412},
+                },
+                "effort": {
+                    "state": "available",
+                    "first_recorded_at": "2026-09-25T10:00:00Z",
+                    "last_recorded_at": "2026-09-28T18:00:00Z",
+                    "truncated": False,
+                    "adapter_here": "unknown",
+                },
+                "projection": {
+                    "state": "partial",
+                    "first_recorded_at": "2026-09-26T09:00:00Z",
+                    "last_recorded_at": "2026-09-29T17:00:00Z",
+                },
+                "tools": {
+                    "state": "unavailable",
+                    "first_recorded_at": None,
+                    "last_recorded_at": None,
+                },
+                "compaction": {
+                    "state": "available",
+                    "first_recorded_at": "2026-09-26T12:00:00Z",
+                    "last_recorded_at": "2026-09-28T22:00:00Z",
+                    "by_error_detail": {"unknown": 19},
+                    "by_payload_mode": {"unknown": {"attempts": 428, "failures": 19}},
+                },
+            },
+            "metrics": {
+                "compaction_scoring_failures": {"count": 19, "n": 428, "status": "observed"},
+                "compaction_preflight_errors": {"count": 0, "n": 428, "status": "observed"},
+                "compaction_batches_dropped": {"count": 0, "n": 428, "status": "observed"},
+                "extractive_compactions": {"count": 0, "n": 428, "status": "observed"},
+                "fallback_compactions": {"count": 0, "n": 428, "status": "observed"},
+                "observed_turns": {"count": 500, "n": 500, "status": "partial"},
+                "skills_selected": {"count": 20, "n": 500, "status": "partial"},
+                "skills_loaded": {"count": 20, "n": 500, "status": "partial"},
+                "skills_deferred": {"count": 0, "n": 20, "status": "partial"},
+                "skill_load_failures": {"count": 0, "n": 20, "status": "partial"},
+                "skills_setup_needed": {"count": 0, "n": 20, "status": "partial"},
+                "hosted_attempts": {"count": 449, "n": 500, "status": "partial"},
+                "hosted_successes": {"count": 449, "n": 449, "status": "partial"},
+                "hosted_abstentions_then_loaded": {"count": None, "n": 0, "status": "unknown"},
+                "loads_outside_shortlist": {"count": None, "n": 0, "status": "unknown"},
+                "staged_skill_hits": {"count": None, "n": 0, "status": "unknown"},
+                "below_cap_turns": {"count": 5, "n": 22, "status": "observed"},
+                "skills_refetched": {"count": 0, "n": 20, "status": "partial"},
+                "light_turn_bypasses": {"count": 4, "n": 500, "status": "partial"},
+                "hosted_failures": {"count": 0, "n": 500, "status": "partial"},
+                "hosted_abstentions": {"count": 412, "n": 500, "status": "partial"},
+                "projection_hits": {"count": 44, "n": 527, "status": "partial"},
+                "projection_errors": {"count": 0, "n": 527, "status": "partial"},
+                "projection_omitted_bytes": {"count": 145637, "n": 527, "status": "partial"},
+                "jev_calls": {"count": 449, "n": 522, "status": "partial"},
+                "median_latency_ms": {"value": 182.5, "n": 430, "status": "partial"},
+                "explicit_tool_median_latency_ms": {"value": None, "n": 0, "status": "unknown"},
+                "costed_explicit_tool_median_latency_ms": {"value": None, "n": 0, "status": "unknown"},
+            },
+            "recorded_cost": {
+                "value": 0.085475,
+                "status": "partial",
+                "n": 500,
+                "hosted_turns": 449,
+                "costed_hosted_turns": 434,
+                "unknown_cost_turns": 15,
+                "uncosted_effort_jev_calls": 0,
+                "uncosted_effort_jev_calls_status": "observed",
+                "effort_jev_cost": 0.0,
+                "costed_effort_jev_calls": 0,
+                "explicit_tool_jev_cost": None,
+                "costed_explicit_tool_calls": None,
+                "incomplete_explicit_tool_calls": None,
+                "uncosted_explicit_tool_calls": None,
+                "uncosted_explicit_tool_calls_status": "unknown",
+                "scope": "automatic_skill_routing_receipts",
+                "unit": "provider_reported",
+            },
+        }
+
+    def test_benefit_first_summary_omits_unknowns_and_leads_with_measured_work(self):
+        from hermes_switchyard.receipt_output import Display
+
+        report = self._build_synthetic_partial_profile_report()
+        for label, rendered in (
+            ("dashboard", wow.format_text(report, display=Display())),
+            ("plain", wow.format_text(report)),
+        ):
+            with self.subTest(mode=label):
+                flat = self._unwrap_text(rendered)
+                self.assertIn("Activity", rendered)
+                self.assertIn("7 days requested", flat)
+                self.assertIn("partial local history", flat)
+                # Single time window in header (do not repeat 7d alongside 7 days).
+                self.assertNotIn("Last 7 days", rendered)
+                self.assertIn("Preloaded skills on 20 of 500 turns. No repeat fetches recorded.", flat)
+                self.assertIn("Trimmed 44 of 527 tool results, leaving 142 KiB out of context.", flat)
+                self.assertIn("Reasoning effort was below the cap on 5 of 22 turns.", flat)
+                self.assertIn("Skipped hosted routing on 4 light turns.", flat)
+                self.assertIn("Provider-reported routing cost: 0.085475 across 434 of 449 hosted turns.", flat)
+                self.assertIn("15 unpriced", rendered)
+                self.assertIn("19/428", rendered)
+                self.assertIn("412/449", rendered)
+                # Benefit-first ordering: measured preloads/trims appear before compaction failures.
+                self.assertLess(
+                    flat.index("Preloaded skills on 20 of 500 turns."),
+                    flat.index("Compaction"),
+                )
+                # Omit unknown placeholders, Mode unrecorded, missing tools, and negative footer.
+                for omitted in (
+                    "unknown 19",
+                    "Mode unrecorded",
+                    "Explicit Jev tools",
+                    "Fully costed Jev tools",
+                    "Total spend, token savings and task quality remain unknown",
+                    "Tools       unavailable",
+                    "Later model loads on observed abstentions",
+                    "Outside a fully recorded shortlist",
+                    "Adaptive effort here",
+                    "What I did for you",
+                    "What Switchyard did for you",
+                ):
+                    self.assertNotIn(omitted, rendered)
+                self.assert_cost_lines_have_no_unmeasured_claims(rendered)
+                self.assert_no_orphan_or_placeholder_sections(rendered, is_dashboard=(label == "dashboard"))
+                if label == "plain":
+                    self.assertTrue(rendered.isascii())
+                else:
+                    self.assertLessEqual(max(map(len, rendered.splitlines())), 56)
+
+    def test_refetch_zero_distinguishes_all_measured_subset_measured_and_unknown(self):
+        from hermes_switchyard.receipt_output import Display
+
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        receipt = build_routing_receipt({"selected": "skill-a", "source": "local"})
+        receipt.update(
+            consumer_status="loaded",
+            loaded_skill="skill-a",
+            loaded_source="local",
+            skill_load_verified=True,
+        )
+        # 1) Unobserved refetch (n=0): omit repeat-fetch statement completely.
+        self.assertTrue(receipt_history.append_receipt_history(
+            receipt, session_id="s1", turn_id="t1", now=clock, data_dir=self.data
+        ))
+        unobserved = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(unobserved["metrics"]["skills_refetched"], {"count": None, "n": 0, "status": "unknown"})
+        for is_dash, text in ((False, wow.format_text(unobserved)), (True, wow.format_text(unobserved, display=Display()))):
+            flat = self._unwrap_text(text)
+            self.assertIn("Preloaded a skill on 1 of 1 turn.", flat)
+            self.assertNotIn("repeat fetch", flat.lower())
+            self.assertNotIn("Re-fetched", text)
+            self.assert_no_orphan_or_placeholder_sections(text, is_dashboard=is_dash)
+
+        # 2) Subset measured (1 of 2 verified preloads observed with 0 refetches):
+        # never emit a misleading blanket "No repeat fetches recorded."
+        receipt_observed = dict(receipt, model_skill_views=[], skill_refetched=False)
+        self.assertTrue(receipt_history.append_receipt_history(
+            receipt_observed, session_id="s1", turn_id="t2", now=clock, data_dir=self.data
+        ))
+        subset = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(subset["metrics"]["skills_loaded"]["count"], 2)
+        self.assertEqual(subset["metrics"]["skills_refetched"], {"count": 0, "n": 1, "status": "observed"})
+        for is_dash, text in ((False, wow.format_text(subset)), (True, wow.format_text(subset, display=Display()))):
+            flat = self._unwrap_text(text)
+            self.assertIn("Preloaded skills on 2 of 2 turns (0 repeat fetches across 1 measured).", flat)
+            self.assertNotIn("No repeat fetches recorded", flat)
+            self.assert_no_orphan_or_placeholder_sections(text, is_dashboard=is_dash)
+
+        # 3) All measured (1 of 1 verified preload observed with 0 refetches):
+        # blanket "No repeat fetches recorded." is supported.
+        (self.data / "receipt-history.jsonl").write_text("", encoding="utf-8")
+        self.assertTrue(receipt_history.append_receipt_history(
+            receipt_observed, session_id="s1", turn_id="t3", now=clock, data_dir=self.data
+        ))
+        all_measured = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(all_measured["metrics"]["skills_refetched"], {"count": 0, "n": 1, "status": "observed"})
+        for is_dash, text in ((False, wow.format_text(all_measured)), (True, wow.format_text(all_measured, display=Display()))):
+            flat = self._unwrap_text(text)
+            self.assertIn("Preloaded a skill on 1 of 1 turn. No repeat fetches recorded.", flat)
+            self.assert_no_orphan_or_placeholder_sections(text, is_dashboard=is_dash)
+
+    def test_error_only_and_abstention_only_invent_no_wins_and_surface_real_failures(self):
+        from hermes_switchyard.receipt_output import Display
+
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        path = self.data / clc.COMPACTION_HISTORY_FILENAME
+        for event, fields in (
+            ("batch_error", dict(jev_calls=1, jev_errors=1, payload_mode="excerpts",
+                                 hosted_error_detail="http_403_policy")),
+            ("batch_error", dict(jev_calls=1, jev_errors=1)),  # unknown error detail & mode
+        ):
+            record = clc.build_compaction_record(event, now=clock, **fields)
+            self.assertTrue(clc.append_compaction_record(record, path=path))
+        report = wow.build_report(days=7, data_dir=self.data, now=clock)
+        # JSON keeps unknown buckets intact.
+        self.assertEqual(report["sources"]["compaction"]["by_error_detail"], {"http_403_policy": 1, "unknown": 1})
+        self.assertIn("unknown", report["sources"]["compaction"]["by_payload_mode"])
+        for is_dash, text in ((False, wow.format_text(report)), (True, wow.format_text(report, display=Display()))):
+            flat = self._unwrap_text(text)
+            # Compaction alone has data: do not state zeros for unavailable routing/projection/effort.
+            self.assertNotIn("skill preloads", flat.lower())
+            self.assertNotIn("trimmed tool results", flat.lower())
+            self.assertNotIn("below-cap effort", flat.lower())
+            self.assertIn("2/2 compaction scoring failures", flat)
+            self.assertIn("http_403_policy", text)
+            self.assertNotIn("unknown 1", text)
+            self.assertNotIn("Mode unrecorded", text)
+            self.assertNotIn("Preloaded", text)
+            self.assertNotIn("Trimmed", text)
+            self.assert_no_orphan_or_placeholder_sections(text, is_dashboard=is_dash)
+
+        # Routing-only abstention case states zero only for observed routing, not unavailable sources.
+        path.unlink()
+        for idx in range(3):
+            abstained = build_routing_receipt({"hosted_attempted": True, "request_count": 1})
+            self.assertTrue(receipt_history.append_receipt_history(
+                abstained, session_id="s1", turn_id=f"a{idx}", now=clock, data_dir=self.data
+            ))
+        abstention_report = wow.build_report(days=7, data_dir=self.data, now=clock)
+        for is_dash, text in (
+            (False, wow.format_text(abstention_report)),
+            (True, wow.format_text(abstention_report, display=Display())),
+        ):
+            flat = self._unwrap_text(text)
+            self.assertIn("No skill preloads recorded in this window.", flat)
+            self.assertNotIn("trimmed tool results", flat.lower())
+            self.assertNotIn("below-cap effort", flat.lower())
+            self.assertNotIn("Preloaded", text)
+            self.assert_no_orphan_or_placeholder_sections(text, is_dashboard=is_dash)
+
+    def test_empty_and_all_missing_states_give_safe_next_action_without_placeholders(self):
+        from hermes_switchyard.receipt_output import Display
+
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        # All sources missing -> fresh profile guidance, no placeholder rows or orphan headings.
+        missing = wow.build_report(days=7, data_dir=self.data, now=clock, effort_adapter="disabled")
+        for is_dash, text in ((False, wow.format_text(missing)), (True, wow.format_text(missing, display=Display()))):
+            self.assertIn("No local Switchyard history found yet.", text)
+            self.assertIn("hermes switchyard status", text)
+            self.assertNotIn("unknown", text.lower())
+            self.assertNotIn("unavailable", text.lower())
+            self.assertNotIn("├─ ", text)
+            self.assert_no_orphan_or_placeholder_sections(text, is_dashboard=is_dash)
+
+        # Available empty files -> window guidance, no fake wins, placeholders, or orphan headings.
+        (self.data / "receipt-history.jsonl").write_text("", encoding="utf-8")
+        (self.data / "effort-history.jsonl").write_text("", encoding="utf-8")
+        empty = wow.build_report(days=7, data_dir=self.data, now=clock)
+        for is_dash, text in ((False, wow.format_text(empty)), (True, wow.format_text(empty, display=Display()))):
+            self.assertIn("No recorded activity in this window.", text)
+            self.assertIn("--days 30", text)
+            self.assertIn("hermes switchyard status", text)
+            self.assertNotIn("unknown", text.lower())
+            self.assertNotIn("unavailable", text.lower())
+            self.assertNotIn("├─ ", text)
+            self.assert_no_orphan_or_placeholder_sections(text, is_dashboard=is_dash)
+
+        # Sparse partial-only malformed history -> no orphan metric sections, shows partial source.
+        (self.data / "receipt-history.jsonl").write_text('{"bad": true}\n', encoding="utf-8")
+        sparse_partial = wow.build_report(days=7, data_dir=self.data, now=clock)
+        for is_dash, text in (
+            (False, wow.format_text(sparse_partial)),
+            (True, wow.format_text(sparse_partial, display=Display())),
+        ):
+            self.assertIn("partial local history", text)
+            self.assertIn("No valid records in this window (partial history).", text)
+            self.assertIn("hermes switchyard status", text)
+            self.assertNotIn("Skill routing", text)
+            self.assertNotIn("Projection and effort", text)
+            self.assertNotIn("Compaction", text)
+            self.assertNotIn("Elapsed time", text)
+            self.assertNotIn("Recorded Jev cost", text)
+            self.assert_no_orphan_or_placeholder_sections(text, is_dashboard=is_dash)
+
+    def test_json_schema_and_unknowns_remain_stable_for_mixed_and_missing_profiles(self):
+        clock = datetime(2026, 9, 29, 17, 0, tzinfo=timezone.utc)
+        missing = wow.build_report(days=7, data_dir=self.data, now=clock)
+        self.assertEqual(missing["schema_version"], 1)
+        self.assertEqual(
+            set(missing),
+            {"schema_version", "plugin_state", "window", "coverage", "sources", "metrics", "recorded_cost"},
+        )
+        self.assertEqual(set(missing["sources"]), {"routing", "effort", "projection", "tools", "compaction"})
+        for source in missing["sources"].values():
+            self.assertEqual(source["state"], "unavailable")
+        self.assertIsNone(missing["recorded_cost"]["value"])
+        self.assertEqual(missing["recorded_cost"]["status"], "unknown")
+        self.assertIsNone(missing["metrics"]["skills_refetched"]["count"])
+        self.assertEqual(missing["metrics"]["skills_refetched"]["status"], "unknown")
+        encoded = json.dumps(missing, sort_keys=True, allow_nan=False)
+        self.assertEqual(json.loads(encoded), missing)
 
 
 if __name__ == "__main__":

@@ -2,8 +2,8 @@
 
 ## Unreleased
 
+- Lead `/switchyard wow` and `hermes switchyard wow` human text with a shared plain-language summary of measured local activity (verified skill preloads, trimmed tool payloads, below-cap effort turns, light-turn bypasses, extractive compactions, provider-reported routing cost, and nonzero failures), omit unknown/unrecorded placeholders and empty diagnostic sections, and keep `--json` output and all underlying metrics unchanged.
 - Warn when a local `./hermes-switchyard` folder redirects Plugin Doctor, show installed vs. local versions when safely available, and explain how to check the installed plugin; `cleanup` reports the shadow without modifying external checkouts.
-
 - Deliver opt-in local activity notices out-of-band: Desktop/Web inline notices use `ctx.emit_to_session` (`COMPOSER_AREAS.top` in `desktop/plugin.js`), falling back to `ctx.post_message` when event delivery is unavailable; toast, Ink TUI/CLI, and other local surfaces use `ctx.post_message`. Remove `ctx.post_card` and `conversation.cards` so notices no longer add session-FIFO inputs, fake prompt bubbles, or transcript rows.
 - Run the same Ubuntu and Windows checks on pull requests and main. Isolate the installed effort replay and report elapsed time, limit and request preparation separately on deadline failures. (#312)
 - Keep policy-rejected blocks verbatim while cached, validate complete score batches and record typed failures and payload modes. Recheck excerpt permission before dispatch. (#307)

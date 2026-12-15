@@ -460,148 +460,543 @@ def build_report(*, days: int = 7, data_dir: Path | None = None, plugin_register
     }
 
 
-def _routing_lines(metrics: dict[str, Any], source: dict[str, Any]) -> list[str]:
-    attempts = metrics["hosted_attempts"]["count"]
-    if attempts is None:
-        return ["Hosted routing · unknown", "Skill preloads · unknown"]
-    if attempts:
-        successes = metrics["hosted_successes"]["count"]
-        abstained = metrics["hosted_abstentions"]["count"]
-        lines = [f"Hosted routing · {successes}/{attempts} succeeded, "
-                 f"{abstained}/{attempts} abstained ({abstained / attempts:.1%})"]
-        reasons = source["abstention_gate_reasons"]
-        if reasons:
-            lines.append("  Gate reasons · " + ", ".join(f"{key} {n}" for key, n in reasons.items()))
-        if abstained:
-            for key, label in (
-                ("hosted_abstentions_then_loaded", "Later model loads on observed abstentions"),
-                ("loads_outside_shortlist", "Outside shortlist when fully recorded"),
-            ):
-                metric = metrics[key]
-                rate = f"{metric['count']}/{metric['n']}" if metric["n"] else "unknown"
-                lines.append(f"  {label} · {rate}")
-    else:
-        lines = ["Hosted routing · no attempts recorded"]
-    turns = metrics["observed_turns"]["count"]
-    loaded = metrics["skills_loaded"]["count"]
+def _plural(count: int, singular: str, plural: str | None = None) -> str:
+    word = singular if count == 1 else (plural or f"{singular}s")
+    return f"{count} {word}"
+
+
+def _format_bytes(count: int) -> str:
+    """Format exact local byte counts into readable binary units for summaries."""
+    if count < 1024:
+        return f"{count:,} B"
+    kib = count / 1024
+    if kib < 10:
+        return f"{kib:.1f} KiB"
+    if round(kib) < 1024:
+        return f"{kib:.0f} KiB"
+    mib = count / (1024 * 1024)
+    if mib < 10:
+        return f"{mib:.1f} MiB"
+    if round(mib) < 1024:
+        return f"{mib:.0f} MiB"
+    return f"{count / (1024 * 1024 * 1024):.1f} GiB"
+
+
+def _summary_view(report: dict[str, Any]) -> dict[str, Any]:
+    """Build the shared benefit-first summary and measured-only diagnostic sections."""
+    sources = report["sources"]
+    metrics = report["metrics"]
+    rc = report["recorded_cost"]
+    days = report["window"]["days"]
+    partial_sources = [name for name, source in sources.items() if source["state"] == "partial"]
+    days_label = f"{_plural(days, 'day')} requested"
+    scope_label = "partial local history" if partial_sources else "retained local history"
+
+    def count(key: str) -> int | None:
+        return metrics[key]["count"]
+
+    # 1. Plain-language first-screen summary (measured positive work only; no invented wins).
+    highlights: list[str] = []
+    turns = count("observed_turns")
+    loaded = count("skills_loaded")
+    if loaded and turns:
+        turn_unit = "turn" if turns == 1 else "turns"
+        lead = (
+            f"Preloaded a skill on 1 of {turns} {turn_unit}"
+            if loaded == 1
+            else f"Preloaded skills on {loaded} of {turns} {turn_unit}"
+        )
+        refetched = metrics["skills_refetched"]
+        refetched_count = refetched["count"]
+        refetched_n = refetched["n"]
+        if refetched_count is not None and refetched_n > 0:
+            if refetched_count == 0 and refetched_n == loaded:
+                highlights.append(f"{lead}. No repeat fetches recorded.")
+            else:
+                fetch_word = "fetch" if refetched_count == 1 else "fetches"
+                highlights.append(f"{lead} ({refetched_count} repeat {fetch_word} across {refetched_n} measured).")
+        else:
+            highlights.append(f"{lead}.")
+
+    proj_hits = metrics["projection_hits"]
+    if proj_hits["count"] and proj_hits["n"]:
+        result_unit = "tool result" if proj_hits["n"] == 1 else "tool results"
+        omitted = count("projection_omitted_bytes") or 0
+        if omitted > 0:
+            highlights.append(
+                f"Trimmed {proj_hits['count']} of {proj_hits['n']} {result_unit}, "
+                f"leaving {_format_bytes(omitted)} out of context."
+            )
+        else:
+            highlights.append(f"Trimmed {proj_hits['count']} of {proj_hits['n']} {result_unit}.")
+
+    below_cap = metrics["below_cap_turns"]
+    if below_cap["count"] and below_cap["n"]:
+        turn_unit = "turn" if below_cap["n"] == 1 else "turns"
+        suffix = " (off here)" if sources["effort"].get("adapter_here") == "disabled" else ""
+        highlights.append(
+            f"Reasoning effort was below the cap on {below_cap['count']} of {below_cap['n']} {turn_unit}{suffix}."
+        )
+
+    bypasses = count("light_turn_bypasses")
+    if bypasses:
+        highlights.append(f"Skipped hosted routing on {_plural(bypasses, 'light turn')}.")
+
+    extractive = count("extractive_compactions")
+    if extractive:
+        highlights.append(f"Ran {_plural(extractive, 'extractive compaction')}.")
+
+    # Upfront provider-reported cost headline when a finite cost figure exists (no implied currency).
+    cost_headline: str | None = None
+    if rc["value"] is not None and (rc["hosted_turns"] or 0) > 0:
+        turn_unit = "turn" if rc["hosted_turns"] == 1 else "turns"
+        cost_headline = (
+            f"Provider-reported routing cost: {_format_cost_value(rc['value'])} "
+            f"across {rc['costed_hosted_turns']} of {rc['hosted_turns']} hosted {turn_unit}."
+        )
+    elif rc["effort_jev_cost"] is not None and (rc["costed_effort_jev_calls"] or 0) > 0:
+        cost_headline = (
+            f"Provider-reported effort cost: {_format_cost_value(rc['effort_jev_cost'])} "
+            f"across {_plural(rc['costed_effort_jev_calls'], 'call')}."
+        )
+    elif rc["explicit_tool_jev_cost"] is not None and (
+        (rc["costed_explicit_tool_calls"] or 0) > 0 or (rc["incomplete_explicit_tool_calls"] or 0) > 0
+    ):
+        costed_t = rc["costed_explicit_tool_calls"] or 0
+        incomplete_t = rc["incomplete_explicit_tool_calls"] or 0
+        if costed_t > 0:
+            inc = f" (+ {incomplete_t} incomplete)" if incomplete_t else ""
+            cost_headline = (
+                f"Provider-reported tool cost: {_format_cost_value(rc['explicit_tool_jev_cost'])} "
+                f"across {_plural(costed_t, 'call')}{inc}."
+            )
+        else:
+            cost_headline = (
+                f"Provider-reported tool cost: {_format_cost_value(rc['explicit_tool_jev_cost'])} "
+                f"across {_plural(incomplete_t, 'incomplete call')}."
+            )
+
+    # Nonzero recorded failures / setup needs (shown after measured work, never failure-first).
+    attention_items: list[str] = []
+    scoring = metrics["compaction_scoring_failures"]
+    if scoring["count"] and scoring["n"]:
+        unit = "failure" if scoring["count"] == 1 else "failures"
+        attention_items.append(f"{scoring['count']}/{scoring['n']} compaction scoring {unit}")
+    preflight = count("compaction_preflight_errors")
+    if preflight:
+        attention_items.append(_plural(preflight, "compaction setup error"))
+    dropped = count("compaction_batches_dropped")
+    if dropped:
+        attention_items.append(_plural(dropped, "dropped compaction batch", "dropped compaction batches"))
+    hosted_fail = count("hosted_failures")
+    if hosted_fail:
+        attention_items.append(_plural(hosted_fail, "hosted routing failure"))
+    load_fail = count("skill_load_failures")
+    if load_fail:
+        attention_items.append(_plural(load_fail, "skill load failure"))
+    proj_err = count("projection_errors")
+    if proj_err:
+        attention_items.append(_plural(proj_err, "projection error"))
+    setup_needed = count("skills_setup_needed")
+    if setup_needed:
+        attention_items.append(f"{_plural(setup_needed, 'skill')} needed setup")
+
+    has_records = any(source["first_recorded_at"] is not None for source in sources.values())
+    empty_lines: list[str] = []
+    if not highlights:
+        if not has_records:
+            if partial_sources:
+                empty_lines = [
+                    "No valid records in this window (partial history).",
+                    "Check local state: hermes switchyard status",
+                ]
+            elif any(source["state"] == "available" for source in sources.values()):
+                empty_lines = [
+                    "No recorded activity in this window.",
+                    "Try --days 30, or check: hermes switchyard status",
+                ]
+            else:
+                empty_lines = [
+                    "No local Switchyard history found yet.",
+                    "Run some turns, or check: hermes switchyard status",
+                ]
+        else:
+            observed_zero: list[str] = []
+            if turns and not loaded:
+                observed_zero.append("skill preloads")
+            if proj_hits["count"] == 0 and proj_hits["n"]:
+                observed_zero.append("trimmed tool results")
+            if below_cap["count"] == 0 and below_cap["n"]:
+                observed_zero.append("below-cap effort turns")
+            if len(observed_zero) == 1:
+                empty_lines = [f"No {observed_zero[0]} recorded in this window."]
+            elif len(observed_zero) == 2:
+                empty_lines = [f"No {observed_zero[0]} or {observed_zero[1]} recorded in this window."]
+            elif len(observed_zero) == 3:
+                empty_lines = [
+                    f"No {observed_zero[0]}, {observed_zero[1]}, or {observed_zero[2]} recorded in this window."
+                ]
+
+    # 2. Measured-only diagnostic sections (metrics or omit: zero bare/empty/label-only sections).
+    sections: list[dict[str, Any]] = []
+
+    # Skill routing
+    routing_items: list[dict[str, Any]] = []
     if turns:
-        lines.append(f"Verified preloads · {loaded}/{turns} turns ({loaded / turns:.1%})")
-        lines.append(f"  Selected {metrics['skills_selected']['count']} · deferred {metrics['skills_deferred']['count']}, "
-                     f"setup needed {metrics['skills_setup_needed']['count']}, failed {metrics['skill_load_failures']['count']}")
+        selected = count("skills_selected") or 0
+        head_parts = [_plural(turns, "turn")]
+        if selected:
+            head_parts.append(f"{selected} selected")
+        if bypasses:
+            head_parts.append(_plural(bypasses, "light bypass", "light bypasses"))
+        routing_items.append({"kind": "parts", "parts": head_parts})
+        routing_items.append({
+            "kind": "rate", "label": "Verified preloads",
+            "count": loaded or 0, "total": turns, "tone": "32",
+        })
+        consumer_parts: list[str] = []
+        deferred = count("skills_deferred") or 0
+        if setup_needed:
+            consumer_parts.append(f"Setup needed {setup_needed}")
+        if deferred:
+            consumer_parts.append(f"Deferred {deferred}")
+        if load_fail:
+            consumer_parts.append(f"Failed {load_fail}")
+        if consumer_parts:
+            routing_items.append({"kind": "parts", "parts": consumer_parts})
+        staged = metrics["staged_skill_hits"]
+        if staged["count"] is not None and staged["n"]:
+            routing_items.append({
+                "kind": "rate", "label": "Staged hits",
+                "count": staged["count"], "total": staged["n"], "tone": "36",
+            })
+        refetched = metrics["skills_refetched"]
+        if refetched["count"] is not None and refetched["n"]:
+            routing_items.append({
+                "kind": "rate", "label": "Re-fetched",
+                "count": refetched["count"], "total": refetched["n"], "tone": "36",
+            })
+        attempts = count("hosted_attempts") or 0
+        if attempts:
+            routing_items.append({
+                "kind": "rate", "label": "Hosted successes",
+                "count": count("hosted_successes") or 0, "total": attempts, "tone": "32",
+            })
+            abstained = count("hosted_abstentions") or 0
+            routing_items.append({
+                "kind": "rate", "label": "Hosted abstentions",
+                "count": abstained, "total": attempts, "tone": "36",
+            })
+            reasons = {
+                key: n for key, n in sources["routing"]["abstention_gate_reasons"].items()
+                if key != "unknown" and n > 0
+            }
+            if reasons:
+                routing_items.append({
+                    "kind": "parts",
+                    "parts": [f"{key} {n}" for key, n in reasons.items()],
+                    "plain_prefix": "Gate reasons: ",
+                })
+            if abstained:
+                later = metrics["hosted_abstentions_then_loaded"]
+                if later["count"] is not None and later["n"]:
+                    routing_items.append({
+                        "kind": "row",
+                        "text": f"Later model loads on observed abstentions  {later['count']}/{later['n']}",
+                        "plain": f"Later model loads on observed abstentions: {later['count']}/{later['n']}",
+                    })
+                outside = metrics["loads_outside_shortlist"]
+                if outside["count"] is not None and outside["n"]:
+                    routing_items.append({
+                        "kind": "row",
+                        "text": f"Outside a fully recorded shortlist  {outside['count']}/{outside['n']}",
+                        "plain": f"Outside a fully recorded shortlist: {outside['count']}/{outside['n']}",
+                    })
+    if routing_items:
+        sections.append({"title": "Skill routing", "plain_title": "Skill routing", "items": routing_items})
+
+    # Projection and effort
+    proj_effort_items: list[dict[str, Any]] = []
+    if proj_hits["count"] is not None and proj_hits["n"]:
+        p_parts = [f"{proj_hits['count']}/{proj_hits['n']} projected"]
+        if proj_err:
+            p_parts.append(_plural(proj_err, "error"))
+        omitted = count("projection_omitted_bytes") or 0
+        if omitted:
+            p_parts.append(f"{omitted:,} local bytes omitted")
+        proj_effort_items.append({"kind": "parts", "parts": p_parts, "plain_prefix": "Field projection: "})
+    if below_cap["count"] is not None and below_cap["n"]:
+        adapter_here = sources["effort"].get("adapter_here", "unknown")
+        if adapter_here != "unknown":
+            proj_effort_items.append({
+                "kind": "row",
+                "text": f"Adaptive effort here  ·  {adapter_here}",
+                "plain": f"Adaptive effort here: {adapter_here}",
+            })
+        proj_effort_items.append({
+            "kind": "rate", "label": "History below cap",
+            "count": below_cap["count"], "total": below_cap["n"], "tone": "36",
+        })
+    if proj_effort_items:
+        sections.append({
+            "title": "Projection and effort", "plain_title": "Projection and effort", "items": proj_effort_items,
+        })
+
+    # Compaction
+    compaction_items: list[dict[str, Any]] = []
+    if scoring["count"] is not None:
+        if scoring["n"]:
+            compaction_items.append({
+                "kind": "rate", "label": "Scoring failures",
+                "count": scoring["count"], "total": scoring["n"],
+                "tone": "33" if scoring["count"] else "32",
+            })
+            known_errors = {
+                key: n for key, n in sources["compaction"]["by_error_detail"].items()
+                if key != "unknown" and n > 0
+            }
+            if known_errors:
+                compaction_items.append({
+                    "kind": "parts",
+                    "parts": [f"{key} {n}" for key, n in known_errors.items()],
+                    "plain_prefix": "Scoring errors: ",
+                })
+            for mode, group in sources["compaction"]["by_payload_mode"].items():
+                if mode == "unknown":
+                    continue
+                label = mode.replace("_", " ").capitalize()
+                compaction_items.append({
+                    "kind": "row",
+                    "text": f"{label:<16} {group['failures']}/{group['attempts']} failed",
+                    "plain": f"{mode}: {group['failures']}/{group['attempts']} failed",
+                })
+        pre_parts: list[str] = []
+        if preflight:
+            pre_parts.append(f"Setup errors {preflight}")
+        if dropped:
+            pre_parts.append(f"Dropped batches {dropped}")
+        if pre_parts:
+            compaction_items.append({"kind": "parts", "parts": pre_parts})
+        comp_parts: list[str] = []
+        fallback = count("fallback_compactions") or 0
+        if extractive:
+            comp_parts.append(f"Extractive {extractive}")
+        if fallback:
+            comp_parts.append(f"Fallback {fallback}")
+        if comp_parts:
+            compaction_items.append({"kind": "parts", "parts": comp_parts})
+    if compaction_items:
+        sections.append({"title": "Compaction", "plain_title": "Compaction", "items": compaction_items})
+
+    # Elapsed time (p50)
+    timing_items: list[dict[str, Any]] = []
+    has_latency = False
+    for label, key in (
+        ("Routing + effort", "median_latency_ms"),
+        ("Explicit Jev tools", "explicit_tool_median_latency_ms"),
+        ("Fully costed Jev tools", "costed_explicit_tool_median_latency_ms"),
+    ):
+        metric = metrics[key]
+        if metric["value"] is not None and metric["n"]:
+            has_latency = True
+            timing_items.append({
+                "kind": "row",
+                "text": f"{label:<22} {metric['value']} ms  (n={metric['n']})",
+                "plain": f"{label}: {metric['value']} ms (n={metric['n']})",
+            })
+    if has_latency:
+        timing_items.append({"kind": "row", "text": "Single-request samples only", "plain": "Single-request samples only"})
+        calls = count("jev_calls")
+        if calls:
+            timing_items.append({
+                "kind": "row",
+                "text": f"Routing and effort Jev calls  ·  {calls}",
+                "plain": f"Routing and effort Jev calls: {calls}",
+            })
+        sections.append({
+            "title": "Elapsed time · p50", "plain_title": "Elapsed time (p50)", "items": timing_items,
+        })
     else:
-        lines.append("Verified preloads · no turns recorded")
-    return lines
+        calls = count("jev_calls")
+        if calls:
+            sections.append({
+                "title": "Jev calls",
+                "plain_title": "Jev calls",
+                "items": [{
+                    "kind": "row",
+                    "text": f"Routing and effort  ·  {calls}",
+                    "plain": f"Routing and effort: {calls}",
+                }],
+            })
+
+    # Recorded Jev cost (provider reports) — price coverage and scope
+    cost_items: list[dict[str, Any]] = []
+    hosted_turns = rc["hosted_turns"]
+    if hosted_turns is not None and hosted_turns > 0:
+        costed_r = rc["costed_hosted_turns"] or 0
+        unpriced_r = rc["unknown_cost_turns"] or 0
+        if rc["value"] is not None:
+            cov = f"{costed_r} costed, {unpriced_r} unpriced" if unpriced_r else f"{costed_r} costed"
+            amt = _format_cost_value(rc["value"])
+            cost_items.append({
+                "kind": "row",
+                "text": f"Routing   {amt}  ·  {cov}",
+                "plain": f"Routing: {amt} ({cov})",
+            })
+        elif costed_r:
+            cost_items.append({
+                "kind": "row",
+                "text": f"Routing   out of range  ·  {costed_r}/{hosted_turns} hosted turns",
+                "plain": f"Routing: out of range ({costed_r}/{hosted_turns} hosted turns)",
+            })
+        else:
+            cost_items.append({
+                "kind": "row",
+                "text": f"Routing   {unpriced_r} unpriced ({_plural(hosted_turns, 'hosted turn')})",
+                "plain": f"Routing: {unpriced_r} unpriced ({_plural(hosted_turns, 'hosted turn')})",
+            })
+
+    costed_e = rc["costed_effort_jev_calls"] or 0
+    uncosted_e = rc["uncosted_effort_jev_calls"]
+    partial_e = " (partial)" if rc.get("uncosted_effort_jev_calls_status") == "partial" else ""
+    if costed_e > 0 and rc["effort_jev_cost"] is not None:
+        cov_e = f"{costed_e} costed, {uncosted_e} unpriced{partial_e}" if uncosted_e else f"{costed_e} costed"
+        amt_e = _format_cost_value(rc["effort_jev_cost"])
+        cost_items.append({
+            "kind": "row",
+            "text": f"Effort    {amt_e}  ·  {cov_e}",
+            "plain": f"Effort: {amt_e} ({cov_e})",
+        })
+    elif uncosted_e:
+        cost_items.append({
+            "kind": "row",
+            "text": f"Effort    {uncosted_e} unpriced{partial_e}",
+            "plain": f"Effort: {uncosted_e} unpriced{partial_e}",
+        })
+
+    costed_t = rc["costed_explicit_tool_calls"] or 0
+    incomplete_t = rc["incomplete_explicit_tool_calls"] or 0
+    uncosted_t = rc["uncosted_explicit_tool_calls"]
+    partial_t = " (partial)" if rc.get("uncosted_explicit_tool_calls_status") == "partial" else ""
+    has_tool_amount = rc["explicit_tool_jev_cost"] is not None and (costed_t > 0 or incomplete_t > 0)
+    if has_tool_amount:
+        t_parts = [f"{costed_t} costed" + (f" + {incomplete_t} incomplete" if incomplete_t else "")]
+        unpriced_only = (uncosted_t or 0) - incomplete_t
+        if unpriced_only > 0:
+            t_parts.append(f"{unpriced_only} unpriced{partial_t}")
+        cov_t = ", ".join(t_parts)
+        amt_t = _format_cost_value(rc["explicit_tool_jev_cost"])
+        cost_items.append({
+            "kind": "row",
+            "text": f"Tools     {amt_t}  ·  {cov_t}",
+            "plain": f"Tools: {amt_t} ({cov_t})",
+        })
+    elif uncosted_t:
+        if incomplete_t and uncosted_t == incomplete_t:
+            label_t = f"{incomplete_t} incomplete unpriced{partial_t}"
+        else:
+            label_t = f"{uncosted_t} unpriced{partial_t}"
+        cost_items.append({
+            "kind": "row",
+            "text": f"Tools     {label_t}",
+            "plain": f"Tools: {label_t}",
+        })
+
+    if cost_items:
+        if incomplete_t and has_tool_amount:
+            cost_items.append({
+                "kind": "row",
+                "text": f"Incomplete tool calls {incomplete_t}  ·  known subtotals included",
+                "plain": f"Incomplete tool calls: {incomplete_t} (known subtotals included)",
+            })
+        cost_items.append({
+            "kind": "row",
+            "text": "Not costed here: compaction and unpriced calls.",
+            "plain": "Not costed here: compaction and unpriced calls.",
+        })
+        sections.append({
+            "title": "Recorded Jev cost · provider reports",
+            "plain_title": "Recorded Jev cost (provider-reported)",
+            "items": cost_items,
+        })
+
+    # Retained history · UTC (only sources with timestamps or partial state)
+    history_items: list[dict[str, Any]] = []
+    for name, source in sources.items():
+        first, last = source["first_recorded_at"], source["last_recorded_at"]
+        if not first and source["state"] != "partial":
+            continue
+        bounds = ""
+        plain_bounds = ""
+        if first:
+            bounds = f"  {first}" if first == last else f"  {first} to {last}"
+            plain_bounds = f", {first}" if first == last else f", {first} to {last}"
+        history_items.append({
+            "kind": "row",
+            "text": f"{name.capitalize():<11} {source['state']}{bounds}",
+            "plain": f"{name}: {source['state']}{plain_bounds}",
+            "tone": "33" if source["state"] == "partial" else "",
+        })
+    if history_items:
+        sections.append({
+            "title": "Retained history · UTC", "plain_title": "Retained history (UTC)", "items": history_items,
+        })
+
+    return {
+        "days_label": days_label,
+        "scope_label": scope_label,
+        "has_partial": bool(partial_sources),
+        "highlights": highlights,
+        "cost_headline": cost_headline,
+        "attention": "Attention: " + ", ".join(attention_items) if attention_items else None,
+        "empty_lines": empty_lines,
+        "sections": sections,
+    }
 
 
 def _dashboard(report: dict[str, Any], display: Display) -> str:
     """Compact interactive view. All values come from the same validated report as JSON."""
-    sources, metrics = report["sources"], report["metrics"]
-    days = report["window"]["days"]
-    lines = [display.title("Activity"), display.row(f"{days}d requested  ·  retained observations only")]
-    partial = [key for key, source in sources.items() if source["state"] == "partial"]
-    if partial:
-        lines.append(display.row("Partial history  ·  " + ", ".join(partial), tone="33"))
+    view = _summary_view(report)
+    lines = [display.title("Activity")]
+    scope_tone = "33" if view["has_partial"] else ""
+    lines.append(display.row(f"{view['days_label']}  ·  {view['scope_label']}", tone=scope_tone))
 
-    def count(key):
-        return metrics[key]["count"]
+    lead_rows: list[tuple[str, str]] = []
+    for text in view["highlights"]:
+        lead_rows.append((text, ""))
+    for text in view["empty_lines"]:
+        lead_rows.append((text, ""))
+    if view["cost_headline"]:
+        lead_rows.append((view["cost_headline"], ""))
+    if view["attention"]:
+        lead_rows.append((view["attention"], "33"))
 
-    def rate(label, key, *, total=None, tone="36"):
-        n = metrics[key]["n"] if total is None else total
-        value = count(key)
-        if n and value is not None:
-            lines.append(display.rate(label, value, n, tone=tone))
+    sections = view["sections"]
+    if lead_rows:
+        lines.append(display.row(""))
+        for idx, (text, tone) in enumerate(lead_rows):
+            is_last = not sections and idx == len(lead_rows) - 1
+            lines.append(display.row(text, tone=tone, last=is_last))
 
-    def breakdown(values):
-        if values:
-            lines.append(display.row("  ·  ".join(f"{key} {n}" for key, n in values.items())))
-
-    scoring = metrics["compaction_scoring_failures"]
-    lines.append(display.section("Compaction"))
-    if scoring["count"] is None:
-        lines.append(display.row("Scoring unavailable"))
-    else:
-        if scoring["n"]:
-            rate("Scoring failures", "compaction_scoring_failures", tone="33" if scoring["count"] else "32")
-            breakdown(sources["compaction"]["by_error_detail"])
-            for mode, group in sources["compaction"]["by_payload_mode"].items():
-                label = "Mode unrecorded" if mode == "unknown" else mode.replace("_", " ").capitalize()
-                lines.append(display.row(f"{label:<16} {group['failures']}/{group['attempts']} failed"))
-        else:
-            lines.append(display.row("No scoring attempts"))
-        lines.append(display.row(f"Setup errors {count('compaction_preflight_errors')}  ·  "
-                                 f"Dropped batches {count('compaction_batches_dropped')}"))
-        lines.append(display.row(f"Extractive {count('extractive_compactions')}  ·  Fallback {count('fallback_compactions')}"))
-
-    turns, attempts = count("observed_turns"), count("hosted_attempts")
-    lines.append(display.section("Skill routing"))
-    if turns:
-        lines.append(display.row(f"{turns} turns  ·  {count('skills_selected')} selected  ·  "
-                                 f"{count('light_turn_bypasses')} light bypasses"))
-        if attempts:
-            rate("Hosted successes", "hosted_successes", tone="32")
-            rate("Hosted abstentions", "hosted_abstentions", total=attempts)
-            breakdown(sources["routing"]["abstention_gate_reasons"])
-            if count("hosted_abstentions"):
-                later = metrics["hosted_abstentions_then_loaded"]
-                outside = metrics["loads_outside_shortlist"]
-                loads = f"{later['count']}/{later['n']}" if later["n"] else "unknown"
-                misses = f"{outside['count']}/{outside['n']}" if outside["n"] else "unknown"
-                lines.append(display.row(f"Later model loads on observed abstentions  {loads}"))
-                lines.append(display.row(f"Outside a fully recorded shortlist  {misses}"))
-        else:
-            lines.append(display.row("No hosted attempts recorded"))
-        rate("Verified preloads", "skills_loaded", tone="32")
-        lines.append(display.row(f"Setup needed {count('skills_setup_needed')}  ·  Deferred {count('skills_deferred')}  ·  "
-                                 f"Failed {count('skill_load_failures')}"))
-        rate("Staged hits", "staged_skill_hits")
-        rate("Re-fetched", "skills_refetched")
-    else:
-        lines.append(display.row("Routing unavailable" if turns is None else "No routing turns recorded"))
-
-    lines.append(display.section("Projection and effort"))
-    projected = metrics["projection_hits"]
-    if projected["n"]:
-        lines.append(display.row(f"{projected['count']}/{projected['n']} projected  ·  "
-                                 f"{count('projection_errors')} errors  ·  "
-                                 f"{count('projection_omitted_bytes'):,} local bytes omitted"))
-    else:
-        lines.append(display.row("Projection unavailable" if projected["count"] is None else "No projection records"))
-    lines.append(display.row(f"Adaptive effort here  ·  {sources['effort']['adapter_here']}"))
-    rate("History below cap", "below_cap_turns")
-
-    lines.append(display.section("Elapsed time · p50"))
-    for label, key in (("Routing + effort", "median_latency_ms"),
-                       ("Explicit Jev tools", "explicit_tool_median_latency_ms"),
-                       ("Fully costed Jev tools", "costed_explicit_tool_median_latency_ms")):
-        metric = metrics[key]
-        shown = "unknown" if metric["value"] is None else f"{metric['value']} ms"
-        lines.append(display.row(f"{label:<22} {shown}  (n={metric['n']})"))
-    calls = count("jev_calls")
-    lines.append(display.row("Single-request samples only"))
-    if calls is not None:
-        lines.append(display.row(f"Routing and effort Jev calls  ·  {calls}"))
-    rc = report["recorded_cost"]
-    lines.append(display.section("Recorded Jev cost · provider reports"))
-    for label, amount, priced, missing in (
-        ("Routing", rc["value"], rc["costed_hosted_turns"], rc["unknown_cost_turns"]),
-        ("Effort", rc["effort_jev_cost"], rc["costed_effort_jev_calls"], rc["uncosted_effort_jev_calls"]),
-        ("Tools", rc["explicit_tool_jev_cost"], rc["costed_explicit_tool_calls"], rc["uncosted_explicit_tool_calls"]),
-    ):
-        note = "" if priced is None else f"  ·  {priced} costed, {missing} uncosted"
-        lines.append(display.row(f"{label:<9} {_format_cost_value(amount)}{note}"))
-    if rc["incomplete_explicit_tool_calls"]:
-        lines.append(display.row(f"Incomplete tool calls {rc['incomplete_explicit_tool_calls']}  ·  known subtotals included"))
-    lines.append(display.row("Not costed here: compaction and unpriced calls."))
-
-    lines.append(display.section("Retained evidence · UTC"))
-    for name, source in sources.items():
-        first, last = source["first_recorded_at"], source["last_recorded_at"]
-        bounds = ""
-        if first:
-            bounds = f"  {first}" if first == last else f"  {first} to {last}"
-        lines.append(display.row(f"{name.capitalize():<11} {source['state']}{bounds}",
-                                 tone="33" if source["state"] == "partial" else ""))
-    lines.append(display.row("Total spend, token savings and task quality remain unknown.", last=True))
+    for sec_idx, section in enumerate(sections):
+        lines.append(display.section(section["title"]))
+        items = section["items"]
+        is_last_section = sec_idx == len(sections) - 1
+        for item_idx, item in enumerate(items):
+            is_last_row = is_last_section and item_idx == len(items) - 1
+            kind = item["kind"]
+            if kind == "rate":
+                if is_last_row:
+                    # Rate rows always use │; only plain rows close the rail cleanly.
+                    fraction = f"{item['count']}/{item['total']}"
+                    pct = f"{item['count'] / item['total']:.1%}"
+                    lines.append(display.row(f"{item['label']}  {fraction}  {pct}", tone=item["tone"], last=True))
+                else:
+                    lines.append(display.rate(item["label"], item["count"], item["total"], tone=item["tone"]))
+            elif kind == "parts":
+                lines.append(display.row("  ·  ".join(item["parts"]), last=is_last_row))
+            else:
+                lines.append(display.row(item["text"], tone=item.get("tone", ""), last=is_last_row))
     return "\n".join(lines)
 
 
@@ -609,123 +1004,33 @@ def format_text(report: dict[str, Any], *, display: Display | None = None) -> st
     """Render only named aggregate fields, never stored receipt content."""
     if display is not None:
         return _dashboard(report, display)
-    days = report["window"]["days"]
-    sources = report["sources"]
-    metrics = report["metrics"]
-    lines = [f"Switchyard wow · {days}d requested · retained observations only",
-             f"Plugin: {report['plugin_state']} (not proof of other sessions)",
-             (f"Sources: routing {sources['routing']['state']}; effort {sources['effort']['state']}; "
-              f"projection {sources['projection']['state']}; tools {sources['tools']['state']}; "
-              f"compaction {sources['compaction']['state']}")]
-    for name, source in sources.items():
-        if source["first_recorded_at"]:
-            lines.append(f"  {name} · {source['first_recorded_at']} to {source['last_recorded_at']}")
-    failures = metrics["compaction_scoring_failures"]
-    attempts = failures["n"]
-    if failures["count"] is None:
-        lines.append("Compaction scoring · unknown")
-    else:
-        failed = failures["count"]
-        outcome = (f"{failed}/{attempts} failed ({failed / attempts:.1%}), {attempts - failed} scored"
-                   if attempts else "no scoring attempts")
-        lines.append(f"Compaction scoring · {outcome} · {failures['status']}")
-        for mode, rows in sources["compaction"]["by_payload_mode"].items():
-            lines.append(f"  {mode} · {rows['failures']}/{rows['attempts']} failed")
-        causes = sources["compaction"]["by_error_detail"]
-        if causes:
-            lines.append("  Scoring errors · " + ", ".join(f"{code} {n}" for code, n in causes.items()))
-        lines.append(f"  Before scoring · setup errors {metrics['compaction_preflight_errors']['count']}, "
-                     f"dropped batches {metrics['compaction_batches_dropped']['count']}")
-        lines.append(f"  Compactions · {metrics['extractive_compactions']['count']} extractive, "
-                     f"{metrics['fallback_compactions']['count']} fallback")
-    lines.extend(_routing_lines(metrics, sources["routing"]))
-    lines.append(f"Adaptive effort here · {sources['effort']['adapter_here']}")
-    labels = (
-        ("observed_turns", "Turns observed"),
-        ("staged_skill_hits", "Staged skill hits"),
-        ("skills_refetched", "Pre-loaded skills the model loaded again"),
-        ("below_cap_turns", "Historical turns sent below cap"),
-        ("light_turn_bypasses", "Light-turn bypasses"),
-        ("projection_hits", "Field projection hits"),
-        ("projection_errors", "Field projection errors"),
-        ("projection_omitted_bytes", "Field projection bytes omitted"),
-        ("jev_calls", "Routing and effort Jev calls"),
-        ("hosted_failures", "Hosted failures"),
-        ("median_latency_ms", "Routing and effort Jev latency p50 (one-call samples, ms)"),
-        ("explicit_tool_median_latency_ms", "Explicit Jev tool elapsed p50 (all one-request records, ms)"),
-        ("costed_explicit_tool_median_latency_ms", "Explicit Jev tool elapsed p50 (fully costed one-request records, ms)"),
-    )
-    for name, label in labels:
-        metric = report["metrics"][name]
-        value = metric.get("count", metric.get("value"))
-        shown = "unknown" if value is None else str(value)
-        lines.append(f"{label}: {shown} (n={metric['n']}, {days}d, {metric['status']})")
-    rc = report["recorded_cost"]
-    if rc["hosted_turns"] is None:
-        detail = (
-            "routing history unavailable"
-            if sources["routing"]["state"] == "unavailable"
-            else "routing history incomplete"
-        )
-        lines.append(
-            "Recorded Jev cost (routing receipts only, provider-reported): unknown "
-            f"({detail}; n={rc['n']}, {days}d, {rc['status']})"
-        )
-    elif rc["hosted_turns"] == 0 and rc["value"] == 0:
-        lines.append(
-            "Recorded Jev cost (routing receipts only, provider-reported): 0 "
-            f"(0 hosted routing turns; n={rc['n']}, {days}d, {rc['status']})"
-        )
-    else:
-        lines.append(
-            f"Recorded Jev cost (routing receipts only, provider-reported): {_format_cost_value(rc['value'])} "
-            f"({rc['costed_hosted_turns']}/{rc['hosted_turns']} hosted turns costed; "
-            f"n={rc['n']}, {days}d, {rc['status']})"
-        )
-    if rc.get("costed_effort_jev_calls"):
-        lines.append(
-            "Recorded adaptive-effort Jev cost (provider-reported): "
-            f"{_format_cost_value(rc['effort_jev_cost'])} ({rc['costed_effort_jev_calls']} calls costed)"
-        )
-    costed_tool_calls = rc.get("costed_explicit_tool_calls") or 0
-    incomplete_tool_calls = rc.get("incomplete_explicit_tool_calls") or 0
-    if costed_tool_calls or (incomplete_tool_calls and rc.get("explicit_tool_jev_cost") is not None):
-        # An incomplete call adds only its known partial subtotal, if any, to
-        # the value, so the note says "incomplete" rather than claiming its spend.
-        incomplete_note = f" + {incomplete_tool_calls} incomplete" if incomplete_tool_calls else ""
-        lines.append(
-            "Recorded explicit-tool Jev cost (provider-reported): "
-            f"{_format_cost_value(rc['explicit_tool_jev_cost'])} "
-            f"({costed_tool_calls} calls costed{incomplete_note})"
-        )
-    if rc.get("uncosted_explicit_tool_calls") is None:
-        tool_uncosted_clause = "explicit Jev tools"
-    elif rc.get("uncosted_explicit_tool_calls_status") == "partial":
-        tool_uncosted_clause = f"{rc['uncosted_explicit_tool_calls']} uncosted explicit Jev tool calls (partial)"
-    else:
-        tool_uncosted_clause = f"{rc['uncosted_explicit_tool_calls']} uncosted explicit Jev tool calls"
-    if rc["uncosted_effort_jev_calls"] is None:
-        if sources["effort"]["state"] == "unavailable":
-            lines.append(
-                f"Not costed here: adaptive-effort Jev calls (effort history unavailable) "
-                f"and {tool_uncosted_clause}. Recorded spend only."
-            )
-        else:
-            lines.append(
-                f"Not costed here: adaptive-effort Jev calls (effort history partial, unknown count) "
-                f"and {tool_uncosted_clause}. Recorded spend only."
-            )
-    elif rc.get("uncosted_effort_jev_calls_status") == "partial":
-        lines.append(
-            f"Not costed here: {rc['uncosted_effort_jev_calls']} adaptive-effort Jev calls (partial) "
-            f"and {tool_uncosted_clause}. Recorded spend only."
-        )
-    else:
-        lines.append(
-            f"Not costed here: {rc['uncosted_effort_jev_calls']} adaptive-effort Jev calls "
-            f"and {tool_uncosted_clause}. Recorded spend only."
-        )
-    lines.append(report["coverage"])
+    view = _summary_view(report)
+    lines = [
+        "Switchyard - Activity",
+        f"{view['days_label']}; {view['scope_label']}",
+    ]
+    lead_lines = [*view["highlights"], *view["empty_lines"]]
+    if view["cost_headline"]:
+        lead_lines.append(view["cost_headline"])
+    if view["attention"]:
+        lead_lines.append(view["attention"])
+    if lead_lines:
+        lines.append("")
+        lines.extend(lead_lines)
+
+    for section in view["sections"]:
+        lines.append("")
+        lines.append(section["plain_title"])
+        for item in section["items"]:
+            kind = item["kind"]
+            if kind == "rate":
+                pct = f"{item['count'] / item['total']:.1%}"
+                lines.append(f"  {item['label']}: {item['count']}/{item['total']} ({pct})")
+            elif kind == "parts":
+                prefix = item.get("plain_prefix", "")
+                lines.append(f"  {prefix}{', '.join(item['parts'])}")
+            else:
+                lines.append(f"  {item['plain']}")
     return "\n".join(lines)
 
 
