@@ -4,10 +4,9 @@
 
 ## Checks run
 
-- [ ] `python3 -m unittest discover -s tests -v`
-- [ ] `python3 evaluation/evaluate.py --validate`
-- [ ] `python3 scripts/check_portability.py` and `python3 scripts/check_portability.py --history`
-- [ ] Other checks (list below, e.g. `hermes plugins validate --json .`, `hermes plugins doctor --ci .`, `ruff`, `actionlint` / `shellcheck`, release build/verify):
+- [ ] `"$HERMES_PYTHON" scripts/dev_check.py --json` (offline compile, portability, pinned Ruff, native `validate` / `doctor --ci` / schema & handler checks, parallel unit suite, and `evaluation/evaluate.py --validate`)
+- [ ] `python3 scripts/check_portability.py --history` and `python3 scripts/build_release.py --source-sha "$(git rev-parse --verify HEAD)" --output-dir <tmp>` (when touching `RELEASE_FILES` or release verification)
+- [ ] Other checks (list below, e.g. targeted `unittest`, `actionlint` / `shellcheck` for workflow edits):
 
 ## Evidence and test boundaries
 

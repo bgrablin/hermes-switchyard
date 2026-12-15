@@ -21,23 +21,30 @@ Never add any of the following to source, tests, docs, or issue reports:
 
 ## Run the local checks
 
-From the repository root:
+From the repository root using the Python executable from a pre-provisioned pinned native Hermes virtual environment (see [CI setup](docs/CI.md#offline-compatibility) to provision the pinned checkout and environment outside `~/.hermes` and the repository):
 
 ```text
-python -m unittest discover -s tests -v
-python evaluation/evaluate.py --validate
-python scripts/check_portability.py
-python scripts/check_portability.py --history
-python scripts/build_release.py --source-sha "$(git rev-parse --verify HEAD)" --output-dir dist
+"$HERMES_PYTHON" scripts/dev_check.py --json
+```
+
+Omit `--json` for concise per-step pass/fail lines. For targeted runs and release packaging checks:
+
+```text
+"$HERMES_PYTHON" -B -m unittest discover -s tests -v
+"$HERMES_PYTHON" -B evaluation/evaluate.py --validate
+"$HERMES_PYTHON" -B scripts/check_portability.py
+"$HERMES_PYTHON" -B scripts/check_portability.py --history
+"$HERMES_PYTHON" -B scripts/build_release.py --source-sha "$(git rev-parse --verify HEAD)" --output-dir <tmp>
 ```
 
 What these do:
 
-- **Unit tests** run offline with synthetic fixtures. Some tests skip, with a stated reason, when no Hermes runtime can be imported.
+- **Offline developer runner (`scripts/dev_check.py`):** Verifies the pinned Hermes SHA, Python range, sibling `hermes` CLI inside the virtual environment (never a `PATH` bootstrapper), and offline pinned `ruff==0.11.13` (capturing `UV_CACHE_DIR` before isolation and setting `UV_OFFLINE=1`). It runs `compileall`, `scripts/check_portability.py`, `ruff`, `hermes plugins validate --json`, `hermes plugins doctor --ci`, `scripts/ci/check_native_hermes.py`, `scripts/ci/check_native_tool_invocation.py`, `scripts/run_tests_parallel.py` (verifying `ran > 0`, `ran + not_run == collected`, and zero failures/errors), and `evaluation/evaluate.py --validate` inside a fresh disposable `HOME`/`USERPROFILE`/`HERMES_HOME` with `HERMES_DISABLE_LAZY_INSTALLS=1`, `SWITCHYARD_REQUIRE_HERMES=1`, stripped credentials, `PYTHONDONTWRITEBYTECODE=1`, and `PYTHONPYCACHEPREFIX` plus tool outputs redirected into its temporary scratch directory, returning a redacted summary (no local paths or raw logs).
+- **Unit tests** run offline with synthetic fixtures in an isolated `HERMES_HOME` so host config reads cannot touch a user profile. Some tests skip, with a stated reason, when no Hermes runtime can be imported.
 - **CI runs the same suite in parallel** with `python scripts/run_tests_parallel.py -v`. It collects tests exactly as `unittest discover -s tests` does, packs them into balanced shards (one per worker by default), runs each shard in one isolated `unittest` child process (own temp directory and a copy of `HERMES_HOME` without its installed runtimes, caches, sessions, or logs), and fails unless every collected test is accounted for. By default it uses one worker per CPU minus one, at most three (three on a four-CPU CI runner), so the runner and host keep a CPU free; under it, the real-Hermes exposure tests start their nested Hermes probes one at a time. Use `--workers N` or `--shards N` to change the worker or shard count.
 - **The evaluator** uses public synthetic fixtures. It never calls the live Decisions service or drives a real GUI.
-- **The portability check** scans for private paths, credentials, and stale branding. `--history` scans the Git history as well.
-- **The release builder** reads its fixed file allowlist from Git at the given commit and writes a deterministic ZIP. It then verifies extraction, hashes, the manifest, the entrypoint, and the source reference. If you add a doc that the README links to, add it to `RELEASE_FILES` in `scripts/build_release.py`.
+- **The portability check** scans for private paths, credentials, and stale branding. `--history` walks the Git history as well and is part of release verification (`release-candidate.yml`).
+- **The release builder** reads its fixed file allowlist from Git at the given commit and writes a deterministic ZIP outside the checkout. It then verifies extraction, hashes, the manifest, the entrypoint, and the source reference. If you add a doc that the README links to, add it to `RELEASE_FILES` in `scripts/build_release.py`.
 
 Don't commit `dist/`, test results, caches, logs, or local evidence. Keep behavior tests under `tests/`, and focus them on observable contracts rather than source-text snapshots.
 
