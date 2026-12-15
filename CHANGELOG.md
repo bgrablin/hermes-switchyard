@@ -10,6 +10,7 @@
 - Skip known setup-incomplete skills in automatic routing and staging. Distinguish setup from load failures and deferred loads. Add a synthetic 252-skill shortlist and confidence check without changing routing thresholds. (#302, #308)
 - Show retained coverage, compaction scoring, follow-up skill loads, cost coverage and elapsed-time samples in `wow`. Add responsive terminal reports, readable `--human` summaries and a compact Desktop activity row. (#309, #310)
 - Correct the install guide's field projection limit to 4,000 scrubbed characters. (#311)
+- Clear the Desktop/Web inline activity notice when the next user message is submitted in that conversation and keep dismissed or expired turns from returning on navigation or event replay, while preserving same-turn updates, fresh turns, and other sessions' notices. (#329)
 
 ## 0.7.0 (2026-12-10)
 

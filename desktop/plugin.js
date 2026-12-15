@@ -14,8 +14,16 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const STYLE_ID = 'hermes-switchyard-notice-style'
 const DIRECTIVE_NAME = 'switchyard-notice'
 const NOTICE_EVENT = 'plugin.hermes-switchyard.notice'
+const MESSAGE_START_EVENT = 'message.start'
+const MESSAGE_COMPLETE_EVENT = 'message.complete'
+const SESSION_INFO_EVENT = 'session.info'
 const COMPOSER_NOTICE_ID = 'switchyard-composer-notice'
 const MAX_SESSIONS = 128
+const MAX_ALIASES = MAX_SESSIONS * 2
+const MAX_RUNTIMES_PER_STORED = 4
+const MAX_RETIRED_TURNS_PER_SESSION = 32
+const MAX_SESSION_ID_LEN = 256
+const MAX_TURN_ID_LEN = 512
 const CTRL_RE = /[\u0000-\u001f\u007f]+/g
 
 const NOTICE_CSS = `
@@ -318,8 +326,8 @@ const plugin = {
   description: 'Out-of-band Desktop and Web activity banners for verified Hermes Switchyard turns.',
   register(ctx) {
     const removeStyle = ensureStyleTag()
-    let unsubscribe = null
-    let resetNotices = null
+    const disposers = []
+    let resetState = null
 
     const area = sdk.TRANSCRIPT_DIRECTIVE_AREA || 'transcript.directives'
     ctx.register({
@@ -339,34 +347,257 @@ const plugin = {
       typeof sdk.useComposerSession === 'function'
     ) {
       const $notices = sdk.atom({})
-      resetNotices = () => $notices.set({})
+      const runtimeToStored = new Map()
+      const storedToRuntimes = new Map()
+      const retiredTurns = new Map()
+      const seenStarts = new Map()
+      const busySessions = new Set()
 
-      function dismissNotice(key) {
+      function touchMap(map, key, value, maxSize, onEvict) {
+        map.delete(key)
+        map.set(key, value)
+        while (map.size > maxSize) {
+          const oldestKey = map.keys().next().value
+          const oldestValue = map.get(oldestKey)
+          map.delete(oldestKey)
+          if (typeof onEvict === 'function') {
+            onEvict(oldestKey, oldestValue)
+          }
+        }
+      }
+
+      function removeAliasLink(runtimeId, storedId) {
+        if (runtimeToStored.get(runtimeId) === storedId) {
+          runtimeToStored.delete(runtimeId)
+        }
+        const runtimes = storedToRuntimes.get(storedId)
+        if (runtimes) {
+          runtimes.delete(runtimeId)
+          if (runtimes.size === 0) {
+            storedToRuntimes.delete(storedId)
+          }
+        }
+      }
+
+      function linkSessionAlias(runtimeId, storedId) {
+        const rt = sanitizeField(runtimeId, MAX_SESSION_ID_LEN)
+        const st = sanitizeField(storedId, MAX_SESSION_ID_LEN)
+        if (!rt || !st || rt === st) return
+        if (runtimeToStored.get(st) === rt) {
+          removeAliasLink(st, rt)
+        }
+        const previousStored = runtimeToStored.get(rt)
+        if (previousStored && previousStored !== st) {
+          removeAliasLink(rt, previousStored)
+        }
+        touchMap(runtimeToStored, rt, st, MAX_ALIASES, (evictedRt, evictedSt) => {
+          const set = storedToRuntimes.get(evictedSt)
+          if (set) {
+            set.delete(evictedRt)
+            if (set.size === 0) storedToRuntimes.delete(evictedSt)
+          }
+        })
+        const runtimes = storedToRuntimes.get(st) || new Set()
+        runtimes.delete(rt)
+        runtimes.add(rt)
+        while (runtimes.size > MAX_RUNTIMES_PER_STORED) {
+          const oldestRt = runtimes.values().next().value
+          runtimes.delete(oldestRt)
+          if (runtimeToStored.get(oldestRt) === st) {
+            runtimeToStored.delete(oldestRt)
+          }
+        }
+        touchMap(storedToRuntimes, st, runtimes, MAX_SESSIONS, (evictedSt, evictedSet) => {
+          for (const member of evictedSet) {
+            if (runtimeToStored.get(member) === evictedSt) {
+              runtimeToStored.delete(member)
+            }
+          }
+        })
+      }
+
+      function canonicalSessionKey(sid) {
+        return runtimeToStored.get(sid) || sid
+      }
+
+      function sessionAliases(sid) {
+        if (!sid) return []
+        const canonical = canonicalSessionKey(sid)
+        const aliases = [canonical]
+        if (sid !== canonical) {
+          aliases.push(sid)
+        }
+        const runtimes = storedToRuntimes.get(canonical)
+        if (runtimes) {
+          for (const rt of runtimes) {
+            if (!aliases.includes(rt)) aliases.push(rt)
+          }
+        }
+        return aliases
+      }
+
+      function executionKeyForEvent(event) {
+        if (!event || typeof event !== 'object') return ''
+        const admissionId = sanitizeField(event.admission_id, 256)
+        if (admissionId) return `adm:${admissionId}`
+        const epoch = typeof event.authority_epoch === 'number' && Number.isFinite(event.authority_epoch)
+          ? String(event.authority_epoch)
+          : ''
+        const generation = typeof event.execution_generation === 'number' && Number.isFinite(event.execution_generation)
+          ? String(event.execution_generation)
+          : ''
+        return generation ? `gen:${epoch}:${generation}` : ''
+      }
+
+      function frameKeyForEvent(event) {
+        if (!event || typeof event !== 'object') return ''
+        if (typeof event.seq !== 'number' || !Number.isFinite(event.seq)) return ''
+        const epoch = sanitizeField(event.replay_epoch || event.replayEpoch, 128)
+        return `seq:${epoch}:${event.seq}`
+      }
+
+      function markBoundedToken(map, sid, token) {
+        if (!sid || !token) return
+        const canonical = canonicalSessionKey(sid)
+        const set = map.get(canonical) || new Set()
+        set.delete(token)
+        set.add(token)
+        while (set.size > MAX_RETIRED_TURNS_PER_SESSION) {
+          set.delete(set.values().next().value)
+        }
+        touchMap(map, canonical, set, MAX_SESSIONS)
+      }
+
+      function hasBoundedToken(map, sid, token) {
+        if (!sid || !token) return false
+        for (const alias of sessionAliases(sid)) {
+          const set = map.get(alias)
+          if (set && set.has(token)) {
+            return true
+          }
+        }
+        return false
+      }
+
+      function markTurnRetired(sid, retireKey) {
+        markBoundedToken(retiredTurns, sid, retireKey)
+      }
+
+      function isTurnRetired(sid, retireKey) {
+        return hasBoundedToken(retiredTurns, sid, retireKey)
+      }
+
+      function retireSessionNotice(sid, extraAliases) {
+        const cleanSid = sanitizeField(sid, MAX_SESSION_ID_LEN)
+        if (!cleanSid) return
+        if (Array.isArray(extraAliases) && extraAliases.length >= 2) {
+          linkSessionAlias(extraAliases[0], extraAliases[1])
+        }
+        const aliases = sessionAliases(cleanSid)
+        if (Array.isArray(extraAliases)) {
+          for (const extra of extraAliases) {
+            const cleanExtra = sanitizeField(extra, MAX_SESSION_ID_LEN)
+            if (cleanExtra && !aliases.includes(cleanExtra)) {
+              aliases.push(cleanExtra)
+            }
+          }
+        }
         const current = $notices.get()
-        if (!current || !Object.hasOwn(current, key)) return
-        const next = { ...current }
-        delete next[key]
-        $notices.set(next)
+        if (!current) return
+        let next = null
+        for (const key of aliases) {
+          if (!Object.hasOwn(current, key)) continue
+          const existing = current[key]
+          if (existing && existing.retireKey) {
+            markTurnRetired(cleanSid, existing.retireKey)
+          }
+          if (!next) next = { ...current }
+          delete next[key]
+        }
+        if (next) {
+          $notices.set(next)
+        }
+      }
+
+      function isSessionBusy(sid) {
+        for (const alias of sessionAliases(sid)) {
+          if (busySessions.has(alias)) return true
+        }
+        return false
+      }
+
+      function markActiveNoticeObservedBusy(sid) {
+        const cleanSid = sanitizeField(sid, MAX_SESSION_ID_LEN)
+        if (!cleanSid) return
+        const current = $notices.get()
+        if (!current) return
+        for (const alias of sessionAliases(cleanSid)) {
+          const existing = Object.hasOwn(current, alias) ? current[alias] : null
+          if (existing && !existing.observedBusy) {
+            existing.observedBusy = true
+          }
+        }
       }
 
       function recordNotice(event) {
         if (!event || typeof event !== 'object') return
+        if (event.replayed === true) return
         const payload = event.payload && typeof event.payload === 'object' ? event.payload : null
         if (!payload) return
-        const rawSid = typeof event.session_id === 'string' && event.session_id.trim()
-          ? event.session_id
-          : payload.session_id
-        const sid = sanitizeField(rawSid, 256)
+        const eventSid = sanitizeField(event.session_id, MAX_SESSION_ID_LEN)
+        const payloadSid = sanitizeField(payload.session_id, MAX_SESSION_ID_LEN)
+        const sid = eventSid || payloadSid
         if (!sid) return
         const primary = sanitizeField(payload.primary, 280)
         const detail = sanitizeField(payload.detail, 320)
         const hint = sanitizeField(payload.hint, 48)
-        const turnId = sanitizeField(payload.turn_id, 128)
+        const turnId = sanitizeField(payload.turn_id, MAX_TURN_ID_LEN)
         if (!primary && !detail) return
+        const retireKey = turnId || frameKeyForEvent(event)
+        if (retireKey && isTurnRetired(sid, retireKey)) return
+        syncFocusedAlias()
+        const executionKey = executionKeyForEvent(event)
+        if (executionKey) {
+          markBoundedToken(seenStarts, sid, executionKey)
+        }
+        const canonical = canonicalSessionKey(sid)
+        const aliases = sessionAliases(sid)
         const current = $notices.get() || {}
+        let existing = Object.hasOwn(current, canonical) ? current[canonical] : null
+        if (!existing) {
+          for (const alias of aliases) {
+            if (Object.hasOwn(current, alias)) {
+              existing = current[alias]
+              break
+            }
+          }
+        }
+        const observedBusy = Boolean(
+          isSessionBusy(sid) ||
+          (existing && turnId && existing.turnId === turnId && existing.observedBusy)
+        )
+        const hasAliasDuplicate = aliases.some(alias => alias !== canonical && Object.hasOwn(current, alias))
+        if (
+          existing &&
+          Object.hasOwn(current, canonical) &&
+          !hasAliasDuplicate &&
+          existing.primary === primary &&
+          existing.detail === detail &&
+          existing.hint === hint &&
+          existing.turnId === turnId &&
+          existing.retireKey === retireKey &&
+          existing.executionKey === executionKey
+        ) {
+          if (observedBusy && !existing.observedBusy) {
+            existing.observedBusy = true
+          }
+          return
+        }
         const next = { ...current }
-        delete next[sid]
-        next[sid] = { primary, detail, hint, turnId }
+        for (const alias of aliases) {
+          delete next[alias]
+        }
+        next[canonical] = { primary, detail, hint, turnId, retireKey, executionKey, observedBusy }
         const keys = Object.keys(next)
         while (keys.length > MAX_SESSIONS) {
           delete next[keys.shift()]
@@ -374,26 +605,169 @@ const plugin = {
         $notices.set(next)
       }
 
-      if (typeof ctx.onEvent === 'function') {
-        unsubscribe = ctx.onEvent(NOTICE_EVENT, recordNotice)
-      } else if (sdk.host && typeof sdk.host.onEvent === 'function') {
-        unsubscribe = sdk.host.onEvent(NOTICE_EVENT, recordNotice)
+      function handleMessageStart(event) {
+        if (!event || typeof event !== 'object') return
+        const sid = sanitizeField(event.session_id, MAX_SESSION_ID_LEN)
+        if (!sid) return
+        syncFocusedAlias()
+        const payload = event.payload && typeof event.payload === 'object' ? event.payload : null
+        const streamTurnId = sanitizeField(payload && payload.turn_id, MAX_TURN_ID_LEN)
+        const streamToken = streamTurnId ? `turn:${streamTurnId}` : ''
+        const execKey = executionKeyForEvent(event)
+        const recordStartTokens = () => {
+          if (streamToken) markBoundedToken(seenStarts, sid, streamToken)
+          if (execKey) markBoundedToken(seenStarts, sid, execKey)
+        }
+        if (event.replayed === true) {
+          recordStartTokens()
+          return
+        }
+        if (
+          (streamToken && hasBoundedToken(seenStarts, sid, streamToken)) ||
+          (execKey && hasBoundedToken(seenStarts, sid, execKey))
+        ) {
+          recordStartTokens()
+          return
+        }
+        if (execKey) {
+          const current = $notices.get() || {}
+          for (const alias of sessionAliases(sid)) {
+            const active = Object.hasOwn(current, alias) ? current[alias] : null
+            if (active && active.executionKey && active.executionKey === execKey) {
+              recordStartTokens()
+              return
+            }
+          }
+        }
+        recordStartTokens()
+        retireSessionNotice(sid)
+      }
+
+      function handleMessageComplete(event) {
+        if (!event || typeof event !== 'object') return
+        const sid = sanitizeField(event.session_id, MAX_SESSION_ID_LEN)
+        if (!sid) return
+        markActiveNoticeObservedBusy(sid)
+      }
+
+      function handleSessionInfo(event) {
+        if (!event || typeof event !== 'object') return
+        const runtimeSid = sanitizeField(event.session_id, MAX_SESSION_ID_LEN)
+        const payload = event.payload && typeof event.payload === 'object' ? event.payload : null
+        if (!payload) return
+        const storedSid = sanitizeField(payload.stored_session_id, MAX_SESSION_ID_LEN)
+        if (runtimeSid && storedSid && runtimeSid !== storedSid) {
+          linkSessionAlias(runtimeSid, storedSid)
+        }
+        if (payload.running === false && runtimeSid) {
+          markActiveNoticeObservedBusy(runtimeSid)
+        }
+      }
+
+      function syncFocusedAlias() {
+        const hostState = sdk.host && sdk.host.state
+        if (!hostState) return
+        const focusedRuntime = hostState.focusedSessionId && typeof hostState.focusedSessionId.get === 'function'
+          ? sanitizeField(hostState.focusedSessionId.get(), MAX_SESSION_ID_LEN)
+          : ''
+        const focusedStored = hostState.focusedStoredSessionId && typeof hostState.focusedStoredSessionId.get === 'function'
+          ? sanitizeField(hostState.focusedStoredSessionId.get(), MAX_SESSION_ID_LEN)
+          : ''
+        if (focusedRuntime && focusedStored && focusedRuntime !== focusedStored) {
+          linkSessionAlias(focusedRuntime, focusedStored)
+        }
+      }
+
+      function handleBusyBySession(nextMap) {
+        const nextBusy = new Set()
+        if (nextMap && typeof nextMap === 'object') {
+          for (const [rawSid, isBusy] of Object.entries(nextMap)) {
+            if (!isBusy) continue
+            const sid = sanitizeField(rawSid, MAX_SESSION_ID_LEN)
+            if (sid) nextBusy.add(sid)
+          }
+        }
+        syncFocusedAlias()
+        for (const sid of nextBusy) {
+          if (busySessions.has(sid)) continue
+          const current = $notices.get() || {}
+          let absorbedLiveCatchUp = false
+          for (const alias of sessionAliases(sid)) {
+            const active = Object.hasOwn(current, alias) ? current[alias] : null
+            if (active && !active.observedBusy) {
+              active.observedBusy = true
+              absorbedLiveCatchUp = true
+            }
+          }
+          if (!absorbedLiveCatchUp) {
+            retireSessionNotice(sid)
+          }
+        }
+        busySessions.clear()
+        for (const sid of nextBusy) {
+          busySessions.add(sid)
+        }
+      }
+
+      function subscribeEvent(type, handler) {
+        let off = null
+        if (typeof ctx.onEvent === 'function') {
+          off = ctx.onEvent(type, handler)
+        } else if (sdk.host && typeof sdk.host.onEvent === 'function') {
+          off = sdk.host.onEvent(type, handler)
+        }
+        if (typeof off === 'function') {
+          disposers.push(off)
+        }
+      }
+
+      subscribeEvent(NOTICE_EVENT, recordNotice)
+      subscribeEvent(MESSAGE_START_EVENT, handleMessageStart)
+      subscribeEvent(MESSAGE_COMPLETE_EVENT, handleMessageComplete)
+      subscribeEvent(SESSION_INFO_EVENT, handleSessionInfo)
+
+      const busyAtom = sdk.host && sdk.host.state && sdk.host.state.busyBySession
+      if (busyAtom && typeof busyAtom.listen === 'function') {
+        if (typeof busyAtom.get === 'function') {
+          const initial = busyAtom.get()
+          if (initial && typeof initial === 'object') {
+            for (const [rawSid, isBusy] of Object.entries(initial)) {
+              if (!isBusy) continue
+              const sid = sanitizeField(rawSid, MAX_SESSION_ID_LEN)
+              if (sid) busySessions.add(sid)
+            }
+          }
+        }
+        const offBusy = busyAtom.listen(handleBusyBySession)
+        if (typeof offBusy === 'function') {
+          disposers.push(offBusy)
+        }
+      }
+
+      resetState = () => {
+        $notices.set({})
+        runtimeToStored.clear()
+        storedToRuntimes.clear()
+        retiredTurns.clear()
+        seenStarts.clear()
+        busySessions.clear()
       }
 
       function SwitchyardComposerNotice() {
         const session = sdk.useComposerSession() || {}
         const notices = sdk.useValue($notices) || {}
-        const storedId = typeof session.storedSessionId === 'string' ? session.storedSessionId.trim() : ''
-        const runtimeId = typeof session.sessionId === 'string' ? session.sessionId.trim() : ''
-        const matchKey =
-          (storedId && Object.hasOwn(notices, storedId) && storedId) ||
-          (runtimeId && Object.hasOwn(notices, runtimeId) && runtimeId) ||
-          ''
+        const storedId = sanitizeField(session.storedSessionId, MAX_SESSION_ID_LEN)
+        const runtimeId = sanitizeField(session.sessionId, MAX_SESSION_ID_LEN)
+        const candidates = []
+        for (const key of [storedId, runtimeId, ...sessionAliases(storedId), ...sessionAliases(runtimeId)]) {
+          if (key && !candidates.includes(key)) candidates.push(key)
+        }
+        const matchKey = candidates.find(key => Object.hasOwn(notices, key)) || ''
         if (!matchKey) return null
         return jsx(SwitchyardNoticeRow, {
           attrs: notices[matchKey],
           source: '',
-          onDismiss: () => dismissNotice(matchKey)
+          onDismiss: () => retireSessionNotice(matchKey, [runtimeId, storedId])
         })
       }
 
@@ -407,13 +781,15 @@ const plugin = {
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
         removeStyle()
-        if (typeof unsubscribe === 'function') {
-          unsubscribe()
-          unsubscribe = null
+        while (disposers.length > 0) {
+          const off = disposers.pop()
+          if (typeof off === 'function') {
+            off()
+          }
         }
-        if (typeof resetNotices === 'function') {
-          resetNotices()
-          resetNotices = null
+        if (typeof resetState === 'function') {
+          resetState()
+          resetState = null
         }
       })
     }
