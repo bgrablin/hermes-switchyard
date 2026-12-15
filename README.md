@@ -2,9 +2,11 @@
 
 Version: 0.7.0
 
-**Switchyard gives [Hermes Agent](https://github.com/NousResearch/hermes-agent) a fast helper model ([Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev)) for small multiple-choice, rating, and yes/no decisions, enforces limits you control on your own machine, and records local receipts for automatic routing and adaptive-effort decisions.**
+**Hermes Switchyard trims bulky tool results and skips extra skill lookups for [Hermes Agent](https://github.com/NousResearch/hermes-agent) using a fast helper model ([Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev)).**
 
-During a conversation, an AI agent faces small logistical choices: *Which installed skill fits this task? Does "thanks!" really need maximum thinking effort? Which link on this public documentation page should I click next?* Asking a large frontier model to stop and deliberate over every small routing step wastes tokens and time. Switchyard hands those bounded questions to **Jev** — a fast decision model that answers in a few hundred milliseconds — then checks the answer against local rules before acting.
+When you ask Hermes to find a GitHub issue or look up a detail in the docs, tools often return pages of extra fields your question never needed. Switchyard trims those results before your main model reads them and saves the full output locally. In [two live Hermes `v1.0.0` tests](docs/BENCHMARKS.md#phase-5c-real-hermes-mcp--dataweb-field-projection-projection-real-16-turnsrun-two-live-runs) on those tasks, Hermes with Switchyard found all **13/13 facts** each time using **42.0%–49.5% fewer tokens** than Hermes alone. On 40+ skill profiles, it also preloads matching skills between turns.
+
+**[Quickstart](#quickstart)** · **[Benchmarks & setup](docs/BENCHMARKS.md#proven-vs-stock-hermes-v100-live-whole-turn-ab)** · **[Privacy & opt-outs](#privacy-at-a-glance)** — uses your TypeSafe or OpenRouter key; default hosted features send bounded, secret-scrubbed current-turn text; isolated test results vary by workload.
 
 ![Switchyard shows a dismissible skill preload notice above the Hermes message box.](docs/assets/switchyard-inline-notice.png)
 
@@ -118,6 +120,20 @@ hermes switchyard test --live --public-or-sanitized-data-ack
 ```
 
 It prints `"status": "passed"` only after Jev responds.
+
+### 5. Try one real turn and inspect `/switchyard wow`
+
+Open a fresh `hermes chat` session with Hermes' `web` toolset and a web-search backend configured (run `hermes tools` to check or enable `web` if `web_search` is unavailable), and run a short public lookup without asking for verbatim output:
+
+```text
+Use web_search to find the official Python 3.14 release highlights and summarize the top 3 points.
+```
+
+*(Using a read-only GitHub MCP server instead of `web_search`? Ask Hermes to list recent open issues in a public repository and summarize the top 3 titles.)*
+
+Then run `/switchyard wow` in chat (or `hermes switchyard wow` in your terminal; [local report guide](docs/WOW-LOCAL-REPORT.md)) and check what Switchyard recorded locally:
+- **Field projection:** look for whether the tool output was trimmed, how many bytes were omitted locally, and that no projection worker errors occurred (Switchyard does not wait for Jev, so small payloads or fast tool returns skip trimming cleanly; when a result is trimmed, Switchyard writes the raw output to a private local archive and appends a projection history record under a bounded lock before returning, and quiet sections with no activity may be omitted).
+- **Skill routing & recorded cost:** profiles with fewer than 40 auto-discovered skills skip automatic skill routing with zero Jev calls, and abstaining is normal on 40+ skill catalogs too, so no skill preload is guaranteed on any given turn. When routing runs, the report shows retained routing counts and provider-reported routing cost only (never total spend, token savings, or task quality).
 
 **Quick fixes if setup hits a snag:**
 - **Security scan blocked a GitHub install:** Read the reported findings carefully — never blindly add `--force` to bypass a scan warning.

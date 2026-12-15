@@ -226,7 +226,7 @@ On Turn 3, crossing `78,000` tokens caused stock `compressor` to compact mid-ses
 
 ### Phase 5C: Real-Hermes MCP & `data.web` field projection (`projection-real`, 16 turns/run, two live runs)
 
-Four 2-turn sessions per arm called benchmark-registered Hermes `v1.0.0` MCP-named tools (`mcp__github__list_issues`, ~42 KB per repo, including a 2-repo multi-call turn testing P2 single-flight memoization; and `mcp__docs__search_docs` returning Hermes' native `{"success": true, "data": {"web": [...]}}` ~36 KB envelope) dispatched through Hermes' deferred `tool_call` bridge (`450 ms` tool delay).
+Four 2-turn sessions per arm called benchmark-registered Hermes `v1.0.0` MCP-named tools returning public synthetic fixtures (`mcp__github__list_issues`, ~42 KB per repo, including a 2-repo multi-call turn testing P2 single-flight memoization; and `mcp__docs__search_docs` returning Hermes' native `{"success": true, "data": {"web": [...]}}` ~36 KB envelope) dispatched through Hermes' deferred `tool_call` bridge (`450 ms` simulated tool delay).
 
 | Run & arm (`projection-real`, 8 turns / 16 API calls) | Fact recall | Total tokens (sum / median) | Wall time (total / median) | Hits / saved bytes / archives | Jev calls / errors |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -276,6 +276,21 @@ python3 evaluation/benchmark/phase5_ab.py --suite cache-compaction --live --publ
 python3 evaluation/benchmark/phase5_ab.py --suite projection-real  --live --public-synthetic-ack --max-turns 16 --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
 python3 evaluation/benchmark/phase5_ab.py --suite speculative-v4a  --live --public-synthetic-ack --max-turns 12 --provider nous --model openai/gpt-6.2-sol --reasoning-effort high
 ```
+
+## Observational example: single-profile `/switchyard wow` snapshot (non-comparative)
+
+Separate from the controlled A/B suites above (**not a headline benchmark, single run, or comparative result**), here is a compact public-safe aggregate subset from one user-supplied partial retained profile `/switchyard wow` snapshot taken on December 15, 2026 (no control arm, different retained time spans across sources, no device/session/path details, and no raw captures):
+
+| Retained `/switchyard wow` counter | Observed value | What the counter measures (and its boundary) |
+| --- | ---: | --- |
+| Field projection (`projection_hits` / `projection_errors`) | **44 / 527** trimmed (`0` errors) | Retained `projection-history.jsonl` evaluations with `outcome == "projected"` and `0` `miss_error` worker failures. |
+| Local payload omitted (`projection_omitted_bytes`) | **145,637 bytes** | Exact local bytes omitted across the 44 trimmed tool outputs (`/switchyard wow` reports omitted bytes, not raw payload denominators); local payload reduction only, not proven billed token savings. |
+| Verified skill preloads (`skills_loaded` / `observed_turns`) | **20 / 500** routing turns | Valid retained routing turns with verified `loaded` status (`500` is the `receipt-history.jsonl` retention cap, so history is partial). |
+| Preload refetches (`skills_refetched`) | **0 / 20** observed | Observed preloaded turns where the model later called `skill_view` for the same preloaded skill. |
+| Hosted abstentions (`hosted_abstentions` / `hosted_attempts`) | **412 / 449** hosted turns | Hosted routing turns that abstained; `183 / 412` had a later model `skill_view` load (`hosted_abstentions_then_loaded`). |
+| Later loads outside shortlist (`loads_outside_shortlist`) | **82 / 86** comparable turns | Among the 86 later-load turns whose offered shortlist was completely recorded, turns where **at least one** later `skill_view` was outside the offered list (not necessarily every later load, and not proof preloading would have helped). |
+
+**Boundaries of this snapshot:** These aggregates come from partial retained logs covering different time spans on one profile rather than a single run or controlled A/B test. Session costs, latencies, cache-hit or compaction attribution, token savings, and task quality are intentionally omitted and cannot be inferred from a local `wow` report ([WOW-LOCAL-REPORT.md](WOW-LOCAL-REPORT.md)).
 
 ## v0.6.2 measurements
 
