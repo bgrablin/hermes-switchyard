@@ -68,6 +68,7 @@ RELEASE_FILES = (
     "docs/assets/hermes-switchyard-overview.png",
     "docs/assets/hermes-switchyard-performance.png",
     "docs/assets/effort-receipts-recorded.png",
+    "docs/assets/switchyard-inline-notice.png",
     "hermes_switchyard/__init__.py",
     "hermes_switchyard/activity_notice.py",
     "hermes_switchyard/automatic.py",
