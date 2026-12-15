@@ -14,13 +14,14 @@ Optional and drifting Hermes host seams (``agent.*``, ``tools.*``, ``hermes_cli.
 ``gateway.*`` and top-level host modules) are reached through :func:`host_attr` /
 :func:`require_host_attr` so a moved or renamed seam degrades to the caller's fallback.
 Private host helpers get a named wrapper here that also absorbs signature drift:
-``_get_platform_tools``, ``_doctor_runtime``, ``_reasoning_fields`` and
-``_context_pruned_argument_paths``.
+``_get_platform_tools``, ``_doctor_runtime``, ``_reasoning_fields``,
+``_context_pruned_argument_paths``, and ``_lookup_official_docs_pricing``.
 ``tests/test_host_compat.py`` rejects private host imports anywhere else.
 The public ``ContextEngine`` base and built-in ``ContextCompressor`` are reached
 through :func:`context_engine_base` / :func:`context_compressor_base` /
 :func:`build_fallback_compressor`, which degrade to an offline stand-in or None
-when Hermes is not installed. :func:`host_cache_phase` reads the prompt-cache clock.
+when Hermes is not installed. :func:`host_cache_phase` reads the prompt-cache clock,
+and :func:`host_local_model_pricing` reads bundled rate snapshots.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 def require_host_attr(module: str, name: str) -> Any:
@@ -732,3 +734,51 @@ def active_profile_name() -> str | None:
         cleaned = resolved.strip()
         return cleaned or None
     return None
+
+
+
+_SNAPSHOT_RATE_ORIGINS = {
+    "openai": {"api.openai.com"},
+    "anthropic": {"api.anthropic.com"},
+    "google": {"aiplatform.googleapis.com", "generativelanguage.googleapis.com"},
+    "deepseek": {"api.deepseek.com"},
+    "xai": {"api.x.ai"},
+}
+
+
+def host_local_model_pricing(provider: str, model: str, base_url: str = "") -> dict[str, Any] | None:
+    """Read Hermes' bundled standard input rates for a supported first-party route.
+
+    Hermes' general pricing estimator can fetch model metadata. Only its
+    billing-route resolver and bundled snapshot lookup are used here.
+    """
+    resolve = host_attr("agent.usage_pricing", "resolve_billing_route")
+    lookup = host_attr("agent.usage_pricing", "_lookup_official_docs_pricing")
+    if not provider or not model or not callable(resolve) or not callable(lookup):
+        return None
+    try:
+        route = resolve(model, provider=provider, base_url=base_url or None)
+        origins = _SNAPSHOT_RATE_ORIGINS.get(route.provider)
+        if route.billing_mode != "official_docs_snapshot" or not origins:
+            return None
+        if base_url:
+            url = urlparse(base_url)
+            if (
+                url.scheme != "https" or url.hostname not in origins or url.port not in (None, 443)
+                or url.username is not None or url.password is not None or url.query or url.fragment
+            ):
+                return None
+        entry = lookup(route)
+        if entry is None or entry.request_cost:
+            return None
+        return {
+            "unit": "usd_per_1m_tokens",
+            "input": entry.input_cost_per_million,
+            "cache_read": entry.cache_read_cost_per_million,
+            "tier_threshold_tokens": entry.tier_threshold_tokens,
+            "input_above": entry.input_cost_per_million_above,
+            "cache_read_above": entry.cache_read_cost_per_million_above,
+        }
+    except Exception:
+        # An unavailable or changed host pricing contract leaves the estimate unknown.
+        return None

@@ -37,7 +37,7 @@ from .egress import (
     DEFAULT_ROUTING_MODE,
     is_routing_mode,
 )
-from .model_policy import recommend_approved_model
+from .model_policy import build_registry_pricing_lookup, recommend_approved_model
 from .model_route_adapter import register_model_route_adapter
 from .reasoning_effort_adapter import (
     append_effort_record,
@@ -50,6 +50,7 @@ from .defer_tool_schemas import register_defer_tool_schemas_middleware
 from .two_stage_routing import TWO_STAGE_CONFIG_KEYS, TwoStageConfig, skill_excerpt
 
 from . import egress_redaction
+from .cache_cost_advice import DEFAULT_MIN_INCREMENTAL_COST
 from .host_compat import (
     computer_use_backend_name,
     ctx_get_config,
@@ -78,6 +79,7 @@ _UNREGISTERED_RUNTIME_STATUS = {
     "speculative_verification": None,
     "predictive_skill_staging": None,
     "cache_locked_compaction": None,
+    "cache_cost_protection": None,
 }
 _RUNTIME_STATUS = dict(_UNREGISTERED_RUNTIME_STATUS)
 
@@ -230,6 +232,7 @@ def _publish_runtime_status(
             "speculative_verification": _runtime_status_value("speculative_verification"),
             "predictive_skill_staging": _runtime_status_value("predictive_skill_staging"),
             "cache_locked_compaction": _runtime_status_value("cache_locked_compaction"),
+            "cache_cost_protection": _RUNTIME_STATUS.get("cache_cost_protection"),
         }
     )
 
@@ -1403,6 +1406,7 @@ def _cli_handler(args):
             "speculative_verification": _runtime_status_value("speculative_verification"),
             "predictive_skill_staging": _runtime_status_value("predictive_skill_staging"),
             "cache_locked_compaction": cache_status,
+            "cache_cost_protection": _RUNTIME_STATUS.get("cache_cost_protection"),
             "tool_exposure": exposure,
             "toolset_composition": _toolset_composition(),
             "settings_activation": activation_info,
@@ -2664,6 +2668,29 @@ def register(ctx):
             notices.record_effort(receipt)
             return append_effort_record(receipt)
 
+    cache_cost_protection_enabled = setting_bool("cache_cost_protection", False)
+    cache_cost_min_incremental = _config_float(
+        ctx_get_config(ctx, "cache_cost_min_incremental", default=DEFAULT_MIN_INCREMENTAL_COST),
+        default=DEFAULT_MIN_INCREMENTAL_COST,
+        minimum=0.0,
+        maximum=100.0,
+    )
+    # Schema deferral runs after the effort callback and can change its prefix.
+    effort_cache_cost_enabled = cache_cost_protection_enabled and not defer_schemas_enabled
+    effort_pricing_lookup = (
+        build_registry_pricing_lookup(
+            approved_registry,
+            registry_version=approved_registry_version,
+            valid_until=approved_registry_valid_until,
+        )
+        if effort_cache_cost_enabled and setting_bool("adaptive_reasoning_effort", False)
+        else None
+    )
+    _RUNTIME_STATUS["cache_cost_protection"] = {
+        "enabled": cache_cost_protection_enabled,
+        "min_incremental_cost": cache_cost_min_incremental,
+    }
+
     _RUNTIME_STATUS["reasoning_effort_adapter"] = register_reasoning_effort_adapter(
         ctx,
         enabled=setting_bool("adaptive_reasoning_effort", False),
@@ -2686,6 +2713,9 @@ def register(ctx):
         register_llm_request=(not defer_schemas_enabled),
         on_controller=lambda controller: session_disposers.append(controller.dispose_sessions),
         deleted_sessions=deleted_sessions,
+        cache_cost_protection=effort_cache_cost_enabled,
+        cache_cost_min_incremental=cache_cost_min_incremental,
+        pricing_lookup=effort_pricing_lookup,
     )
 
     if (
@@ -2822,6 +2852,9 @@ def register(ctx):
                     capability_fit_threshold=args.get("capability_fit_threshold", schemas.DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD),
                     public_or_sanitized_data_ack=_resolved_public_data_ack(args, standing_ack),
                     deadline_seconds=args.get("deadline_seconds", DEFAULT_OPERATION_DEADLINE_SECONDS),
+                    cache_cost_protection=cache_cost_protection_enabled,
+                    cache_context=args.get("cache_context"),
+                    min_incremental_cost=cache_cost_min_incremental,
                 )))
         except Exception as exc:  # tool handlers return structured errors
             return _error(exc)
@@ -2848,6 +2881,9 @@ def register(ctx):
                     "capability_fit_threshold", schemas.DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD
                 ),
                 public_or_sanitized_data_ack=_resolved_public_data_ack(args, standing_ack),
+                cache_cost_protection=cache_cost_protection_enabled,
+                cache_context=args.get("cache_context"),
+                min_incremental_cost=cache_cost_min_incremental,
             )
             if desktop_model_offers is not None:
                 desktop_model_offers.publish_recommendation(
@@ -3004,9 +3040,17 @@ def register(ctx):
     register_tool(
         "jev_skill_select_many", schemas.MULTI_SKILL_SELECT, multi_skill_handler, decision_tools_available
     )
-    register_tool("jev_model_route", schemas.MODEL_ROUTE, route_handler, decision_tools_available)
     register_tool(
-        "jev_model_route_approved", schemas.MODEL_ROUTE_APPROVED, approved_route_handler, decision_tools_available
+        "jev_model_route",
+        schemas.model_route_schema(approved_registry=False, cache_cost_protection=cache_cost_protection_enabled),
+        route_handler,
+        decision_tools_available,
+    )
+    register_tool(
+        "jev_model_route_approved",
+        schemas.model_route_schema(approved_registry=True, cache_cost_protection=cache_cost_protection_enabled),
+        approved_route_handler,
+        decision_tools_available,
     )
     register_tool(
         "jev_session_search_rerank",

@@ -1,5 +1,6 @@
 """Model-facing schemas for the bounded Jev decision plugin."""
 
+from .cache_cost_advice import MAX_TOKEN_COUNT, PRICE_UNITS
 from .client import DEFAULT_OPERATION_DEADLINE_SECONDS, MAX_OPERATION_DEADLINE_SECONDS
 from .routing import (
     DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD,
@@ -206,6 +207,41 @@ MULTI_SKILL_SELECT = {
     },
 }
 
+_MODEL_PRICING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "unit": {"type": "string", "enum": sorted(PRICE_UNITS)},
+        "input": {"type": "number", "minimum": 0, "description": "Uncached input rate in the declared unit."},
+        "cache_read": {"type": "number", "minimum": 0, "description": "Cached input read rate in the declared unit."},
+        "tier_threshold_tokens": {
+            "type": "integer", "minimum": 1, "maximum": MAX_TOKEN_COUNT,
+            "description": "Prompt length above which the whole-request tier applies.",
+        },
+        "input_above": {"type": "number", "minimum": 0},
+        "cache_read_above": {"type": "number", "minimum": 0},
+    },
+    "required": ["unit"],
+    "additionalProperties": False,
+    "description": "Caller-supplied rates for an estimate. The cost field still controls routing budget and rank.",
+}
+
+_CACHE_CONTEXT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "current_candidate_id": {"type": "string", "minLength": 1, "description": "Exact ID of the warm candidate."},
+        "cached_tokens": {"type": "integer", "minimum": 0, "maximum": MAX_TOKEN_COUNT},
+        "uncached_input_tokens": {"type": "integer", "minimum": 0, "maximum": MAX_TOKEN_COUNT},
+        "cache_phase": {"type": "string", "enum": ["warm", "cold", "unknown"]},
+        "age_seconds": {"type": "number", "minimum": 0},
+        "ttl_seconds": {"type": "number", "exclusiveMinimum": 0},
+    },
+    "additionalProperties": False,
+    "description": (
+        "Optional caller-supplied prefix evidence for an estimate with cache_cost_protection enabled. "
+        "Use only when the next request will reuse the observed prefix. Omit fields that are unknown."
+    ),
+}
+
 _MODEL_CANDIDATE_PROPERTIES = {
     "id": {"type": "string", "minLength": 1},
     "description": {"type": "string"},
@@ -369,6 +405,39 @@ MODEL_ROUTE_APPROVED = {
         "additionalProperties": False,
     },
 }
+
+
+def model_route_schema(*, approved_registry: bool, cache_cost_protection: bool) -> dict:
+    schema = MODEL_ROUTE_APPROVED if approved_registry else MODEL_ROUTE
+    if not cache_cost_protection:
+        return schema
+    parameters = schema["parameters"]
+    properties = {**parameters["properties"], "cache_context": _CACHE_CONTEXT_SCHEMA}
+    if not approved_registry:
+        candidates = properties["candidates"]
+        items = candidates["items"]
+        properties["candidates"] = {
+            **candidates,
+            "items": {
+                **items,
+                "properties": {
+                    **items["properties"],
+                    "provider": {"type": "string", "minLength": 1},
+                    "model": {"type": "string", "minLength": 1},
+                    "base_url": {"type": "string", "description": "Endpoint for the declared provider and model."},
+                    "pricing": _MODEL_PRICING_SCHEMA,
+                },
+            },
+        }
+    return {
+        **schema,
+        "description": (
+            "Advisory approved model routing by eligibility, fit, and ordinal cost. "
+            "Optional cache context and rates provide an input-cost estimate only."
+        ),
+        "parameters": {**parameters, "properties": properties},
+    }
+
 
 SESSION_SEARCH_RERANK = {
     "name": "jev_session_search_rerank",

@@ -114,6 +114,8 @@ Delivery runs in the background and requires a local interactive surface and an 
 | `adaptive_reasoning_effort_receipt_line` | `true` | Legacy on/off version of the setting above (`true` → `auto`, `false` → `off`). |
 | `adaptive_reasoning_effort_deadline_seconds` | `0.0` | How long to wait for Jev: `0.0` (default) uses the route default (`0.7 s` on OpenRouter, `0.4 s` on direct TypeSafe); explicit values from `0.1` to `1.5` seconds override every route. On timeout, your level is sent unchanged. |
 | `adaptive_reasoning_effort_default` | `medium` | Deprecated and unused since 0.5.4. |
+| `cache_cost_protection` | `false` | Opt-in estimate using `cache_context` for [advisory model routing](MODEL-ROUTING.md#optional-cost-aware-cache-protection-cache_cost_protection) and matched cache reads for a supported [adaptive effort](ADAPTIVE-REASONING-EFFORT.md) change. Rate resolution is local. |
+| `cache_cost_min_incremental` | `0.002` | Minimum estimated input-cost increase for protection in the declared rate currency. Accepted values range from `0` to `100`. |
 
 ## Automatic skill routing: everyday settings
 
@@ -201,7 +203,7 @@ Used by the advisory `jev_model_route_approved` tool. Empty by default, so it re
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `approved_model_registry` | `[]` | Your list of approved model records. |
+| `approved_model_registry` | `[]` | Your list of approved model records. Optional `pricing` and `base_url` support local cache estimates. The ordinal `cost` still controls ranking and the routing budget. |
 | `approved_model_registry_version` | `""` | A version label you manage. Required. |
 | `approved_model_registry_valid_until` | `""` | Expiry time with a timezone (ISO-8601). After it passes, the registry is treated as stale. |
 | `approved_model_desktop_apply` | `false` | Opt-in (default off). On Hermes Desktop/Web (v1.0.0+ with `ctx.emit_to_session`, `ctx.register_rpc`, `COMPOSER_AREAS.top`, and `host.request`), renders a separate composer-top action banner for selected `jev_model_route_approved` recommendations so a deliberate click applies a session-only model switch for subsequent turns (`config.set` with `--session`) after re-checking current profile approval constraints and expiry, honoring native guarded/expensive-model confirmation (`surfaceModelSwitchConfirm`). Keeps `jev_model_route_approved` advisory (`applied: false`) and never silently changes global config. Read at plugin registration time (restart the gateway and start a fresh session after changing). |

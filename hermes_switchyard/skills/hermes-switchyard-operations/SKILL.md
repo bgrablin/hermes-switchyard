@@ -355,6 +355,7 @@ All of these settings default **off** and need deliberate enablement:
 | Setting | Limit |
 | --- | --- |
 | `adaptive_reasoning_effort` | Opt-in; registers `llm_request` middleware and can invalidate warm provider prompt caches when effort changes across turns. |
+| `cache_cost_protection` / `cache_cost_min_incremental` | Off by default. Shows an input-cost estimate from explicit `cache_context` and local rates in advisory model routing (`applied: false`). With adaptive effort enabled, checks matched sub-16K cache reads before a supported `high` to `low` change. The minimum estimated increase defaults to `0.002` in the declared currency. |
 | `adaptive_reasoning_effort_step_adaptation` | Opt-in; adds mid-turn Jev checks and effort shifts that can invalidate warm caches. Leave off for one decision per turn. |
 | `computer_use_enabled` | Opt-in; exposes `jev_computer_use` under `hermes_switchyard` and adds a system-prompt section (requires a fresh session). |
 | `expose_operations_skill` | Opt-in; exposes this bundled `hermes-switchyard-operations` skill in the model's Skills index (`/switchyard` and `hermes switchyard` CLI stay active while off). |
