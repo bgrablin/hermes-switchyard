@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -47,6 +48,19 @@ LEGACY_PLUGIN_NAMES = ("jev-decision", "jev" + "_decision")
 LEGACY_SKILL_NAME = "jev-decision-operations"
 STALE_TEMP_SECONDS = 3600
 ARCHIVE_DIRNAME = "legacy-cleanup"
+
+# CWD shadow detection — aligned with Hermes' path-first plugin_dev resolver.
+SHADOW_MANIFEST_NAMES = ("plugin.yaml", "plugin.yml", "plugin.json")
+_SHADOW_MAX_MANIFEST_BYTES = 128 * 1024
+_WINDOWS_REPARSE_POINT = 0x400
+_SAFE_SHADOW_VERSION_RE = re.compile(
+    r"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:-(?:alpha|beta|dev|rc)(?:\.[0-9]{1,4})?)?$"
+)
+_YAML_KEY_LINE_RE = re.compile(r"^(name|version):(?:[ \t#]|$)")
+_YAML_TOP_SCALAR_RE = re.compile(
+    r"^(name|version):[ \t]+(?:'([^'\r\n]+)'|\"([^\"\r\n]+)\"|([^\s#'\"\r\n]+))(?:[ \t]+#.*)?[ \t]*$"
+)
+_SAFE_DOCTOR_PATH_HINT = '"${HERMES_HOME:-$HOME/.hermes}/plugins/hermes-switchyard"'
 
 # Stable public vocabulary. Callers (status, cleanup CLI) render these values;
 # they never render exception text.
@@ -566,6 +580,179 @@ def _create_archive(home: Path, now: float) -> Path:
 
 
 # --------------------------------------------------------------------------
+# Current-directory shadow inspection (read-only, informational only)
+# --------------------------------------------------------------------------
+
+def _is_windows_reparse_point(st: os.stat_result) -> bool:
+    return bool(getattr(st, "st_file_attributes", 0) & _WINDOWS_REPARSE_POINT)
+
+
+def _same_dir_identity(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        try:
+            return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+        except OSError:
+            return False
+
+
+def _read_bounded_regular_text(path: Path, max_bytes: int = _SHADOW_MAX_MANIFEST_BYTES) -> str | None:
+    """Read a small regular non-symlink file without following links or blocking."""
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or _is_windows_reparse_point(st) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            fst = os.fstat(handle.fileno())
+            if not stat.S_ISREG(fst.st_mode) or _is_windows_reparse_point(fst) or fst.st_size > max_bytes:
+                return None
+            raw = handle.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(raw) > max_bytes or b"\x00" in raw:
+        return None
+    try:
+        return raw.decode("utf-8-sig", errors="strict")
+    except UnicodeDecodeError:
+        return None
+
+
+def _parse_manifest_version(path: Path) -> str | None:
+    """Extract an unambiguous Switchyard version from a canonical manifest, or None."""
+    text = _read_bounded_regular_text(path)
+    if text is None:
+        return None
+    if path.name == "plugin.json":
+        duplicate = False
+
+        def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            nonlocal duplicate
+            obj: dict[str, Any] = {}
+            for k, v in pairs:
+                duplicate = duplicate or (k in obj)
+                obj[k] = v
+            return obj
+
+        try:
+            data = json.loads(text, object_pairs_hook=_pairs_hook)
+        except (TypeError, ValueError):
+            return None
+        if duplicate or not isinstance(data, dict) or ("name" in data and data["name"] != PLUGIN_NAME):
+            return None
+        version = data.get("version")
+        return version if type(version) is str and _SAFE_SHADOW_VERSION_RE.fullmatch(version) else None
+
+    names: list[str | None] = []
+    versions: list[str | None] = []
+    seen = False
+    for line in text.splitlines():
+        trimmed = line.rstrip(" \t")
+        if trimmed == "---":
+            if seen:
+                return None
+            continue
+        if trimmed == "...":
+            break
+        if not trimmed or line[0] in (" ", "\t", "#"):
+            continue
+        seen = True
+        key_match = _YAML_KEY_LINE_RE.match(line)
+        if key_match is None:
+            val = line.partition(":")[2].lstrip(" \t")
+            if val[:1] in ("'", '"') and val[0] not in val[1:]:
+                return None
+            continue
+        m = _YAML_TOP_SCALAR_RE.match(line)
+        val = next((g for g in m.groups()[1:] if g is not None), None) if m else None
+        (names if key_match.group(1) == "name" else versions).append(val)
+    if len(names) > 1 or len(versions) != 1 or (names and names[0] != PLUGIN_NAME):
+        return None
+    version = versions[0]
+    return version if version is not None and _SAFE_SHADOW_VERSION_RE.fullmatch(version) else None
+
+
+def _shadow_detail_clause(shadow: dict[str, Any]) -> str:
+    parts = ["symlink/junction"] if shadow.get("link_or_reparse") else []
+    inst, local = shadow.get("installed_version"), shadow.get("local_version")
+    if inst and local:
+        parts.append(f"installed {inst} vs local {local}")
+    elif inst:
+        parts.append(f"installed {inst}; local version unavailable")
+    elif local:
+        parts.append(f"local {local}")
+    return f" ({'; '.join(parts)})" if parts else ""
+
+
+def format_cwd_shadow_warning(shadow: dict[str, Any]) -> str:
+    """Build the single-line, path-safe warning string for ``status`` and ``cleanup``."""
+    return (
+        f"Current directory contains a separate ./hermes-switchyard plugin folder{_shadow_detail_clause(shadow)}; "
+        "'hermes plugins doctor hermes-switchyard --ci' resolves local paths before installed plugins "
+        "and will inspect it instead of the installed plugin. "
+        "Run Doctor from a neutral directory without ./hermes-switchyard or pass your active profile's "
+        f"installed path (e.g. {_SAFE_DOCTOR_PATH_HINT}), "
+        "or rename ./hermes-switchyard manually (e.g. to ./hermes-switchyard.bak) if it is no longer needed."
+    )
+
+
+def inspect_cwd_shadow(
+    *,
+    cwd: str | os.PathLike | None = None,
+    installed_root: str | os.PathLike | None = None,
+) -> dict[str, Any] | None:
+    """Detect whether a direct ``./hermes-switchyard`` manifest folder shadows the installed plugin."""
+    try:
+        shadow = (Path(cwd) if cwd is not None else Path.cwd()) / PLUGIN_NAME
+        st = os.lstat(shadow)
+        if not shadow.is_dir():
+            return None
+    except OSError:
+        return None
+    active = Path(installed_root) if installed_root is not None else Path(__file__).resolve().parent.parent
+    if _same_dir_identity(shadow, active):
+        return None
+    manifests: list[str] = []
+    for name in SHADOW_MANIFEST_NAMES:
+        try:
+            os.lstat(shadow / name)
+            manifests.append(name)
+        except OSError:
+            pass
+    if not manifests:
+        return None
+    link_or_reparse = stat.S_ISLNK(st.st_mode) or _is_windows_reparse_point(st)
+    info: dict[str, Any] = {
+        "detected": True,
+        "target": "./hermes-switchyard",
+        "scope": "external_cwd",
+        "action": "manual_review",
+        "status": "informational",
+        "reason": "unproven_disposable_ownership",
+        "link_or_reparse": link_or_reparse,
+        "installed_version": _parse_manifest_version(active / "plugin.yaml"),
+        "local_version": _parse_manifest_version(shadow / manifests[0]) if (not link_or_reparse and len(manifests) == 1) else None,
+    }
+    info["warning"] = format_cwd_shadow_warning(info)
+    return info
+
+
+def cwd_shadow_warning(
+    *,
+    cwd: str | os.PathLike | None = None,
+    installed_root: str | os.PathLike | None = None,
+) -> str | None:
+    """Return an actionable, path-safe CWD-shadow warning string, or ``None``."""
+    info = inspect_cwd_shadow(cwd=cwd, installed_root=installed_root)
+    return info["warning"] if info is not None else None
+
+
+# --------------------------------------------------------------------------
 # Public API
 # --------------------------------------------------------------------------
 
@@ -612,20 +799,26 @@ def cleanup_legacy_artifacts(
     apply: bool = False,
     now: float | None = None,
     stale_after: float = STALE_TEMP_SECONDS,
+    cwd: str | os.PathLike | None = None,
+    installed_root: str | os.PathLike | None = None,
     _before_apply: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Plan (default) or apply the exact legacy cleanup.
 
     ``apply=True`` requires ``hermes_home`` to equal the active Hermes home so
     the Hermes config writer and the files moved here act on the same profile.
+    An external ``./hermes-switchyard`` shadow in ``cwd`` is reported separately
+    as informational only and is never moved or deleted, even when ``apply=True``.
     """
     now = time.time() if now is None else now
     home = Path(hermes_home).expanduser() if hermes_home is not None else _default_home()
     items = _plan(home, now, stale_after)
+    cwd_shadow = inspect_cwd_shadow(cwd=cwd, installed_root=installed_root)
     result: dict[str, Any] = {
         "hermes_home": str(home),
         "mode": "apply" if apply else "dry_run",
         "archive": None,
+        "cwd_shadow": cwd_shadow,
     }
     planned = [item for item in items if item.status == STATUS_PLANNED]
     if not apply or not planned:
@@ -734,8 +927,51 @@ def format_cleanup_report(result: dict[str, Any]) -> list[str]:
     if result.get("manifest_status") == "failed":
         lines.append("Archive manifest could not be written; inspect the archive before restoring files.")
     lines.extend(_line(action, " ") for action in result["actions"])
+    shadow = result.get("cwd_shadow")
+    if not isinstance(shadow, dict):
+        if not result["actions"]:
+            lines.append("  No legacy jev-decision artifacts found.")
+        elif result["mode"] == "dry_run" and result["status"] == "planned":
+            lines.append("Nothing was changed. Re-run with --apply to archive the planned items.")
+        return lines
+
     if not result["actions"]:
-        lines.append("  No legacy jev-decision artifacts found.")
-    elif result["mode"] == "dry_run" and result["status"] == "planned":
-        lines.append("Nothing was changed. Re-run with --apply to archive the planned items.")
+        lines.append("  No managed legacy jev-decision artifacts found in $HERMES_HOME.")
+    detail = _shadow_detail_clause(shadow)
+    lines.extend(
+        [
+            "Current-directory shadow check (informational only; outside $HERMES_HOME):",
+            f"  Detected: ./hermes-switchyard{detail}",
+            "  Impact: 'hermes plugins doctor hermes-switchyard --ci' resolves local paths first "
+            "and will inspect ./hermes-switchyard instead of the installed plugin.",
+            "  Action: Not moved or deleted (even with --apply) because Switchyard cannot verify "
+            "that an external checkout is disposable.",
+            "  Doctor: Run from a neutral directory without ./hermes-switchyard, or pass your active "
+            f"profile's installed path (e.g. {_SAFE_DOCTOR_PATH_HINT}).",
+            "  Manual rename (reversible): mv ./hermes-switchyard ./hermes-switchyard.bak "
+            "(Windows PowerShell: Rename-Item ./hermes-switchyard hermes-switchyard.bak); "
+            "remove only after confirming nothing depends on it.",
+        ]
+    )
+    if result["mode"] == "dry_run":
+        if result["status"] == "planned":
+            lines.append(
+                "Nothing was changed. Re-run with --apply to archive the planned managed legacy items "
+                "(./hermes-switchyard will remain untouched)."
+            )
+        else:
+            lines.append(
+                "Summary: Nothing was changed (0 managed legacy items planned; "
+                "1 external current-directory shadow reported for manual review)."
+            )
+    elif result["status"] == "clean":
+        lines.append(
+            "Summary: Nothing was changed (0 managed legacy items applied; "
+            "./hermes-switchyard was left untouched for manual review)."
+        )
+    else:
+        lines.append(
+            "Summary: Managed legacy items processed above; "
+            "./hermes-switchyard was left untouched for manual review."
+        )
     return lines

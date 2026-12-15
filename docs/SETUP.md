@@ -81,13 +81,26 @@ hermes switchyard status --json        # is a key present, and can a session cal
 
 `status` runs locally with no network access and never prints your key. Its `status` field should be `ready`. If it says something else, see [Confirm what a session exposes](#confirm-what-a-session-exposes) below.
 
-**Optional: test the plugin loader without touching your real profile.** Run Plugin Doctor in a throwaway Hermes home:
+**Optional: test the plugin loader without touching your real profile.** Run Plugin Doctor against a local checkout in a throwaway Hermes home:
 
 ```text
 HERMES_HOME="$(mktemp -d)" hermes plugins doctor . --ci
 ```
 
 On Windows, set `HERMES_HOME` to a new temporary folder using your shell's syntax.
+
+To check your **installed** plugin instead, note that `hermes plugins doctor hermes-switchyard --ci` resolves local paths before installed plugin IDs — so a separate `./hermes-switchyard` folder in your current directory intercepts it. Run Doctor from a neutral directory without `./hermes-switchyard`, or pass your active profile's explicit installed path:
+
+```text
+# POSIX (uses HERMES_HOME when set, otherwise $HOME/.hermes):
+hermes plugins doctor "${HERMES_HOME:-$HOME/.hermes}/plugins/hermes-switchyard" --ci
+
+# Windows PowerShell:
+$hermesHome = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $HOME ".hermes" }
+hermes plugins doctor (Join-Path $hermesHome "plugins\hermes-switchyard") --ci
+```
+
+If `./hermes-switchyard` shadows the installed plugin, both `hermes switchyard status` (text and `cwd_shadow_warning` in `--json`) and `hermes switchyard cleanup` report it with safely parsed version details and reversible manual rename steps (`mv ./hermes-switchyard ./hermes-switchyard.bak`). `cleanup` keeps external checkouts strictly informational and never moves or deletes them, even with `--apply`.
 
 Plugin Doctor really imports and runs the plugin's registration code. It is not a sandbox, so only run it on code you've reviewed. A pass proves the plugin loads and registers. It does **not** prove answer quality, browser success, permission to send private data, or that a particular session can call the tools.
 
@@ -268,7 +281,7 @@ To fix it:
 1. Run `hermes switchyard setup --provider typesafe` (or `--provider openrouter`) and enter the key in the masked prompt — or, on Hermes 0.21.6+, save the key in Desktop **Settings → Plugins** or `hermes plugins config hermes-switchyard` and then run `hermes switchyard ensure-toolsets`.
 2. Start a fresh Hermes session (and run `hermes gateway restart` if you use the gateway).
 3. Run `hermes plugins list --enabled`.
-4. If discovery still looks wrong, run `hermes plugins doctor . --ci` from the plugin folder.
+4. If discovery still looks wrong, run Plugin Doctor against the installed plugin from a neutral directory (`hermes plugins doctor hermes-switchyard --ci`), pass your active profile's installed path (`hermes plugins doctor "${HERMES_HOME:-$HOME/.hermes}/plugins/hermes-switchyard" --ci`), or run `hermes plugins doctor . --ci` from inside the plugin folder.
 
 A Codex login, a different `jev_model`, or a key for the *other* provider won't fix a missing key. Use the provider whose key you actually saved.
 

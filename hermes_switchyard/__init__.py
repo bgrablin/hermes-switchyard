@@ -148,22 +148,9 @@ def _active_host_context_engine() -> str | None:
 
 def _cwd_shadow_warning(*, cwd: Path | None = None, installed_root: Path | None = None) -> str | None:
     """Warn when ``./hermes-switchyard`` in the current directory shadows a different plugin root."""
-    try:
-        base = (cwd if cwd is not None else Path.cwd()).resolve()
-        shadow = base / "hermes-switchyard"
-        if not (shadow / "plugin.yaml").is_file():
-            return None
-        active = (
-            installed_root if installed_root is not None else Path(__file__).resolve().parent.parent
-        ).resolve()
-        if shadow.resolve() == active:
-            return None
-    except OSError:
-        return None
-    return (
-        "Current directory contains a separate ./hermes-switchyard plugin folder; "
-        "commands like 'hermes plugins doctor hermes-switchyard' may inspect it "
-        "instead of the installed plugin."
+    return legacy_cleanup.cwd_shadow_warning(
+        cwd=cwd,
+        installed_root=installed_root if installed_root is not None else Path(__file__).resolve().parent.parent,
     )
 
 
@@ -1872,8 +1859,15 @@ def _setup_cli(parser):
             "and report the redacted startup diagnostic (no network access)"
         ),
     )
-    cleanup = commands.add_parser("cleanup", help="Review or archive exact legacy jev-decision artifacts")
-    cleanup.add_argument("--apply", action="store_true", help="Back up and archive the planned artifacts")
+    cleanup = commands.add_parser(
+        "cleanup",
+        help="Review or archive exact legacy jev-decision artifacts and report any CWD shadow",
+    )
+    cleanup.add_argument(
+        "--apply",
+        action="store_true",
+        help="Back up and archive planned managed legacy artifacts (never modifies ./hermes-switchyard)",
+    )
     ensure = commands.add_parser(
         "ensure-toolsets",
         help=(
