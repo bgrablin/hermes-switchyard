@@ -106,7 +106,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          hermes plugins doctor --ci "$GITHUB_WORKSPACE" 2>&1 | tee "$RUNNER_TEMP/switchyard-receipts/plugin-doctor.log"
+          "$HERMES_PYTHON" scripts/ci/check_plugin_doctor.py \
+            --plugin-root "$GITHUB_WORKSPACE" \
+            --upstream-root "$RUNNER_TEMP/hermes-agent" \
+            --upstream-sha "$HERMES_UPSTREAM_SHA" \
+            --no-raw-output \
+            --report "$RUNNER_TEMP/switchyard-receipts/plugin-doctor.json"
 
       - name: Scan the install tree with the Hermes plugin scanner
         shell: bash

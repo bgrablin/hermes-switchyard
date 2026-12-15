@@ -8,7 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from scripts.ci import check_native_hermes
+from scripts.ci import check_native_hermes, check_plugin_doctor
 from scripts.ci.live_jev_contract import LiveContractError, _usage_receipt
 from scripts.ci.validate_live_source import (
     TrustedSourceError,
@@ -670,6 +670,52 @@ class CiContractTests(unittest.TestCase):
             check_native_hermes.PINNED_HERMES_PYTHON,
             documented_range.group(1),
             "the native checker's requires-python range must match the documented pin",
+        )
+
+    def test_pinned_compatibility_uses_single_doctor_drift_gate_without_changing_upstream_head(self):
+        """Pinned compatibility runs the structured Doctor drift gate once; upstream-head stays unchanged."""
+        from ruamel.yaml import YAML
+
+        workflow = YAML(typ="safe", pure=True).load(self._workflow_text())
+        compat_steps = workflow["jobs"]["compatibility"]["steps"]
+        doctor_step = next(
+            step
+            for step in compat_steps
+            if step.get("name") == "Validate registration through Hermes Plugin Doctor"
+        )
+        doctor_run = doctor_step["run"]
+        self.assertIn("scripts/ci/check_plugin_doctor.py", doctor_run)
+        self.assertIn('--upstream-root "$RUNNER_TEMP/hermes-agent"', doctor_run)
+        self.assertIn('--upstream-sha "$HERMES_UPSTREAM_SHA"', doctor_run)
+        self.assertIn("--no-raw-output", doctor_run)
+        self.assertIn('--report "$RUNNER_TEMP/switchyard-receipts/plugin-doctor.json"', doctor_run)
+        self.assertNotIn("--log", doctor_run)
+        self.assertNotIn("plugin-doctor.log", doctor_run)
+
+        compat_commands = "\n".join(step.get("run", "") for step in compat_steps)
+        self.assertEqual(compat_commands.count("check_plugin_doctor.py"), 1)
+        self.assertNotIn("hermes plugins doctor", compat_commands)
+
+        upstream_gate = next(
+            step
+            for step in workflow["jobs"]["upstream-head"]["steps"]
+            if step.get("name", "").startswith("Run isolated")
+        )
+        self.assertIn('run_gate doctor hermes plugins doctor --ci "$GITHUB_WORKSPACE"', upstream_gate["run"])
+        self.assertNotIn("check_plugin_doctor.py", upstream_gate["run"])
+
+        ci_docs = (Path(__file__).resolve().parents[1] / "docs/CI.md").read_text(encoding="utf-8")
+        self.assertIn("scripts/ci/check_plugin_doctor.py", ci_docs)
+
+        pin = self._workflow_pins()[self.PINNED_WORKFLOWS[0]]
+        self.assertEqual(check_plugin_doctor.PINNED_HERMES_SHA, pin)
+        doctor_script = (
+            Path(__file__).resolve().parents[1] / "scripts/ci/check_plugin_doctor.py"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(
+            re.findall(r"\b[0-9a-f]{40}\b", doctor_script),
+            [],
+            "check_plugin_doctor.py must reuse check_native_hermes.PINNED_HERMES_SHA instead of duplicating the SHA",
         )
 
     def test_documented_hermes_upstream_references_match_the_pin(self):
