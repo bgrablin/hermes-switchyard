@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import hashlib
 import os
 import json
@@ -1227,6 +1228,7 @@ class AutomaticSkillRecommender:
         exclude_names: Any = None,
         setup_needed: frozenset[str] = frozenset(),
         reuse_cached: bool = True,
+        single_pass_pool: bool = False,
     ) -> dict[str, Any]:
         """Recommend one skill. ``restrict_to`` narrows the pool; ``exclude_names`` skips already-loaded skills."""
         del candidates_from_prompt  # retained for callback compatibility
@@ -1375,9 +1377,16 @@ class AutomaticSkillRecommender:
                         version=1,
                     )
 
+        active_two_stage = (
+            dataclasses.replace(self.two_stage, single_pass=True)
+            if single_pass_pool and self.two_stage is not None and not self.two_stage.single_pass
+            else self.two_stage
+        )
         policy_key: Any = evaluation.cache_key if evaluation is not None else None
         if excluded_items:
             policy_key = [policy_key, session_excluded, excluded_items]
+        if single_pass_pool:
+            policy_key = [policy_key, "single_pass_pool"]
         key = self._cache_key(task_text, candidate_set, policy_key)
         cached = self._cached(key) if reuse_cached else None
         if cached is not None:
@@ -1426,9 +1435,9 @@ class AutomaticSkillRecommender:
                 and _catalog_scan_reason(name, name) is None
             )[:MAX_ALREADY_LOADED_CONTEXT]
             two_stage_partition_mode = (
-                self.two_stage is not None
-                and self.two_stage.enabled
-                and self.two_stage.hosted_detail != "names"
+                active_two_stage is not None
+                and active_two_stage.enabled
+                and active_two_stage.hosted_detail != "names"
             )
             single_request_limit = (
                 _SKILL_PARTITION_SIZE if two_stage_partition_mode else _CHOICE_MAX_OPTIONS
@@ -1459,7 +1468,7 @@ class AutomaticSkillRecommender:
                             len(hosted_candidates) <= _SKILL_PARTITION_SIZE
                             and len(
                                 plan_two_stage(
-                                    fit_task, candidate_set, config=self.two_stage, already_loaded=already_loaded
+                                    fit_task, candidate_set, config=active_two_stage, already_loaded=already_loaded
                                 ).partitions
                             )
                             == 1
@@ -1484,9 +1493,9 @@ class AutomaticSkillRecommender:
                 single_request_limit=single_request_limit,
                 single_request_fits=single_request_fits,
                 single_pass_shortlist=(
-                    self.two_stage is not None
-                    and self.two_stage.enabled
-                    and single_pass_enabled(self.two_stage)
+                    active_two_stage is not None
+                    and active_two_stage.enabled
+                    and single_pass_enabled(active_two_stage)
                 ),
                 loaded_top_score=loaded_top_score,
             )
@@ -1578,7 +1587,7 @@ class AutomaticSkillRecommender:
                 with host_cancel_scope(self.cancel_check), _defer_hosted_warning():
                     remaining = operation_remaining_deadline()
                     deadline = self.deadline_seconds if remaining is None else min(self.deadline_seconds, remaining)
-                    if self.two_stage is not None and self.two_stage.enabled:
+                    if active_two_stage is not None and active_two_stage.enabled:
                         # Stage 1 sends names only, unless compact_descriptions
                         # or the opt-in single pass (a pool of at most 24
                         # skills) sends scanned, redacted one-line snippets.
@@ -1591,9 +1600,9 @@ class AutomaticSkillRecommender:
                             candidates=[by_name[item["name"]] for item in hosted_candidates],
                             client=self._pooled_client(),
                             client_pool=self._extra_pooled_clients(
-                                self.two_stage.parallel_requests - 1
+                                active_two_stage.parallel_requests - 1
                             ),
-                            config=self.two_stage,
+                            config=active_two_stage,
                             already_loaded=already_loaded,
                             excerpt_loader=self.excerpt_loader,
                             deadline_seconds=deadline,
@@ -3309,11 +3318,19 @@ def build_pre_llm_call_hook(
                 "setup_needed": setup_needed,
             }
             shortlist = stage_mode == "shortlist" and stage_pool is not None
+            is_hybrid_shortlist = bool(
+                shortlist
+                and isinstance(staging_receipt, Mapping)
+                and staging_receipt.get("reason") == "hybrid_shortlist_hit"
+            )
             deadline = recommender.deadline_seconds if shortlist else None
             started = time.monotonic() if deadline is not None else 0.0
             with operation_deadline_scope(deadline):
                 result = recommender.recommend(
-                    user_message, restrict_to=stage_pool if shortlist else None, **recommend_kwargs,
+                    user_message,
+                    restrict_to=stage_pool if shortlist else None,
+                    single_pass_pool=is_hybrid_shortlist,
+                    **recommend_kwargs,
                 )
                 if (
                     deadline is not None
@@ -3327,7 +3344,18 @@ def build_pre_llm_call_hook(
                     )
                     _include_shortlist_accounting(result, initial)
                     stage_mode = "fallback"
-                    staging_receipt = {"mode": "fallback", "reason": "shortlist_miss_fallback", "narrowed_count": 0}
+                    prior_fallback = (
+                        staging_receipt.get("fallback_reason")
+                        if isinstance(staging_receipt, Mapping)
+                        else None
+                    )
+                    staging_receipt = {
+                        "mode": "fallback",
+                        "reason": "shortlist_miss_fallback",
+                        "narrowed_count": 0,
+                    }
+                    if prior_fallback in receipt_state.STAGING_FALLBACK_REASONS:
+                        staging_receipt["fallback_reason"] = prior_fallback
         turn_receipt = build_routing_receipt(result)
         if staging_receipt is not None:
             turn_receipt["staging"] = dict(staging_receipt)
@@ -3478,6 +3506,8 @@ def build_pre_llm_call_hook(
             }
             if staging_receipt is not None:
                 stage_meta["reason"] = staging_receipt["reason"]
+                if "fallback_reason" in staging_receipt:
+                    stage_meta["fallback_reason"] = staging_receipt["fallback_reason"]
             metadata["predictive_skill_stage"] = stage_meta
         # The routing snapshots were taken before the final receipt save.
         # Refresh only the save outcome so they report it accurately.

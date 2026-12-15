@@ -447,7 +447,12 @@ class StagingResolutionTests(StagerTestCase):
         self.assertEqual(pivot, ("fallback", None, None))
         self.assertEqual(
             self.stager.last_resolution("s1", turn_id="t3"),
-            {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0},
+            {
+                "mode": "fallback",
+                "reason": "pivot_fallback",
+                "narrowed_count": 0,
+                "fallback_reason": "outside_outscored",
+            },
         )
         self.assertEqual(
             self.stager.last_resolution("s1", turn_id="t2"),
@@ -489,6 +494,161 @@ class StagingResolutionTests(StagerTestCase):
         self.assertIn("s1", stager._stages)
         stager.close()
         self.assertFalse(service.submit("late", lambda: None))
+
+    def test_pivot_fallback_records_all_four_closed_subreasons(self):
+        catalog = (
+            {"name": "docker-management", "description": "Manage Docker containers, images, services, and compose stacks cleanly"},
+            {"name": "uptime-ping", "description": "Monitor HTTP endpoint startup and healthcheck ping alerts"},
+            {"name": "postgres-queries", "description": "Write and tune PostgreSQL SQL queries"},
+        ) + CATALOG[3:]
+
+        def seed_stage(turn_id: str, domain_tokens: list[str] | None = None):
+            self.stager.resolve_for_turn("s1", "Rebuild docker compose stack", catalog, turn_id=f"seed-{turn_id}", egress_allowed=True)
+            self.stager._stages["s1"] = {
+                "top_skill": "docker-management",
+                "top_fit": 0.6,
+                "shortlist": ["docker-management"],
+                "domain_tokens": domain_tokens if domain_tokens is not None else ["docker", "compose", "containers"],
+                "source_seq": self.stager._turn_seq["s1"],
+                "source_turn_id": f"seed-{turn_id}",
+                "ts": self.now[0],
+            }
+
+        # 1. no_inside_match
+        seed_stage("t1")
+        self.assertEqual(
+            self.stager.resolve_for_turn("s1", "Write PostgreSQL SQL queries", catalog, turn_id="t1", egress_allowed=True),
+            ("fallback", None, None),
+        )
+        self.assertEqual(
+            self.stager.last_resolution("s1", turn_id="t1"),
+            {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0, "fallback_reason": "no_inside_match"},
+        )
+
+        # 2. outside_outscored
+        seed_stage("t2")
+        self.assertEqual(
+            self.stager.resolve_for_turn(
+                "s1", "check why compose healthcheck ping alerts fire on startup", catalog, turn_id="t2", egress_allowed=True
+            ),
+            ("fallback", None, None),
+        )
+        self.assertEqual(
+            self.stager.last_resolution("s1", turn_id="t2"),
+            {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0, "fallback_reason": "outside_outscored"},
+        )
+
+        # 3. no_shortlist_tokens
+        seed_stage("t3", domain_tokens=["docker"])
+        self.assertEqual(
+            self.stager.resolve_for_turn(
+                "s1", "xylophone orchestration topology verification", catalog, turn_id="t3", egress_allowed=True
+            ),
+            ("fallback", None, None),
+        )
+        self.assertEqual(
+            self.stager.last_resolution("s1", turn_id="t3"),
+            {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0, "fallback_reason": "no_shortlist_tokens"},
+        )
+
+        # 4. bypass_or_empty
+        seed_stage("t4")
+        self.assertEqual(
+            self.stager.resolve_for_turn("s1", "thanks", catalog, turn_id="t4", egress_allowed=True),
+            ("fallback", None, None),
+        )
+        self.assertEqual(
+            self.stager.last_resolution("s1", turn_id="t4"),
+            {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0, "fallback_reason": "bypass_or_empty"},
+        )
+
+    def test_opt_in_hybrid_shortlist_handles_soft_pivots_and_fails_closed_on_hard_pivots_and_dense_overflow(self):
+        stager = pss.PredictiveSkillStager(
+            self.jev.factory,
+            enabled=lambda: self.enabled,
+            hybrid_shortlist=True,
+            service=self.service,
+            cache=pss.SkillFacetCache(lambda: self.data_dir),
+            clock=lambda: self.now[0],
+        )
+        dense_peers = tuple(
+            {"name": f"alert-peer-{i:02d}", "description": "Monitor HTTP endpoint startup healthcheck ping"}
+            for i in range(25)
+        )
+        catalog = (
+            {"name": "docker-management", "description": "Manage Docker containers, images, services, and compose stacks cleanly"},
+            {"name": "uptime-ping", "description": "Monitor HTTP endpoint startup and healthcheck ping alerts"},
+            {"name": "kubernetes-helm", "description": "Deploy Kubernetes Helm charts and cluster ingress manifests"},
+            {"name": "postgres-queries", "description": "Write and tune PostgreSQL SQL queries"},
+        ) + dense_peers + CATALOG[3:]
+
+        def seed(turn_name: str):
+            stager.resolve_for_turn("s1", "Rebuild docker compose stack", catalog, turn_id=f"s-{turn_name}", egress_allowed=True)
+            stager._stages["s1"] = {
+                "top_skill": "docker-management",
+                "top_fit": 0.6,
+                "shortlist": ["docker-management"],
+                "domain_tokens": ["docker", "compose", "containers"],
+                "source_seq": stager._turn_seq["s1"],
+                "source_turn_id": f"s-{turn_name}",
+                "ts": self.now[0],
+            }
+
+        # Soft pivot (1 outside candidate above 1.25x, below 4x/+0.50 hard pivot) -> hybrid <=24 shortlist
+        soft_catalog = tuple(item for item in catalog if not item["name"].startswith("alert-peer-"))
+        stager.resolve_for_turn("s1", "Rebuild docker compose stack", soft_catalog, turn_id="s-soft", egress_allowed=True)
+        stager._stages["s1"] = {
+            "top_skill": "docker-management",
+            "top_fit": 0.6,
+            "shortlist": ["docker-management"],
+            "domain_tokens": ["docker", "compose", "containers"],
+            "source_seq": stager._turn_seq["s1"],
+            "source_turn_id": "s-soft",
+            "ts": self.now[0],
+        }
+        mode, skill, pool = stager.resolve_for_turn(
+            "s1", "check why docker healthcheck ping alerts fire", soft_catalog, turn_id="t-soft", egress_allowed=True
+        )
+        self.assertEqual((mode, skill), ("shortlist", None))
+        pool_names = [item["name"] for item in pool]
+        self.assertEqual(pool_names, ["docker-management", "uptime-ping"])
+        self.assertEqual(
+            stager.last_resolution("s1", turn_id="t-soft"),
+            {
+                "mode": "shortlist",
+                "reason": "hybrid_shortlist_hit",
+                "narrowed_count": 2,
+                "fallback_reason": "outside_outscored",
+            },
+        )
+
+        # Hard pivot (shared generic word "compose", >= 4x and >= +0.50 outside lead) -> full scan
+        seed("hard")
+        self.assertEqual(
+            stager.resolve_for_turn(
+                "s1", "Deploy Kubernetes Helm charts and cluster ingress manifests for compose",
+                catalog, turn_id="t-hard", egress_allowed=True,
+            ),
+            ("fallback", None, None),
+        )
+        self.assertEqual(
+            stager.last_resolution("s1", turn_id="t-hard"),
+            {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0, "fallback_reason": "outside_outscored"},
+        )
+
+        # Dense >24 outside overflow with tied tail -> fail closed to full scan
+        seed("dense")
+        self.assertEqual(
+            stager.resolve_for_turn(
+                "s1", "check docker HTTP endpoint startup healthcheck ping",
+                catalog, turn_id="t-dense", egress_allowed=True,
+            ),
+            ("fallback", None, None),
+        )
+        self.assertEqual(
+            stager.last_resolution("s1", turn_id="t-dense"),
+            {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0, "fallback_reason": "outside_outscored"},
+        )
 
 
 class AutomaticIntegrationTests(StagerTestCase):
@@ -668,7 +828,15 @@ class AutomaticIntegrationTests(StagerTestCase):
         self.assertEqual(by_turn["t2"], {"mode": "zero_rtt", "reason": "zero_rtt_hit", "narrowed_count": 1})
         self.assertEqual(by_turn["t3"]["mode"], "shortlist")
         self.assertEqual(by_turn["t3"]["reason"], "shortlist_hit")
-        self.assertEqual(by_turn["t4"], {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0})
+        self.assertEqual(
+            by_turn["t4"],
+            {
+                "mode": "fallback",
+                "reason": "pivot_fallback",
+                "narrowed_count": 0,
+                "fallback_reason": "no_inside_match",
+            },
+        )
 
         stats = receipt_history.compute_stats(records)
         self.assertEqual(stats["staging"]["observed_turns"], 4)
@@ -810,8 +978,16 @@ class RegistrationTests(HermesHomeTestCase):
         self.assertTrue(status["enabled"])
         self.assertIn(stager.close, context.unload)
         self.assertTrue(stager.send_descriptions, "default hosted_detail='descriptions' sends descriptions")
+        self.assertFalse(stager.hybrid_shortlist, "hybrid_shortlist must stay opt-in default off")
         stager.close()
         self.assertFalse(stager.service.submit("late", lambda: None))
+
+        hermes_switchyard.reset_runtime_status()
+        hybrid_context = _Context({"predictive_skill_staging_hybrid_shortlist": True})
+        hermes_switchyard.register(hybrid_context)
+        hybrid_stager = hybrid_context.hooks["on_skill_lifecycle"][0].__self__
+        self.assertTrue(hybrid_stager.hybrid_shortlist)
+        hybrid_stager.close()
 
         hermes_switchyard.reset_runtime_status()
         names_context = _Context({"automatic_skill_hosted_detail": "names"})

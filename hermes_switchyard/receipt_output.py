@@ -63,6 +63,9 @@ def format_routing_receipt(
     if staging is not None:
         mode = _humanize_code(staging["mode"])
         reason = _humanize_code(staging["reason"])
+        fallback_reason = staging.get("fallback_reason")
+        if isinstance(fallback_reason, str) and fallback_reason:
+            reason += f": {_humanize_code(fallback_reason)}"
         narrowed_count = staging["narrowed_count"]
         if narrowed_count:
             unit = "candidate" if narrowed_count == 1 else "candidates"

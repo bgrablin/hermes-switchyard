@@ -2364,6 +2364,7 @@ def register(ctx):
                 client,
                 enabled=staging_allowed,
                 send_descriptions=(two_stage_config.hosted_detail != "names"),
+                hybrid_shortlist=setting_bool("predictive_skill_staging_hybrid_shortlist", False),
             )
     automatic_hook = build_pre_llm_call_hook(
         enabled=setting_bool("automatic_skill_recommendation", True),

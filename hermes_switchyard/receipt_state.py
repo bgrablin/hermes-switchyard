@@ -81,6 +81,7 @@ STAGING_MODES = frozenset({"zero_rtt", "shortlist", "fallback"})
 STAGING_REASONS = frozenset({
     "zero_rtt_hit",
     "shortlist_hit",
+    "hybrid_shortlist_hit",
     "shortlist_miss_fallback",
     "no_stage",
     "stale_stage",
@@ -91,8 +92,23 @@ STAGING_REASONS = frozenset({
     "disabled",
     "error",
 })
-STAGING_FIELDS = frozenset({"mode", "reason", "narrowed_count"})
+STAGING_REQUIRED_FIELDS = frozenset({"mode", "reason", "narrowed_count"})
+STAGING_OPTIONAL_FIELDS = frozenset({"fallback_reason"})
+STAGING_FIELDS = STAGING_REQUIRED_FIELDS | STAGING_OPTIONAL_FIELDS
 MAX_STAGING_NARROWED = 1024
+MAX_HYBRID_STAGING_NARROWED = 24
+STAGING_FALLBACK_REASONS = frozenset({
+    "no_inside_match",
+    "outside_outscored",
+    "no_shortlist_tokens",
+    "bypass_or_empty",
+})
+_SHORTLIST_STAGING_REASONS = frozenset({"shortlist_hit", "hybrid_shortlist_hit"})
+_SUBREASON_ALLOWED_REASONS = frozenset({
+    "pivot_fallback",
+    "shortlist_miss_fallback",
+    "hybrid_shortlist_hit",
+})
 HOSTED_GATE_REASONS = frozenset(
     {
         "choice_confidence_below_threshold",
@@ -914,7 +930,10 @@ _FALLBACK_STAGING_REASONS = frozenset(
 
 
 def normalize_staging(value: Any) -> dict[str, Any] | None:
-    if not isinstance(value, dict) or set(value) != STAGING_FIELDS:
+    if not isinstance(value, dict):
+        return None
+    keys = set(value)
+    if not STAGING_REQUIRED_FIELDS <= keys <= STAGING_FIELDS:
         return None
     mode = value.get("mode")
     reason = value.get("reason")
@@ -930,11 +949,26 @@ def normalize_staging(value: Any) -> dict[str, Any] | None:
         return None
     if mode == "zero_rtt" and (reason != "zero_rtt_hit" or narrowed != 1):
         return None
-    if mode == "shortlist" and (reason != "shortlist_hit" or narrowed < 1):
+    if mode == "shortlist" and (
+        reason not in _SHORTLIST_STAGING_REASONS
+        or narrowed < 1
+        or (reason == "hybrid_shortlist_hit" and narrowed > MAX_HYBRID_STAGING_NARROWED)
+    ):
         return None
     if mode == "fallback" and (reason not in _FALLBACK_STAGING_REASONS or narrowed != 0):
         return None
-    return {"mode": mode, "reason": reason, "narrowed_count": narrowed}
+    normalized: dict[str, Any] = {"mode": mode, "reason": reason, "narrowed_count": narrowed}
+    if "fallback_reason" in value:
+        fallback_reason = value.get("fallback_reason")
+        if (
+            reason not in _SUBREASON_ALLOWED_REASONS
+            or type(fallback_reason) is not str
+            or fallback_reason not in STAGING_FALLBACK_REASONS
+            or (reason == "hybrid_shortlist_hit" and fallback_reason != "outside_outscored")
+        ):
+            return None
+        normalized["fallback_reason"] = fallback_reason
+    return normalized
 
 
 def staged_skill_hit(receipt: Mapping[str, Any], mode: str) -> bool:

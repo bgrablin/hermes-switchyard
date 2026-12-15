@@ -319,6 +319,7 @@ class DefaultValueTests(unittest.TestCase):
             "automatic_skill_min_catalog_size": "40",
             "automatic_skill_hosted_detail": '"descriptions"',
             "predictive_skill_staging": "true",
+            "predictive_skill_staging_hybrid_shortlist": "false",
             "cache_locked_compaction": "true",
             "automatic_skill_record_skill_view": "false",
             "expose_operations_skill": "false",

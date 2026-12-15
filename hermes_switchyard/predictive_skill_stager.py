@@ -95,6 +95,11 @@ ZERO_RTT_MIN_SHARED_TOKENS = 2
 # for a single overlapping token and ~0.11+ for two overlapping tokens.
 PIVOT_MIN_RATIO = 1.25
 PIVOT_MIN_MARGIN = 0.02
+MAX_HYBRID_SHORTLIST = 24
+HARD_PIVOT_MIN_RATIO = 4.0
+HARD_PIVOT_MIN_MARGIN = 0.50
+HYBRID_OUTSIDE_CUTOFF_MARGIN = 0.03
+HYBRID_OUTSIDE_TAIL_RATIO = 0.50
 DOMAIN_MIN_SCORE = 0.5
 NONE_CHOICE = "abstain_none"
 _COUNTERS = ("fingerprint_jobs", "stage_jobs", "jev_errors", "zero_rtt_hits", "shortlist_hits", "pivot_fallbacks")
@@ -269,6 +274,7 @@ class PredictiveSkillStager:
         *,
         enabled: Callable[[], bool] = lambda: True,
         send_descriptions: bool = True,
+        hybrid_shortlist: bool = False,
         service: AsyncDecisionService | None = None,
         cache: SkillFacetCache | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -276,6 +282,7 @@ class PredictiveSkillStager:
         self.client_factory = client_factory
         self.enabled = enabled
         self.send_descriptions = bool(send_descriptions)
+        self.hybrid_shortlist = hybrid_shortlist is True
         self.service = (
             service if service is not None
             else AsyncDecisionService(max_workers=1, max_pending=4, ttl_seconds=STAGE_TTL_SECONDS)
@@ -303,10 +310,13 @@ class PredictiveSkillStager:
         narrowed_count: int = 0,
         *,
         turn_id: Any = None,
+        fallback_reason: str | None = None,
     ) -> None:
         if session is None:
             return
-        entry = {"mode": mode, "reason": reason, "narrowed_count": max(0, int(narrowed_count))}
+        entry: dict[str, Any] = {"mode": mode, "reason": reason, "narrowed_count": max(0, int(narrowed_count))}
+        if fallback_reason in receipt_state.STAGING_FALLBACK_REASONS:
+            entry["fallback_reason"] = fallback_reason
         turn_key = turn_id.strip() if isinstance(turn_id, str) and turn_id.strip() else None
         with self._lock:
             self._last_resolutions.pop(session, None)
@@ -656,6 +666,37 @@ class PredictiveSkillStager:
             pass
         return None
 
+    @staticmethod
+    def _build_hybrid_shortlist(
+        *,
+        shortlist: list[str],
+        by_name: Mapping[str, Any],
+        inside: float,
+        outside: float,
+        outside_ranked: list[tuple[float, int, Any]],
+    ) -> tuple[Any, ...] | None:
+        """Build a <=24-skill union pool on soft outside_outscored pivots, else fail closed."""
+        if inside <= 0.0:
+            return None
+        if outside >= inside * HARD_PIVOT_MIN_RATIO and (outside - inside) >= HARD_PIVOT_MIN_MARGIN:
+            return None
+        outside_budget = MAX_HYBRID_SHORTLIST - len(shortlist)
+        if outside_budget < 1:
+            return None
+        positive_outside = [item for item in outside_ranked if item[0] > 0.0]
+        if not positive_outside:
+            return None
+        if len(positive_outside) > outside_budget:
+            kept_floor = positive_outside[outside_budget - 1][0]
+            dropped_top = positive_outside[outside_budget][0]
+            if kept_floor <= dropped_top or (
+                (kept_floor - dropped_top) < HYBRID_OUTSIDE_CUTOFF_MARGIN
+                and dropped_top > outside * HYBRID_OUTSIDE_TAIL_RATIO
+            ):
+                return None
+            positive_outside = positive_outside[:outside_budget]
+        return tuple(by_name[name] for name in shortlist) + tuple(item[2] for item in positive_outside)
+
     # -- turn T+1 resolution ------------------------------------------------------------
     def resolve_for_turn(
         self,
@@ -731,22 +772,48 @@ class PredictiveSkillStager:
         shortlist = [name for name in entry["shortlist"] if name in by_name]
         if not text or not tokens or not shortlist or hosted_skill_bypass_reason(text) is not None:
             self._count("pivot_fallbacks")
-            self._record_resolution(session, "fallback", "pivot_fallback", 0, turn_id=turn_id)
+            self._record_resolution(
+                session, "fallback", "pivot_fallback", 0, turn_id=turn_id, fallback_reason="bypass_or_empty"
+            )
             return fallback
         # A cold pivot: either nothing in the staged shortlist matches the new turn while an
         # outside skill does, or an outside skill decisively outscores the best staged skill.
         ranked = _rank_candidates(text, tuple(by_name[name] for name in by_name))
-        inside = max((score for score, _, item in ranked if item["name"] in shortlist), default=0.0)
-        outside = max((score for score, _, item in ranked if item["name"] not in shortlist), default=0.0)
+        shortlist_set = frozenset(shortlist)
+        inside = max((score for score, _, item in ranked if item["name"] in shortlist_set), default=0.0)
+        outside_ranked = [item for item in ranked if item[2]["name"] not in shortlist_set]
+        outside = outside_ranked[0][0] if outside_ranked else 0.0
         domain = set(entry["domain_tokens"])
         top = entry["top_skill"]
-        cold_pivot = (
-            (inside <= 0.0 and outside > 0.0)
-            or (inside > 0.0 and outside >= inside * PIVOT_MIN_RATIO and (outside - inside) >= PIVOT_MIN_MARGIN)
+        no_inside_match = inside <= 0.0 and outside > 0.0
+        outside_outscored = (
+            inside > 0.0 and outside >= inside * PIVOT_MIN_RATIO and (outside - inside) >= PIVOT_MIN_MARGIN
         )
-        if cold_pivot:
+        if no_inside_match or outside_outscored:
+            subreason = "no_inside_match" if no_inside_match else "outside_outscored"
+            if outside_outscored and self.hybrid_shortlist:
+                hybrid = self._build_hybrid_shortlist(
+                    shortlist=shortlist,
+                    by_name=by_name,
+                    inside=inside,
+                    outside=outside,
+                    outside_ranked=outside_ranked,
+                )
+                if hybrid is not None:
+                    self._count("shortlist_hits")
+                    self._record_resolution(
+                        session,
+                        "shortlist",
+                        "hybrid_shortlist_hit",
+                        len(hybrid),
+                        turn_id=turn_id,
+                        fallback_reason="outside_outscored",
+                    )
+                    return "shortlist", None, hybrid
             self._count("pivot_fallbacks")
-            self._record_resolution(session, "fallback", "pivot_fallback", 0, turn_id=turn_id)
+            self._record_resolution(
+                session, "fallback", "pivot_fallback", 0, turn_id=turn_id, fallback_reason=subreason
+            )
             return fallback
         if top in by_name and entry["top_fit"] >= ZERO_RTT_MIN_FIT and top in shortlist:
             top_tokens = _tokens(f"{top} {by_name[top].get('description', '')}")
@@ -770,5 +837,7 @@ class PredictiveSkillStager:
             self._record_resolution(session, "shortlist", "shortlist_hit", len(narrowed), turn_id=turn_id)
             return "shortlist", None, narrowed
         self._count("pivot_fallbacks")
-        self._record_resolution(session, "fallback", "pivot_fallback", 0, turn_id=turn_id)
+        self._record_resolution(
+            session, "fallback", "pivot_fallback", 0, turn_id=turn_id, fallback_reason="no_shortlist_tokens"
+        )
         return fallback

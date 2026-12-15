@@ -958,6 +958,7 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     consumer_total = sum(consumer.values())
     staging_modes: Counter[str] = Counter()
     staging_reasons: Counter[str] = Counter()
+    staging_fallback_reasons: Counter[str] = Counter()
     staging_hits: Counter[str] = Counter()
     staging_observed = 0
     for r in receipts:
@@ -967,6 +968,9 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             mode = stage["mode"]
             staging_modes[mode] += 1
             staging_reasons[stage["reason"]] += 1
+            fallback_reason = stage.get("fallback_reason")
+            if isinstance(fallback_reason, str) and fallback_reason:
+                staging_fallback_reasons[fallback_reason] += 1
             if receipt_state.staged_skill_hit(r, mode):
                 staging_hits[mode] += 1
     # Turns whose later model skill_view loads were observed. Older records and
@@ -1036,9 +1040,11 @@ def compute_stats(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             "observed_turns": staging_observed,
             "zero_rtt_hits": staging_hits["zero_rtt"],
             "shortlist_hits": staging_hits["shortlist"],
+            "hybrid_shortlist_hits": staging_reasons.get("hybrid_shortlist_hit", 0),
             "pivot_fallbacks": staging_reasons.get("pivot_fallback", 0),
             "by_mode": dict(sorted(staging_modes.items())),
             "by_reason": dict(sorted(staging_reasons.items())),
+            "by_fallback_reason": dict(sorted(staging_fallback_reasons.items())),
         },
         "latency_ms_p50": _median(latencies),
         "latency_ms_p95": _percentile(latencies, 0.95),
