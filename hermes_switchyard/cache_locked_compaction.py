@@ -760,6 +760,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
         self.model = self.base_url = self.provider = self.api_mode = ""
         self.api_key = ""
         self._state_lock = threading.Lock()
+        self._awaiting_session = False
         self._reset_cache_state()
         with self._shared.lock:
             self._shared._engines.add(self)
@@ -787,7 +788,9 @@ class CacheLockedContextEngine(_ContextEngineBase):
 
     def _dispose_session(self, session_ids: frozenset[str]) -> None:
         with self._state_lock:
-            if self._session_scope in session_ids:
+            # An unidentified reset cannot own scores. Drop its local cache
+            # counters conservatively since we cannot rule out a match.
+            if self._awaiting_session or self._session_scope in session_ids:
                 self.cache_clock_source = None
                 self._reset_cache_state(keep_scope=True)
 
@@ -960,19 +963,35 @@ class CacheLockedContextEngine(_ContextEngineBase):
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = (
             model, base_url, api_key, provider, api_mode)
 
+    def bind_session_state(self, session_db: Any = None, session_id: str = "", **kwargs: Any) -> None:
+        """Hermes binds the replacement row after a reset-only /new, /resume or /branch."""
+        bind = getattr(super(), "bind_session_state", None)
+        if callable(bind):
+            bind(session_db, session_id, **kwargs)
+        with self._state_lock:
+            if self._awaiting_session and isinstance(session_id, str) and session_id.strip():
+                self._bind_scoring_session(session_id.strip())
+
+    def _bind_scoring_session(self, scope: str) -> bool:
+        """Bind the exact queue owner and a separately sanitized history ID under the state lock."""
+        retired = self._shared.is_retired(scope)
+        if retired and self._history_session_id is not None:
+            return False  # A late start for a deleted session cannot replace the live one.
+        self._awaiting_session = False
+        self._session_scope = scope
+        if retired:
+            self.cache_clock_source = None
+            self._reset_cache_state(keep_scope=True)
+            return False
+        self._history_session_id = receipt_history.sanitize_session_id(scope)
+        return True
+
     def on_session_start(self, session_id: str, **kwargs: Any) -> None:
         # Hermes 1.0 passes no clock source here; one is used only when a host or caller attaches it.
         with self._state_lock:
             if isinstance(session_id, str) and session_id.strip():
-                scope = session_id.strip()
-                if self._shared.is_retired(scope):
-                    if self._history_session_id is None:
-                        self._session_scope = scope
-                        self.cache_clock_source = None
-                        self._reset_cache_state(keep_scope=True)
+                if not self._bind_scoring_session(session_id.strip()):
                     return
-                self._session_scope = scope
-                self._history_session_id = receipt_history.sanitize_session_id(scope)
             source = kwargs.get("prompt_cache_window", kwargs.get("agent"))
             if source is not None:
                 self.cache_clock_source = source
@@ -980,12 +999,14 @@ class CacheLockedContextEngine(_ContextEngineBase):
 
     def on_session_reset(self) -> None:
         scope = self._session_scope
-        if self._shared.is_retired(scope):
-            return
         super().on_session_reset()
         with self._state_lock:
-            if scope == self._session_scope and not self._shared.is_retired(scope):
-                self._reset_cache_state()
+            if scope != self._session_scope:
+                return
+            self.cache_clock_source = None
+            self._reset_cache_state(keep_scope=self._shared.is_retired(scope))
+            # Never dispatch under a generated ID that a deletion cannot match.
+            self._awaiting_session = True
 
     # -- off-path scoring ----------------------------------------------------
     def on_turn_complete(self, messages: list[dict[str, Any]], usage: dict[str, Any] | None = None,
@@ -996,6 +1017,8 @@ class CacheLockedContextEngine(_ContextEngineBase):
             if not isinstance(messages, list) or not shared.enabled():
                 return None
             with self._state_lock:
+                if self._awaiting_session:
+                    return None
                 scope, history_id = self._session_scope, self._history_session_id
             if shared.is_retired(scope):
                 return None

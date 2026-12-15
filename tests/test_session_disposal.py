@@ -927,6 +927,71 @@ class SessionDisposalNonResurrectionAndRaceTests(HermesHomeTestCase):
         self.addCleanup(egress_redaction._reset_for_tests)
         self.enterContext(mock.patch("hermes_switchyard.host_compat.active_profile_name", return_value="default"))
 
+    def test_reset_only_new_session_owns_its_scoring_state(self):
+        from gateway.session_context import scoped_current_session_id
+        from run_agent import AIAgent
+
+        service = _DeferredService()
+        client = mock.Mock(spec=["decide", "close"])
+        client.decide.return_value = {"answers": {
+            "b0_kind": {"choice": "active_artifact_or_fix"}, "b0_retention": {"score": 3},
+        }}
+        engine = clc.CacheLockedContextEngine(lambda: client, service=service)
+        self.addCleanup(engine.close)
+        sibling = engine.clone_for_agent()
+        sibling.on_session_start("other")
+        engine.on_session_start("original", prompt_cache_window={"marker": "old"})
+        shared = engine._shared
+        messages = [{"role": "assistant", "content": "fixture"}] * 10
+        # Drive the native reset-only path without constructing a live model client.
+        agent = AIAgent.__new__(AIAgent)
+        agent.context_compressor = engine
+        agent.session_id = "replacement"
+        with scoped_current_session_id("different-task-context"):
+            agent.reset_session_state()
+        engine.update_from_response({"prompt_tokens": 80000})
+        engine.on_turn_complete(messages)
+        self.assertEqual(service.run_all(), 1)
+        client.decide.assert_called_once()
+        self.assertEqual(len(shared.scores), 1)
+        engine.on_turn_complete([{"role": "assistant", "content": "new block"}] * 10)
+        sibling.on_turn_complete(messages)
+        shared.dispose_sessions(frozenset({"original"}))
+        self.assertEqual(len(service.jobs), 2)
+        self.assertEqual(engine.last_prompt_tokens, 80000)
+        self.assertEqual(len(shared.scores), 1)
+        self.assertEqual(engine._history_session_id, "replacement")
+        late_job = service.jobs[0][1]
+        shared.dispose_sessions(frozenset({"replacement"}))
+        self.assertEqual([key[1] for key, _ in service.jobs], ["other"])
+        self.assertFalse(shared.scores)
+        self.assertEqual(list(shared._block_sessions.values()), ["other"])
+        self.assertEqual(engine.last_prompt_tokens, 0)
+        self.assertIsNone(engine.cache_clock_source)
+        late_job()
+        engine.on_turn_complete(messages)
+        client.decide.assert_called_once()
+        self.assertEqual(service.run_all(), 1)
+        self.assertEqual(client.decide.call_count, 2)
+
+    def test_reset_without_a_new_bound_owner_cannot_queue_anonymous_work(self):
+        from gateway.session_context import scoped_current_session_id
+
+        service = _DeferredService()
+        engine = clc.CacheLockedContextEngine(lambda: None, service=service)
+        self.addCleanup(engine.close)
+        messages = [{"role": "assistant", "content": "fixture"}] * 10
+        for identity in ("", "original"):
+            with self.subTest(identity=identity), scoped_current_session_id(identity):
+                engine.on_session_start("original")
+                engine.on_session_reset()
+                engine.on_turn_complete(messages, task_id="unrelated-task")
+                self.assertFalse(service.jobs)
+                engine.on_session_start("named")
+                engine.on_turn_complete(messages)
+                self.assertEqual([key[1] for key, _ in service.jobs], ["named"])
+                service.run_all()
+
     def test_late_callbacks_and_worker_completions_do_not_resurrect_deleted_session(self):
         # Register full active stack (all hooks/components)
         ctx = _RecordingCtx({
@@ -1003,9 +1068,13 @@ class SessionDisposalNonResurrectionAndRaceTests(HermesHomeTestCase):
         self.assertNotIn("sess-retired", stager._stages)
 
         # In-flight PredictiveSkillStager stage deleted mid-Jev call must discard its late result
+        calls = []
+
         class _MidflightDisposingClient:
             def decide(self, _state, _questions, **_kwargs):
-                racing_stager.dispose_sessions(frozenset({"sess-inflight"}))
+                calls.append(session)
+                if session == "sess-inflight":
+                    racing_stager.dispose_sessions(frozenset({session}))
                 return {
                     "answers": {
                         "next_skill": {"choice": "docker-management", "confidence": 0.95},
@@ -1019,17 +1088,16 @@ class SessionDisposalNonResurrectionAndRaceTests(HermesHomeTestCase):
 
         racing_stager = pss.PredictiveSkillStager(lambda: _MidflightDisposingClient())
         self.addCleanup(racing_stager.close)
-        with racing_stager._lock:
-            racing_stager._turn_seq["sess-inflight"] = 1
-        racing_stager._stage(
-            "sess-inflight",
-            "Manage docker containers",
-            ["tool:terminal"],
-            (("docker-management", "Manage docker containers"),),
-            1,
-            "t1",
-        )
+        for session in ("sess-inflight", "sess-live"):
+            with racing_stager._lock:
+                racing_stager._turn_seq[session] = 1
+            racing_stager._stage(
+                session, "Manage docker containers", ["tool:terminal"],
+                (("docker-management", "Manage docker containers"),), 1, "t1",
+            )
+        self.assertEqual(calls, ["sess-inflight", "sess-live"])
         self.assertNotIn("sess-inflight", racing_stager._stages)
+        self.assertEqual(racing_stager._stages["sess-live"]["top_skill"], "docker-management")
 
         def retire_during_catalog_scan(*_args, **_kwargs):
             racing_stager.dispose_sessions(frozenset({"sess-scanning"}))

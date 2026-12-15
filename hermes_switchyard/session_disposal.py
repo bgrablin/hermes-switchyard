@@ -35,6 +35,15 @@ class DeletedSessions:
         with self._lock:
             self._fingerprints.update(fingerprints)
 
+    def commit_if_live(self, session_id: str, commit: Callable[[], None]) -> bool:
+        """Serialize a short in-memory change with revocation. The caller already holds its state lock."""
+        fingerprint = self._fingerprint(session_id)
+        with self._lock:
+            if fingerprint in self._fingerprints:
+                return False
+            commit()
+            return True
+
 
 def scope_matches_sessions(scope: Any, session_ids: Container[str]) -> bool:
     """Match a captured turn by its owning session ID."""

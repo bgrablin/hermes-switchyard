@@ -242,6 +242,10 @@ When Hermes delivers `on_session_delete` after a committed removal in the same p
 
 When plugin hooks are enabled, standalone CLI deletes notify plugins in the CLI process only. Owner-routed bulk deletes and prunes can notify the gateway owner. Safe workers skip plugin dispatch. Cleanup depends on Hermes delivering the hook to the process holding Switchyard state.
 
+After `/new`, `/resume` or `/branch`, background compaction scoring waits for Hermes to identify the replacement session. During a mid-turn rotation, the matching task and turn carry the effort capture to the new session.
+
+If Hermes deletes a session before Switchyard finishes preparing an effort change, Switchyard keeps the requested level and records any completed Jev decision. Once Switchyard commits the request for return to Hermes, a deletion during receipt writing cannot change that request. The recorded effort describes what Switchyard returned to Hermes. It does not confirm provider delivery.
+
 ## Settings that do not exist
 
 The Research Navigator (F1) and DOM Progress & Recovery (F2) prototypes failed their release evaluations and are **not** in this release. Do not copy their settings from the old pull requests.

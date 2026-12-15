@@ -2085,9 +2085,19 @@ class ReasoningEffortController:
             return None
         with self._turn_tasks_lock:
             entry = self._turn_tasks.get(scope)
-        if entry is None or entry[0] != turn:
-            return None
-        return entry[1]
+            if entry is None or entry[0] != turn:
+                return None
+            owner = self._scope_sessions.get(scope, scope)
+            session = _identifier(session_id)
+            if owner in self._retired_sessions or session in self._retired_sessions:
+                return None
+            # Only a request for this exact task and turn can transfer the capture
+            # after compression. Post-call hooks must still match its current owner.
+            if session and session != owner and _identifier(task_id):
+                self._scope_sessions[scope] = session
+                while len(self._scope_sessions) > _TURN_TASK_LIMIT:
+                    self._scope_sessions.popitem(last=False)
+            return entry[1]
 
     def build_pre_llm_call_hook(self) -> Callable[..., None]:
         """Return a ``pre_llm_call`` hook that captures the clean user message; it injects nothing.
@@ -2751,7 +2761,10 @@ class ReasoningEffortController:
         if state is None:
             return {"ok": False, "reason": "session_unknown", "mode": wanted}
         with state.lock:
-            self._apply_mode(state, wanted, seq)
+            # Never take the registry lock under state.lock. Deletion revokes the
+            # ID before detaching state and need not wait for an in-flight request.
+            if not self._retired_sessions.commit_if_live(existing, lambda: self._apply_mode(state, wanted, seq)):
+                return {"ok": False, "reason": "session_deleted", "mode": wanted}
         return {"ok": True, "pending": False, "mode": wanted, "session_id": existing}
 
     def session_status(self, session_id: str | None = None) -> dict[str, Any]:
@@ -3114,6 +3127,7 @@ class ReasoningEffortController:
 
         with state.lock:
             state.requests += 1
+            capture = self._captured_task(session_id=session_id, task_id=task_id, turn_id=turn_id)
             if not self.enabled:
                 return self._unchanged(
                     state,
@@ -3260,7 +3274,6 @@ class ReasoningEffortController:
                 return self._unchanged(state, reason="no_room", requested=requested, base=base)
 
             jev_called = False
-            capture = self._captured_task(session_id=session_id, task_id=task_id, turn_id=turn_id)
             token = capture.get("token") if capture is not None else None
             high_effort = capture is not None and capture.get("high_effort") is True
             high_stakes = capture is not None and capture.get("high_stakes") is True
@@ -3497,25 +3510,24 @@ class ReasoningEffortController:
             capabilities=capabilities,
             capability_resolver=self._capabilities,
         )
-        # Keep accounting for a completed decision without claiming a discarded rewrite.
-        if receipt.get("session_id") in self._retired_sessions:
-            return self._unchanged(state, reason="session_deleted", requested=requested, base=receipt)
         receipt["applied"] = self._effort_changed(raw_request, modified, provider, api_mode)
+        result = None
         if modified == dict(raw_request):
             receipt["source"] = "host_request_unchanged"
-            self._publish(receipt, state)
-            return None
-        receipt["source"] = "llm_request_middleware" if receipt["applied"] else "wire_sanitization"
-        self._publish(receipt, state)
-        # The local writer can finish after deletion. Leave receipt stripping to the caller.
+        else:
+            receipt["source"] = "llm_request_middleware" if receipt["applied"] else "wire_sanitization"
+            result = {
+                "request": modified,
+                "source": "hermes-switchyard",
+                "reason": f"reasoning_effort:{effort}",
+                "name": "adaptive_reasoning_effort",
+            }
+        # Commit the outcome before either a synchronous writer or deferred
+        # usage accounting can observe it. Publication cannot undo the decision.
         if receipt.get("session_id") in self._retired_sessions:
-            return None
-        return {
-            "request": modified,
-            "source": "hermes-switchyard",
-            "reason": f"reasoning_effort:{effort}",
-            "name": "adaptive_reasoning_effort",
-        }
+            return self._unchanged(state, reason="session_deleted", requested=requested, base=receipt)
+        self._publish(receipt, state)
+        return result
 
     # -- step-level adaptation ------------------------------------------------
 
