@@ -18,7 +18,7 @@ and `switchyard-cache-locked` compaction engine registration (zero default
 middleware), alongside opt-in single-pass `descriptions` skill routing (requires
 `automatic_skill_two_stage: true` and `automatic_skill_max_preloaded_skills: 1`;
 a single `compact_descriptions` partition already uses one Stage-1 request),
-local activity notices, speculative verification, cohort subagent routing,
+out-of-band local activity notices, speculative verification, cohort subagent routing,
 adaptive reasoning effort, and bounded computer use. Use this guide to operate
 those features, not to grant execution, data-sharing, model-switching, or
 spending authority.
@@ -68,8 +68,8 @@ Treat exit code 1 as "read the JSON", not as an error to retry.
 | Surface | Default and boundary |
 | --- | --- |
 | Explicit decision tools | Callable when `hermes_switchyard` is selected. Run only when called; a selection or route recommendation does not apply itself. |
-| Predictive field projection | **On by default** (`predictive_field_projection: true`, requires `public_or_sanitized_data_ack: true`). Runs Jev in parallel with eligible read-only GitHub, web-search, and MCP list/search tools; `0 B` tool-arg/result egress; never waits for Jev. |
-| Automatic skill routing + predictive staging | **On by default on large catalogs** (`automatic_skill_recommendation: true`, `predictive_skill_staging: true`, `automatic_skill_min_catalog_size: 40`, `automatic_skill_hosted_detail: descriptions`, `hosted_sanitized` + `load`). Auto-discovered catalogs under 40 skills skip routing with zero Jev calls. Explicit skill instructions, mandatory-skill conflicts, abstention, and loader rejection prevent an inappropriate load. Set `automatic_skill_recommendation: false`, `automatic_skill_routing_mode: local_only`, or `automatic_skill_public_or_sanitized_data_ack: false` to stop hosted skill routing. |
+| Predictive field projection | **On by default** (`predictive_field_projection: true`, requires `public_or_sanitized_data_ack: true`). Runs Jev in parallel with eligible read-only GitHub, web-search, web-extract (`web_extract`, `fetch_url`), and MCP list/search/extract/doc tools; `0 B` tool-arg/result egress; archives full results locally; bypasses full/verbatim requests; never waits for Jev. |
+| Automatic skill routing + predictive staging | **On by default on large catalogs** (`automatic_skill_recommendation: true`, `predictive_skill_staging: true`, `automatic_skill_min_catalog_size: 40`, `automatic_skill_hosted_detail: descriptions`, `hosted_sanitized` + `load`). Auto-discovered catalogs under 40 skills skip routing with zero Jev calls. Explicit skill instructions, mandatory-skill conflicts, abstention, and loader rejection prevent an inappropriate load. Set `automatic_skill_recommendation: false`, `automatic_skill_routing_mode: local_only`, or `automatic_skill_public_or_sanitized_data_ack: false` to stop hosted skill routing; `predictive_skill_staging` requires both `public_or_sanitized_data_ack: true` and `automatic_skill_public_or_sanitized_data_ack: true`. |
 | Cache-locked compaction engine | **Registered by default** (`cache_locked_compaction: true`, requires `public_or_sanitized_data_ack: true`). Zero runtime cost or Jev calls unless Hermes explicitly selects `context.engine: switchyard-cache-locked`. |
 | Adaptive effort | **Opt-in (default off).** When `adaptive_reasoning_effort: true` (Hermes 0.21.4+), starts in `auto` with one decision per turn (`adaptive_reasoning_effort_step_adaptation` is also off by default). Changing effort can invalidate warm provider prompt caches; never selects another model/provider. |
 | Computer use (`jev_computer_use`) | **Opt-in (default off).** Hidden with no system-prompt text until `computer_use_enabled: true` (fresh session). Lives under `hermes_switchyard` and can perform GUI/browser actions when called. |
@@ -161,11 +161,17 @@ model, also set `jev_provider` to `openrouter`; under `auto`, TypeSafe is prefer
 and rejects OpenRouter slugs. Never change provider, model, keys, or billing route
 to hide a failure.
 
-`public_or_sanitized_data_ack` defaults true for explicit tools and effort.
-Omitting it uses the standing setting; passing `false` refuses that tool call.
-It is not blanket egress authority. Send no secrets, payment/verification data,
-or unapproved private/employer material. Redaction is not DLP and cannot detect
-all unmarked private text.
+`public_or_sanitized_data_ack` defaults true as the standing consent switch for
+explicit Jev tools, default-on `predictive_field_projection`,
+`predictive_skill_staging`, and `cache_locked_compaction` engine registration,
+plus opt-in `adaptive_reasoning_effort`, `speculative_verification`,
+`cohort_delegation_routing`, `smart_approval_provider`,
+`cross_tool_stuck_detection`, and `evidence_finder_enabled`. For explicit tools,
+omitting the argument uses the standing setting; passing `false` refuses that
+call, and a `false` standing setting refuses every call even if a caller passes
+`true`. It is not blanket egress authority. Send no secrets,
+payment/verification data, or unapproved private/employer material. Redaction is
+not DLP and cannot detect all unmarked private text.
 
 - **Effort:** may send a bounded, redacted excerpt of the current user message,
   plus status flags. History, memory, skill bodies, and tool arguments/results
@@ -193,10 +199,17 @@ terminal(command="hermes config set plugins.entries.hermes-switchyard.settings.a
 Use `automatic_skill_consumer_mode: advisory` for suggestions without auto-loading;
 it also suppresses hosted skill routing. `automatic_skill_recommendation: false`
 disables that feature. `public_or_sanitized_data_ack: false` stops explicit Jev
-tools and adaptive effort, **not** automatic skills; those use
-`automatic_skill_public_or_sanitized_data_ack`. Read back the setting and use a
-fresh session. Do not restart an active gateway without authorization. Full
-options: [configuration](../../../docs/CONFIGURATION.md).
+tools, default-on `predictive_field_projection`, `predictive_skill_staging`, and
+`cache_locked_compaction` registration, plus opt-in `adaptive_reasoning_effort`
+(which then sends no message text), `speculative_verification`,
+`cohort_delegation_routing`, `smart_approval_provider`,
+`cross_tool_stuck_detection`, and `evidence_finder_enabled`; it does **not**
+stop hosted automatic skill routing itself, which uses the separate
+`automatic_skill_public_or_sanitized_data_ack` switch (or
+`automatic_skill_routing_mode: local_only`). Because `predictive_skill_staging`
+requires both switches to be `true`, setting either to `false` disables staging.
+Read back the setting and use a fresh session. Do not restart an active gateway
+without authorization. Full options: [configuration](../../../docs/CONFIGURATION.md).
 
 ## Read routing receipts before retrying
 
@@ -268,11 +281,18 @@ explicit native-tool preference. Public HTTPS goals use the DOM browser loop,
 not Hermes `computer_use` between clicks. Desktop apps without a URL use Cua
 Driver. The desktop loop rechecks exposed app/window/control identity before
 actions; hotkeys require an explicit semantic allowlist. Sensitive targets stay
-excluded. In the DOM browser loop, `DONE` returns `completion_candidate`; the
-receipt has `verified: true` only when the provider decided `DONE` and the fixed
-local completion condition is satisfied. Desktop `DONE` always returns
-`verified: false`. A blocked, stale, or incomplete run needs inspection, not
-blind continuation. Read back the actual page/app target yourself.
+excluded. In normal runs, both DOM and desktop completion candidates return
+`verified: false`. In the DOM browser loop, a satisfied `completion_condition`
+stops first once `min_actions_before_done` is met with `status: completion_candidate`,
+`completion_source: local_predicate`, and `verified: false`, while provider
+`DONE` returns `completion_source: provider_decision` and `verified: false`
+because no local condition was satisfied; the receipt builder's dual-gate
+`verified: true` state (provider `DONE` plus a satisfied local condition) is not
+reached by the normal loop, and per-action records always keep
+`goal_verified: false` (separating `action_dispatched` and `effect_observed`
+from goal verification). Desktop `DONE` always returns `verified: false`. A
+blocked, stale, or incomplete run needs inspection, not blind continuation.
+Read back the actual page/app target yourself.
 
 ## Approval prompts and opt-in features
 
@@ -316,6 +336,7 @@ All of these settings default **off** and need deliberate enablement:
 | `adaptive_reasoning_effort_step_adaptation` | Opt-in; adds mid-turn Jev checks and effort shifts that can invalidate warm caches. Leave off for one decision per turn. |
 | `computer_use_enabled` | Opt-in; exposes `jev_computer_use` under `hermes_switchyard` and adds a system-prompt section (requires a fresh session). |
 | `expose_operations_skill` | Opt-in; exposes this bundled `hermes-switchyard-operations` skill in the model's Skills index (`/switchyard` and `hermes switchyard` CLI stay active while off). |
+| `activity_notice_enabled` / `activity_notice_style` | Opt-in; out-of-band local activity notices with no session-FIFO inputs, transcript rows, or `ctx.post_card` calls. Default style `inline` emits `plugin.hermes-switchyard.notice` via `ctx.emit_to_session` for the Desktop/Web composer banner (`desktop/plugin.js`, falling back to `ctx.post_message`) and uses `ctx.post_message` in Ink TUI/classic CLI; `toast` uses `ctx.post_message` everywhere. Read at plugin registration time (fresh session, plus `hermes gateway restart` for gateway-backed sessions). Quiet turns, messaging platforms, scheduled jobs, delegated subagents, and detached forks stay silent. |
 | `speculative_verification` | Opt-in; requires an explicit workspace root without symlinks and operator-approved recipes with exact `command`, `argv`, and `inputs` globs. |
 | `cohort_delegation_routing` | Opt-in; requires `delegation.backend: switchyard-cohort` and 2+ configured routes for 2–16 task parallel `delegate_task` batches. |
 | `retrieved_screen_enabled` | Bounded instruction/role-spoof indicators; search is shadow-only by default. Not a trust verdict or full injection defense. |
