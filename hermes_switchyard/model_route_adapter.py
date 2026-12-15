@@ -180,6 +180,7 @@ def recommend_model_route_from_profile(
     registry_version: Any,
     valid_until: Any,
     client: Any,
+    deadline_seconds: float = DEFAULT_OPERATION_DEADLINE_SECONDS,
     public_or_sanitized_data_ack: bool = False,
     capability_fit_threshold: float = DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD,
     now: Any = None,
@@ -193,6 +194,7 @@ def recommend_model_route_from_profile(
         "registry_version": registry_version,
         "valid_until": valid_until,
         "client": client,
+        "deadline_seconds": deadline_seconds,
         "public_or_sanitized_data_ack": public_or_sanitized_data_ack,
         "capability_fit_threshold": capability_fit_threshold,
     }

@@ -2812,6 +2812,7 @@ def register(ctx):
                 registry_version=live_version,
                 valid_until=live_valid_until,
                 client_factory=client,
+                deadline_seconds=args.get("deadline_seconds", DEFAULT_OPERATION_DEADLINE_SECONDS),
                 capability_fit_threshold=args.get(
                     "capability_fit_threshold", schemas.DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD
                 ),

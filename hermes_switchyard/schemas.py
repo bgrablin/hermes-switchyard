@@ -1,5 +1,6 @@
 """Model-facing schemas for the bounded Jev decision plugin."""
 
+from .client import DEFAULT_OPERATION_DEADLINE_SECONDS, MAX_OPERATION_DEADLINE_SECONDS
 from .routing import (
     DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD,
     DEFAULT_SKILL_CHOICE_CONFIDENCE_THRESHOLD,
@@ -35,8 +36,8 @@ _ACKNOWLEDGEMENT = {
 _DEADLINE = {
     "type": "number",
     "exclusiveMinimum": 0,
-    "maximum": 600,
-    "default": 60.0,
+    "maximum": MAX_OPERATION_DEADLINE_SECONDS,
+    "default": DEFAULT_OPERATION_DEADLINE_SECONDS,
     "description": "Aggregate wall-clock deadline for this bounded operation; no retry or provider fallback is added.",
 }
 
@@ -351,7 +352,7 @@ MODEL_ROUTE_APPROVED = {
     "name": "jev_model_route_approved",
     "description": (
         "Advisory model recommendation from the active profile's code-owned approved registry. "
-        "The caller supplies only the public/sanitized task and requirements; provider, model, account, "
+        "Supply a public/sanitized task and optional requirements, fit threshold and deadline. Provider, model, account, "
         "authorization, context, and cost metadata come from local configuration. The tool never switches "
         "the active Hermes model or falls back to another provider."
     ),
@@ -361,6 +362,7 @@ MODEL_ROUTE_APPROVED = {
             "task": {"type": "string"},
             "requirements": MODEL_ROUTE["parameters"]["properties"]["requirements"],
             "capability_fit_threshold": MODEL_ROUTE["parameters"]["properties"]["capability_fit_threshold"],
+            "deadline_seconds": _DEADLINE,
             "public_or_sanitized_data_ack": _ACKNOWLEDGEMENT,
         },
         "required": ["task"],

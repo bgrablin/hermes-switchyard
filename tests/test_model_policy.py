@@ -378,6 +378,22 @@ class ApprovedModelClientLifecycleTests(unittest.TestCase):
                 self.assertEqual(result["status"], status)
                 self.assertEqual(built, [])
 
+    def test_invalid_deadlines_never_build_a_client(self):
+        def unexpected_client():
+            self.fail("invalid deadline reached the client factory")
+
+        for value in (None, False, True, "3", 0, -1, 601, float("inf"), float("nan")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self._recommend(unexpected_client, deadline_seconds=value)
+
+    def test_timeout_never_selects_or_applies_a_model(self):
+        client = FakeClient(error=TimeoutError("synthetic timeout"))
+        result = self._recommend(lambda: client, deadline_seconds=0.5)
+        self.assertEqual(result["status"], "provider_unavailable")
+        self.assertIsNone(result["selected"])
+        self.assertFalse(result["applied"])
+        self.assertEqual(len(client.calls), 1)
+
     def test_valid_registry_builds_once_and_closes_on_success(self):
         clients = []
 
