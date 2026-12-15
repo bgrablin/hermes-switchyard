@@ -15,13 +15,13 @@ from . import predictive_projection, receipt_history, receipt_state, tool_histor
 from .automatic import _active_hermes_home
 from .receipt_output import Display
 from .reasoning_effort_adapter import (
-    EFFORT_MODES,
     HERMES_REASONING_EFFORTS,
     EFFORT_HISTORY_FILE_NAME,
     EFFORT_HISTORY_MAX_BYTES,
     EFFORT_HISTORY_MAX_RECORDS,
     read_effort_history,
     is_effort_window_truncated,
+    validate_effort_record,
 )
 
 SCHEMA_VERSION = 1
@@ -30,16 +30,6 @@ COVERAGE = (
     "Omitted bytes measure local payload reduction only. Provider-reported amounts exclude "
     "compaction and other uncosted work. Total spend, token savings and task outcomes are unknown."
 )
-_EFFORT_FIELDS = frozenset({
-    "schema", "recorded_at", "session_id", "turn_id", "model", "mode", "requested",
-    "sent", "cap", "reason_code", "jev_called", "jev_latency_ms", "confidence",
-    "stakes", "stuck",
-})
-# Accounting fields newer records may carry.
-_OPTIONAL_EFFORT_FIELDS = frozenset({
-    "jev_provider", "jev_usage", "jev_cost_usd", "cache_read_input_tokens",
-    "cache_creation_input_tokens",
-})
 
 
 def _profile_data_dir() -> Path | None:
@@ -66,8 +56,6 @@ def _read_source(
         with path.open("rb") as handle:
             handle.read(1)
         retained = reader(data_dir=directory)
-        if filename == EFFORT_HISTORY_FILE_NAME:
-            retained = [r for r in retained if _valid_effort_record(r)]
         lines = receipt_history._read_lines(path, max_bytes)
         current = path.lstat()
     except OSError:
@@ -89,43 +77,8 @@ def _read_source(
 
 
 def _valid_effort_record(record: dict[str, Any]) -> bool:
-    """The existing reader checks timestamps; constrain fields used in aggregates."""
-    if (not _EFFORT_FIELDS <= set(record) <= _EFFORT_FIELDS | _OPTIONAL_EFFORT_FIELDS
-            or type(record.get("schema")) is not int or record["schema"] != 1):
-        return False
-    if "jev_provider" in record and record["jev_provider"] not in ("openrouter", "typesafe"):
-        return False
-    if "jev_usage" in record and not isinstance(record["jev_usage"], dict):
-        return False
-    for key in ("jev_cost_usd", "cache_read_input_tokens", "cache_creation_input_tokens"):
-        if key in record and receipt_state.finite_nonnegative(record[key], default=-1.0) < 0:
-            return False
-    mode = record.get("mode")
-    if mode is not None and (type(mode) is not str or mode not in EFFORT_MODES):
-        return False
-    session_value = record.get("session_id")
-    if session_value is not None and receipt_history.sanitize_session_id(session_value) != session_value:
-        return False
-    turn_value = record.get("turn_id")
-    if turn_value is not None and receipt_history.sanitize_turn_id(turn_value) != turn_value:
-        return False
-    levels = set(HERMES_REASONING_EFFORTS)
-    for key in ("cap", "sent"):
-        value = record.get(key)
-        if value is not None and (type(value) is not str or value not in levels):
-            return False
-    if type(record.get("jev_called")) is not bool:
-        return False
-    latency = record.get("jev_latency_ms")
-    if latency is not None:
-        if type(latency) not in (int, float):
-            return False
-        try:
-            if not math.isfinite(float(latency)) or latency < 0:
-                return False
-        except (OverflowError, ValueError):
-            return False
-    return True
+    """Delegate to the shared closed-schema effort-history validator."""
+    return validate_effort_record(record)
 
 
 def _recorded_hosted_cost(receipt: dict[str, Any]) -> float | None:
