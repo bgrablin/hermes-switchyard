@@ -34,7 +34,9 @@ class _Handle:
 
 class _Context(_CallbackContext):
     def __init__(self, config):
-        super().__init__({**DEFAULT_ON_OFF, **config})
+        settings = DEFAULT_ON_OFF.copy()
+        settings.pop("activity_notice_enabled")
+        super().__init__({**settings, **config})
         self.posted = []
         self.sent = threading.Event()
         self.handle = _Handle()
@@ -89,7 +91,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         prefix = ctx.posted[0].removesuffix(" · /switchyard wow")
         self.assertEqual(ctx.handle.lines, [prefix + " · trimmed 6.3 KB (1 tool result) · /switchyard wow"])
 
-    def test_only_literal_true_wires_tracker(self):
+    def test_explicit_false_and_malformed_values_leave_notices_off(self):
         for value in (None, "true", 1, False):
             with self.subTest(value=value), patch("hermes_switchyard.activity_notice.ActivityNoticeTracker") as tracker:
                 ctx = _Context({"activity_notice_enabled": value})
@@ -479,16 +481,14 @@ class ActivityNoticeTests(HermesHomeTestCase):
         with tracker.lock:
             self.assertNotIn("local-detach", tracker.session_handles)
 
-    def test_registration_adds_no_notice_post_llm_call_hook_and_never_calls_post_card(self):
+    def test_default_notice_uses_existing_hooks_without_hosted_consent_or_post_card(self):
         card_calls = []
         ctx = _Context({
-            "activity_notice_enabled": True,
-            "activity_notice_style": "inline",
-            "predictive_field_projection": True,
             "automatic_skill_recommendation": True,
             "automatic_skill_routing_mode": "local_only",
             "automatic_skill_candidates": ["docker-management"],
-            "predictive_skill_staging": False,
+            "public_or_sanitized_data_ack": False,
+            "automatic_skill_public_or_sanitized_data_ack": False,
         })
         ctx.post_card = lambda card: card_calls.append(card) or {"ok": True}
         with patch("hermes_switchyard._load_skill_context", return_value="Synthetic skill body"):
@@ -496,12 +496,14 @@ class ActivityNoticeTests(HermesHomeTestCase):
         for callback in ctx.unload_callbacks:
             self.addCleanup(callback)
 
-        self.assertNotIn("post_llm_call", ctx.callbacks)
+        self.assertEqual(ctx.hooks, ["pre_llm_call", "post_tool_call"])
+        self.assertEqual(ctx.middleware, [])
 
         scope = dict(session_id="local-no-card", platform="tui", turn_id="turn-1")
         with patch("hermes_switchyard.activity_notice.redact_for_jev", side_effect=lambda s: (s, None)):
-            for callback in ctx.callbacks["pre_llm_call"]:
-                callback(**scope, user_message="Help with docker management", conversation_history=[])
+            hook, = ctx.callbacks["pre_llm_call"]
+            result = hook(**scope, user_message="Help with docker management", conversation_history=[])
+        self.assertEqual(result["metadata"]["skill_recommendation"]["status"], "loaded")
         self.assertTrue(ctx.sent.wait(2))
         self.assertEqual(card_calls, [])
         self.assertEqual(len(ctx.posted), 1)

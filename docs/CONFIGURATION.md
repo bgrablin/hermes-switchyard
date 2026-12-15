@@ -32,6 +32,7 @@ An empty string (`""`) or empty list (`[]`) means "nothing configured." The defa
 | Keep automatic skill routing strictly on my machine | `automatic_skill_routing_mode` | `local_only` |
 | Restrict hosted skill routing to bare skill names | `automatic_skill_hosted_detail` | `names` |
 | Turn off automatic skill routing or predictive field projection | `automatic_skill_recommendation` / `predictive_field_projection` | `false` |
+| Turn off local activity notices | `activity_notice_enabled` | `false` |
 | Get skill suggestions without auto-loading | `automatic_skill_consumer_mode` | `advisory` |
 | Opt into adaptive reasoning effort | `adaptive_reasoning_effort` | `true` |
 | Always use my `/reasoning` level when effort is enabled | `adaptive_reasoning_effort_mode` | `pinned` |
@@ -70,11 +71,19 @@ How it behaves:
 
 ## Local activity notice
 
-Set `activity_notice_enabled` to `true` to show local notifications for verified Switchyard activity on a local CLI, TUI, or Desktop/Web turn. The default is `false`. Because Switchyard checks this flag at plugin registration time (adding zero hooks when off), run `hermes gateway restart` for gateway-backed Ink TUI / Desktop / Web sessions and start a fresh session after changing it. Quiet turns produce no notification.
+Local activity notices are **on by default** for verified Switchyard activity on CLI, TUI, and Desktop/Web turns. An unset `activity_notice_enabled` enables notices on fresh installs and upgrades. A saved boolean `false` keeps them off. Invalid values such as a quoted boolean or `null` also leave them off.
+
+Turn off notices in Hermes **Settings → Plugins** or run the following command:
+
+```text
+hermes config set plugins.entries.hermes-switchyard.settings.activity_notice_enabled false
+```
+
+Switchyard reads the enable and style settings when it registers. Start a fresh session after changing either setting. For gateway-backed sessions, run `hermes gateway restart` first. Quiet turns stay silent. Notices reuse existing callbacks and add zero provider calls or permissions.
 
 Choose the display format with `activity_notice_style` (read at registration time):
 
-- **`inline` (default):** Delivers notices out-of-band without calling `ctx.post_card`, requesting `conversation.cards`, queueing session inputs, painting fake prompt bubbles, or adding transcript rows. On Hermes Desktop and the Web UI, Switchyard emits a session-scoped `plugin.hermes-switchyard.notice` event via `ctx.emit_to_session`; the bundled `desktop/plugin.js` renders Switchyard's dismissible gradient banner above the composer (`COMPOSER_AREAS.top` — rail-switch icon + teal→cyan→amber-copper gradient label + muted metadata and `/switchyard wow`) when Hermes Switchyard is enabled in Desktop/Web **Settings → Plugins**, falling back to `toast` if `ctx.emit_to_session` is unavailable or returns undelivered. On Ink TUI and classic CLI (or when a Desktop session is resumed in TUI), `inline` uses `ctx.post_message` (`notification.show`) directly. (`desktop/plugin.js` also keeps its `source === ''`-gated `switchyard-notice` directive renderer so any historical card rows from earlier versions remain readable and safe from model-prose spoofing.)
+- **`inline` (default)** delivers notices out-of-band with zero `ctx.post_card` calls, session inputs, or transcript rows. With Switchyard enabled in Desktop/Web **Settings → Plugins**, `desktop/plugin.js` renders `plugin.hermes-switchyard.notice` above the composer. Dismissing the banner or submitting the next message clears it for that turn. If `ctx.emit_to_session` is unavailable or delivery fails, it falls back to `ctx.post_message`. Ink TUI and classic CLI use `ctx.post_message` directly, including when a Desktop session is resumed in TUI. Historical `switchyard-notice` card rows still render behind the `source === ''` check.
 - **`toast`:** Uses Hermes's out-of-band `ctx.post_message` (`notification.show`) seam across every local surface with zero conversation-history rows. A notice keeps the primary event compact (`preloaded skill`, `trimmed <size>`, or `effort <level>`) followed by ` · ` metadata (skill name(s), elapsed routing-and-load time, counts, and `/switchyard wow`), which Hermes Desktop/Web splits onto a clean muted second line. Switchyard retains up to 128 recent per-session notification handles in an LRU cache so later turns in the same session replace the single notice in place instead of stacking multiple sticky toasts (Hermes v1.0.0's `ctx.post_message` publishes sticky `info` notices without TTL, clear/dismiss, or click actions on Web/Desktop, and queues each update as a turn-end line in classic non-Ink CLI; if an older session is evicted after more than 128 other sessions and later resumed, Switchyard posts a fresh notice handle).
 
 Delivery runs in the background and requires a local interactive surface and an identified turn. If the hook omits the platform, the session ID must start with `local-`. Messaging platforms, scheduled jobs, delegated subagents, detached forks, hooks running on an asyncio event loop, and turns with no usable event or message handle stay silent. Hermes v1.0.0 supplies no turn ID to its cache-locked compaction call, so those compactions stay silent too.

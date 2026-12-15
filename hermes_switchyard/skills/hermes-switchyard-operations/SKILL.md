@@ -14,11 +14,11 @@ metadata:
 
 Switchyard provides explicit Jev decision tools plus default-on off-critical-path
 field projection, large-catalog (`>= 40` skills) automatic skill staging/loading,
-and `switchyard-cache-locked` compaction engine registration (zero default
-middleware), alongside opt-in single-pass `descriptions` skill routing (requires
+`switchyard-cache-locked` compaction engine registration, and local activity notices
+(zero default middleware). Opt-in features include single-pass `descriptions` skill routing (requires
 `automatic_skill_two_stage: true` and `automatic_skill_max_preloaded_skills: 1`;
 a single `compact_descriptions` partition already uses one Stage-1 request),
-out-of-band local activity notices, speculative verification, cohort subagent routing,
+speculative verification, cohort subagent routing,
 adaptive reasoning effort, and bounded computer use. Use this guide to operate
 those features, not to grant execution, data-sharing, model-switching, or
 spending authority.
@@ -71,6 +71,7 @@ Treat exit code 1 as "read the JSON", not as an error to retry.
 | Predictive field projection | **On by default** (`predictive_field_projection: true`, requires `public_or_sanitized_data_ack: true`). Runs Jev in parallel with eligible read-only GitHub, web-search, web-extract (`web_extract`, `fetch_url`), and MCP list/search/extract/doc tools; `0 B` tool-arg/result egress; archives full results locally; bypasses full/verbatim requests; never waits for Jev. |
 | Automatic skill routing + predictive staging | **On by default on large catalogs** (`automatic_skill_recommendation: true`, `predictive_skill_staging: true`, `automatic_skill_min_catalog_size: 40`, `automatic_skill_hosted_detail: descriptions`, `hosted_sanitized` + `load`). Auto-discovered catalogs under 40 skills skip routing with zero Jev calls. Explicit skill instructions, mandatory-skill conflicts, abstention, and loader rejection prevent an inappropriate load. Set `automatic_skill_recommendation: false`, `automatic_skill_routing_mode: local_only`, or `automatic_skill_public_or_sanitized_data_ack: false` to stop hosted skill routing; `predictive_skill_staging` requires both `public_or_sanitized_data_ack: true` and `automatic_skill_public_or_sanitized_data_ack: true`. |
 | Cache-locked compaction engine | **Registered by default** (`cache_locked_compaction: true`, requires `public_or_sanitized_data_ack: true`). Zero runtime cost or Jev calls unless Hermes explicitly selects `context.engine: switchyard-cache-locked`. |
+| Local activity notices | **On by default** for verified activity on local interactive turns. Use `activity_notice_enabled: false` to turn them off. |
 | Adaptive effort | **Opt-in (default off).** When `adaptive_reasoning_effort: true` (Hermes 0.21.4+), starts in `auto` with one decision per turn (`adaptive_reasoning_effort_step_adaptation` is also off by default). Changing effort can invalidate warm provider prompt caches; never selects another model/provider. |
 | Computer use (`jev_computer_use`) | **Opt-in (default off).** Hidden with no system-prompt text until `computer_use_enabled: true` (fresh session). Lives under `hermes_switchyard` and can perform GUI/browser actions when called. |
 | Speculative verification, cohort routing, and extra screening/approval/output features | Opt-in (default off); do not assume they are active because their code is installed. |
@@ -82,6 +83,21 @@ compound requests keep normal routing. The two-stage selector can shortlist a
 large catalog; inspect its receipt rather than assuming every candidate reached
 the provider. A valid hosted abstention is final for that turn. A hosted failure
 may retain a local match, which is **local fallback**, not another provider call.
+
+## Local activity notices
+
+`activity_notice_enabled` defaults to `true` when unset. Set it to `false` to turn
+off notices, then start a fresh Hermes session. Restart the gateway first for
+gateway-backed sessions. Switchyard reads both notice settings at registration.
+
+The default `activity_notice_style` is `inline`. On Desktop/Web it emits
+`plugin.hermes-switchyard.notice` via `ctx.emit_to_session` for the composer banner,
+which clears on the next user message. Inline falls back to `ctx.post_message` and
+uses it directly in Ink TUI and classic CLI. The `toast` style uses `ctx.post_message`
+on every supported local surface. Notices make zero provider calls and add no
+session-FIFO inputs, transcript rows, or `ctx.post_card` calls. Quiet turns,
+messaging platforms, scheduled jobs, delegated subagents, and detached forks stay
+silent.
 
 ## Reasoning: a cap is not a pin
 
@@ -342,7 +358,6 @@ All of these settings default **off** and need deliberate enablement:
 | `adaptive_reasoning_effort_step_adaptation` | Opt-in; adds mid-turn Jev checks and effort shifts that can invalidate warm caches. Leave off for one decision per turn. |
 | `computer_use_enabled` | Opt-in; exposes `jev_computer_use` under `hermes_switchyard` and adds a system-prompt section (requires a fresh session). |
 | `expose_operations_skill` | Opt-in; exposes this bundled `hermes-switchyard-operations` skill in the model's Skills index (`/switchyard` and `hermes switchyard` CLI stay active while off). |
-| `activity_notice_enabled` / `activity_notice_style` | Opt-in; out-of-band local activity notices with no session-FIFO inputs, transcript rows, or `ctx.post_card` calls. Default style `inline` emits `plugin.hermes-switchyard.notice` via `ctx.emit_to_session` for the Desktop/Web composer banner (`desktop/plugin.js`, falling back to `ctx.post_message`) and uses `ctx.post_message` in Ink TUI/classic CLI; `toast` uses `ctx.post_message` everywhere. Read at plugin registration time (fresh session, plus `hermes gateway restart` for gateway-backed sessions). Quiet turns, messaging platforms, scheduled jobs, delegated subagents, and detached forks stay silent. |
 | `approved_model_desktop_apply` | Opt-in (default off); on Hermes v1.0.0+ Desktop/Web with `ctx.emit_to_session`, `ctx.register_rpc`, `COMPOSER_AREAS.top`, and `host.request`, renders a separate composer-top action banner for selected `jev_model_route_approved` recommendations so a deliberate click applies a session-only (`--session`) model switch after live approval/expiry re-check and native guarded-model confirmation (`surfaceModelSwitchConfirm`). Keeps `jev_model_route_approved` advisory (`applied: false`) and never silently edits global config. Read at plugin registration time (gateway restart + fresh session). |
 | `speculative_verification` | Opt-in; requires an explicit workspace root without symlinks and operator-approved recipes with exact `command`, `argv`, and `inputs` globs. |
 | `cohort_delegation_routing` | Opt-in; requires `delegation.backend: switchyard-cohort` and 2+ configured routes for 2–16 task parallel `delegate_task` batches. |

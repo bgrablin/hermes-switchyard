@@ -194,6 +194,9 @@ class ActivityNoticeTracker:
             started = time.monotonic_ns()
             result = callback(**scope)
             self.skill_result(scope, result, (time.monotonic_ns() - started) // 1_000_000)
+            # wraps only copies attributes at registration. Keep the routing
+            # snapshots that the callback sets during each turn visible too.
+            pre_llm_call.__dict__.update(callback.__dict__)
             return result
         return pre_llm_call
 

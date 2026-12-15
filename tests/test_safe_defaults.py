@@ -5,11 +5,11 @@ A default install must not add per-request middleware to Hermes: no ``llm_reques
 callback), no ``transform_llm_output`` or ``pre_tool_call`` hook, no computer-use system
 prompt section, and no ``jev_computer_use`` schema in a session.
 
-Four live-measured features are on by default and register only lifecycle hooks or a
-context engine: predictive field projection, automatic skill routing (floored at 40
-auto-discovered skills), predictive skill staging, and the cache-locked context engine.
-Each turns off with its own setting; the three standing-ack features also turn off with
-``public_or_sanitized_data_ack: false``. Every other feature stays opt-in.
+Predictive field projection, automatic skill routing (floored at 40 auto-discovered
+skills), predictive skill staging, and the cache-locked context engine register only
+lifecycle hooks or a context engine. Local activity notices observe existing callbacks.
+Each turns off with its own setting. The three standing-ack features also turn off with
+``public_or_sanitized_data_ack: false``.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ COMPUTER_USE_SECTION = "hermes-switchyard.computer-use"
 PRELOADED_SKILLS_SECTION = "hermes-switchyard.preloaded-skills"
 # Settings that are on by default; pin them off to observe one opt-in feature alone.
 DEFAULT_ON_OFF = {
+    "activity_notice_enabled": False,
     "predictive_field_projection": False,
     "automatic_skill_recommendation": False,
     "predictive_skill_staging": False,
@@ -310,7 +311,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
 class DefaultValueTests(unittest.TestCase):
     def test_manifest_defaults(self):
         expected = {
-            "activity_notice_enabled": "false",
+            "activity_notice_enabled": "true",
             "activity_notice_style": '"inline"',
             "approved_model_desktop_apply": "false",
             "adaptive_reasoning_effort": "false",
@@ -361,6 +362,7 @@ class DefaultValueTests(unittest.TestCase):
         on = _register(context_type=_EngineContext)
         # What an empty config registers, and what that one setting set to false removes.
         surfaces = {
+            "activity_notice_enabled": ([], []),
             "predictive_field_projection": (["on_tool_start", "transform_tool_result"], []),
             "automatic_skill_recommendation": ([], []),
             "predictive_skill_staging": (["post_llm_call", "on_skill_lifecycle"], []),
@@ -380,6 +382,9 @@ class DefaultValueTests(unittest.TestCase):
                     self.assertIn(hook, on.hooks)
                     self.assertNotIn(hook, off.hooks)
                 self.assertEqual(len(off.engines), len(on.engines) - len(engines))
+                if key == "activity_notice_enabled":
+                    self.assertEqual(off.hooks, on.hooks)
+                    self.assertEqual(len(off.unload_callbacks), len(on.unload_callbacks) - 1)
                 if key == "automatic_skill_recommendation":
                     self.assertNotIn(PRELOADED_SKILLS_SECTION, off.prompt_sections)
                     self.assertEqual(off.hooks.count("pre_llm_call"), on.hooks.count("pre_llm_call") - 1)

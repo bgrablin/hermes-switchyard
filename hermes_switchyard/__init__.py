@@ -2152,7 +2152,7 @@ def register(ctx):
     browser_plan_cache = BrowserPlanCache()
 
     notices = None
-    if ctx_get_config(ctx, "activity_notice_enabled", default=False) is True:
+    if ctx_get_config(ctx, "activity_notice_enabled", default=True) is True:
         from .activity_notice import ActivityNoticeTracker, DEFAULT_ACTIVITY_NOTICE_STYLE
 
         notices = ActivityNoticeTracker(
