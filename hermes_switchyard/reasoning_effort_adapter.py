@@ -2821,7 +2821,7 @@ class ReasoningEffortController:
         """One human status line: Cap … · last sent … · mode · why: …"""
         if not status.get("known") or not status.get("enabled"):
             return None
-        cap = status.get("user_level") or "?"
+        cap = status.get("user_level") or "pending"
         sent = status.get("last_sent") or "?"
         mode = status.get("mode") or status.get("default_mode") or "?"
         why = _human_reason(status.get("last_reason"))
@@ -2882,7 +2882,8 @@ class ReasoningEffortController:
             lines.append(f"  {lead}")
         if status.get("known"):
             lines.append(f"  mode: {status.get('mode')}")
-            lines.append(f"  your level (cap): {status.get('user_level')}")
+            cap = status.get("user_level") or "set on the next request"
+            lines.append(f"  your level (cap): {cap}")
             # Human why on the detail line; raw reason codes stay in --json / history.
             lines.append(
                 f"  last sent: {status.get('last_sent')} "
