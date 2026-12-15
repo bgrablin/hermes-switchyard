@@ -462,9 +462,13 @@ class EffortHistoryValidationTests(HermesHomeTestCase):
         home_b = self.hermes_home / "profile-b"
         home_b.mkdir(mode=0o700)
         try:
-            from hermes_constants import set_hermes_home_override
-        except ImportError:
+            import hermes_constants
+        except ModuleNotFoundError as exc:
+            if exc.name != "hermes_constants":
+                raise
             set_hermes_home_override = None
+        else:
+            set_hermes_home_override = getattr(hermes_constants, "set_hermes_home_override", None)
 
         if set_hermes_home_override is not None:
             token = set_hermes_home_override(home_b)
