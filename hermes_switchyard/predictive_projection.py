@@ -134,6 +134,8 @@ TAIL_SNIPPET_KEEP_TOP = 4
 TAIL_SNIPPET_MAX_CHARS = 280
 _TAIL_DEDUP_MIN_LINE_CHARS = 40
 _NAV_LINK_CLUSTER_MIN = 4
+_EXTENDED_HEADER_MAX_LINES = 400
+_IN_PAGE_TOC_MIN_LINKS = 3
 _UNTRUSTED_OPEN_PREFIX = "<untrusted_tool_result"
 _UNTRUSTED_CLOSE_TAG = "</untrusted_tool_result>"
 _UNTRUSTED_MAX_OPEN_TAG = 512
@@ -197,6 +199,43 @@ _HEADER_ONLY_CHROME = frozenset({
     "search this repository(forward slash)` forward slash/`",
     "copy path",
     "more file actions",
+})
+_IN_PAGE_TOC_LABELS = frozenset({
+    "on this page",
+    "in this article",
+    "in this section",
+    "in this guide",
+    "table of contents",
+})
+_INLINE_TOC_SEPARATORS = (" · ", " • ", " | ")
+_BREADCRUMB_SEPARATORS = (" / ", " > ", " › ", " » ")
+_BREADCRUMB_FORBIDDEN_CHARS = frozenset("`={}()\"'")
+_CODE_COPY_EXACT_UNAMBIGUOUS = frozenset({
+    "copy code",
+    "copy to clipboard",
+    "copy snippet",
+    "copy command",
+})
+_CODE_COPY_REPEAT_ONLY = frozenset({
+    "copy",
+    "copied",
+    "copied!",
+})
+_ANCHOR_SPAM_LABELS = frozenset({
+    "",
+    "#",
+    "¶",
+    "§",
+    "🔗",
+    "permalink",
+    "direct link to heading",
+    "direct link to section",
+    "link to this heading",
+    "link to this section",
+    "copy link",
+    "copy link to heading",
+    "copy link to section",
+    "copy anchor link",
 })
 _MUTATING_VERBS = frozenset({
     "create", "update", "delete", "remove", "write", "edit", "patch", "close", "merge", "post", "put",
@@ -614,6 +653,180 @@ def _is_chrome_boilerplate_line(
     return False
 
 
+def _parse_standalone_markdown_link(
+    stripped: str,
+    *,
+    allow_bullet: bool = False,
+    allow_empty_label: bool = False,
+) -> tuple[str, str] | None:
+    """Return ``(label, url)`` for a standalone ``[label](url)`` line in O(n), or None."""
+    if not stripped or len(stripped) > 260 or stripped.startswith(("#", ">")):
+        return None
+    body = stripped
+    if allow_bullet and body.startswith(("- ", "* ", "+ ")):
+        body = body[2:].strip()
+    if not body.startswith("[") or not body.endswith(")"):
+        return None
+    close_bracket = body.find("](")
+    if close_bracket < 0 or (not allow_empty_label and close_bracket < 1):
+        return None
+    if body.find("](", close_bracket + 2) >= 0:
+        return None
+    label = body[1:close_bracket].strip()
+    if "[" in label or "]" in label:
+        return None
+    if not allow_empty_label and not label:
+        return None
+    url_part = body[close_bracket + 2 : -1]
+    if not url_part or any(ch.isspace() for ch in url_part) or "(" in url_part or ")" in url_part:
+        return None
+    return label, url_part
+
+
+def _is_extended_nav_link_line(stripped: str) -> bool:
+    """Return True for a standalone markdown navigation link line (including longer doc URLs)."""
+    parsed = _parse_standalone_markdown_link(stripped, allow_bullet=True, allow_empty_label=False)
+    if parsed is None:
+        return False
+    label, _ = parsed
+    return 0 < len(label) <= 48 and ". " not in label
+
+
+def _is_in_page_anchor_nav_line(stripped: str) -> bool:
+    """Return True for a standalone markdown navigation link pointing to an in-page ``#fragment``."""
+    parsed = _parse_standalone_markdown_link(stripped, allow_bullet=True, allow_empty_label=False)
+    if parsed is None:
+        return False
+    label, url_part = parsed
+    return 0 < len(label) <= 48 and ". " not in label and "#" in url_part
+
+
+def _is_standalone_anchor_spam_line(stripped: str) -> bool:
+    """Return True only for a standalone heading-anchor stub like ``[#](#section)`` or ``[Permalink](#id)``."""
+    parsed = _parse_standalone_markdown_link(stripped, allow_bullet=False, allow_empty_label=True)
+    if parsed is None:
+        return False
+    label, url_part = parsed
+    if "#" not in url_part:
+        return False
+    return " ".join(label.lower().split()) in _ANCHOR_SPAM_LABELS
+
+
+def _is_toc_label_line(stripped: str) -> bool:
+    """Return True for an explicit standalone TOC label or subheading (never a level-1 ``#`` title)."""
+    if not stripped or len(stripped) > 64:
+        return False
+    if stripped.startswith("#"):
+        hashes = len(stripped) - len(stripped.lstrip("#"))
+        if hashes < 2:
+            return False
+        text = stripped[hashes:].strip()
+    else:
+        text = stripped
+    if len(text) >= 4 and (
+        (text.startswith("**") and text.endswith("**"))
+        or (text.startswith("__") and text.endswith("__"))
+    ):
+        text = text[2:-2].strip()
+    text = text.rstrip(":").strip()
+    return " ".join(text.lower().split()) in _IN_PAGE_TOC_LABELS
+
+
+def _is_inline_toc_bar(stripped: str) -> bool:
+    """Return True for an unambiguous one-line ``On this page   A · B · C`` TOC bar."""
+    if not stripped or len(stripped) > 320 or stripped.startswith(("#", ">", "|")):
+        return False
+    low = stripped.lower()
+    rest = ""
+    matched = False
+    for prefix in _IN_PAGE_TOC_LABELS:
+        if low.startswith(prefix):
+            tail = stripped[len(prefix) :]
+            if tail and tail[0] in (" ", "\t", ":"):
+                rest = tail.lstrip(" \t:").strip()
+                matched = True
+                break
+    if not matched or not rest or ". " in rest or rest[-1] in ".?!":
+        return False
+    for sep in _INLINE_TOC_SEPARATORS:
+        if sep not in rest:
+            continue
+        parts = [seg.strip() for seg in rest.split(sep) if seg.strip()]
+        if len(parts) < 2:
+            continue
+        labels: list[str] = []
+        all_anchor_links = True
+        valid = True
+        for seg in parts:
+            parsed = _parse_standalone_markdown_link(seg, allow_bullet=False, allow_empty_label=False)
+            if parsed is not None:
+                label, url_part = parsed
+                if "#" not in url_part:
+                    all_anchor_links = False
+            else:
+                label = seg
+                all_anchor_links = False
+            if not 0 < len(label) <= 48 or ". " in label:
+                valid = False
+                break
+            labels.append(label)
+        min_parts = 2 if all_anchor_links else 3
+        if valid and len(labels) >= min_parts and (sum(len(label) for label in labels) / len(labels)) <= 28:
+            return True
+    return False
+
+
+def _classify_breadcrumb_line(stripped: str) -> tuple[str, str] | None:
+    """Classify an unambiguous standalone breadcrumb line as ``('linked', key)`` or ``('plain', key)``."""
+    if not stripped or len(stripped) > 240:
+        return None
+    if stripped.startswith(("#", ">", "|", "-", "*", "+", "/", "./", "../", "~")):
+        return None
+    if ". " in stripped or stripped[-1] in ".?!:;":
+        return None
+    for sep in _BREADCRUMB_SEPARATORS:
+        if sep not in stripped:
+            continue
+        raw_parts = [seg.strip() for seg in stripped.split(sep)]
+        if any(not seg for seg in raw_parts) or not 2 <= len(raw_parts) <= 8:
+            continue
+        linked_count = 0
+        labels: list[str] = []
+        valid = True
+        for seg in raw_parts:
+            parsed = _parse_standalone_markdown_link(seg, allow_bullet=False, allow_empty_label=False)
+            if parsed is not None:
+                label = parsed[0]
+                if not 0 < len(label) <= 40 or ". " in label:
+                    valid = False
+                    break
+                linked_count += 1
+                labels.append(label)
+            else:
+                if (
+                    not 0 < len(seg) <= 40
+                    or ". " in seg
+                    or any(ch in _BREADCRUMB_FORBIDDEN_CHARS for ch in seg)
+                    or "[" in seg
+                    or "]" in seg
+                    or "://" in seg
+                    or seg.startswith(("/", "./", "../", "~"))
+                ):
+                    valid = False
+                    break
+                labels.append(seg)
+        if not valid or (sum(len(label) for label in labels) / len(labels)) > 24:
+            continue
+        if sum(1 for label in labels if any(ch.isalpha() for ch in label)) < 2:
+            continue
+        key = " ".join(stripped.lower().split())
+        if linked_count >= 1:
+            return ("linked", key)
+        if len(raw_parts) >= 3:
+            return ("plain", key)
+    return None
+
+
 def _fence_marker(stripped: str) -> tuple[str, int] | None:
     if len(stripped) < 3:
         return None
@@ -631,12 +844,26 @@ def _fence_marker(stripped: str) -> tuple[str, int] | None:
     return char, count
 
 
+def _is_extended_or_pure_nav_link_line(stripped: str) -> bool:
+    """Return True for either short or long-URL standalone markdown navigation link lines."""
+    return _is_extended_nav_link_line(stripped) or _is_pure_nav_link_line(stripped)
+
+
 def _strip_page_chrome(
     text: str,
     *,
     strip_images: bool = False,
+    extended_doc_chrome: bool = False,
 ) -> str:
-    """Strip explicit header/footer web-page chrome in O(n) while keeping article body and code fences verbatim."""
+    """Strip explicit header/footer web-page chrome in O(n) while keeping article body and code fences verbatim.
+
+    When ``extended_doc_chrome`` is True (opt-in), also strips unambiguous extended documentation
+    chrome missed by header/footer defaults: contiguous leading nav-link sidebars beyond 30 lines,
+    duplicated nav-link clusters, duplicated header or linked breadcrumbs, inline/anchor-only
+    ``On this page`` TOC chrome, code-fence-adjacent ``Copy`` widgets, and standalone anchor-link
+    stubs. Unique body prose, lists, warnings, tables, fenced code, line endings, and trailing
+    Hermes truncation notices are preserved verbatim.
+    """
     if not text:
         return ""
     had_trailing_nl = text.endswith("\n")
@@ -644,8 +871,10 @@ def _strip_page_chrome(
     lines = body_text.split("\n")
     if not lines:
         return ""
-    fenced = [False] * len(lines)
-    first_heading_idx: int | None = None
+    line_count = len(lines)
+    fenced = [False] * line_count
+    fence_open = [False] * line_count
+    fence_close = [False] * line_count
     scan_fence: tuple[str, int] | None = None
     for idx, raw_line in enumerate(lines):
         stripped = raw_line.strip()
@@ -658,26 +887,190 @@ def _strip_page_chrome(
                 and marker[1] >= scan_fence[1]
                 and not stripped[marker[1] :].strip()
             ):
+                fence_close[idx] = True
                 scan_fence = None
             continue
         if marker is not None:
             fenced[idx] = True
+            fence_open[idx] = True
             scan_fence = marker
-            continue
-        if (
-            first_heading_idx is None
-            and stripped.startswith("#")
-            and not _is_nav_chrome_heading(stripped, include_header_controls=True)
-        ):
-            first_heading_idx = idx
 
-    # Header chrome zone: strictly before the first heading (capped at 30 lines), or when
-    # no heading exists, only the contiguous leading chrome prefix from line 0.
-    if first_heading_idx is not None:
+    in_page_toc_lines: set[int] = set()
+    breadcrumbs: dict[int, tuple[str, str]] = {}
+    plain_breadcrumb_counts: Counter[str] = Counter()
+    anchor_spam_lines: set[int] = set()
+    inline_toc_lines: set[int] = set()
+    code_copy_lines: set[int] = set()
+    nav_clusters: list[tuple[int, int, tuple[str, ...]]] = []
+    nav_cluster_at: dict[int, tuple[int, tuple[str, ...]]] = {}
+
+    if extended_doc_chrome:
+        # 1. Explicit "On this page" / "Table of contents" heading/label + contiguous #anchor links.
+        idx = 0
+        while idx < line_count:
+            if fenced[idx]:
+                idx += 1
+                continue
+            stripped = lines[idx].strip()
+            if _is_toc_label_line(stripped):
+                probe = idx + 1
+                while probe < line_count and not fenced[probe] and not lines[probe].strip():
+                    probe += 1
+                end = probe
+                while (
+                    end < line_count
+                    and not fenced[end]
+                    and _is_in_page_anchor_nav_line(lines[end].strip())
+                ):
+                    end += 1
+                if end - probe >= _IN_PAGE_TOC_MIN_LINKS:
+                    in_page_toc_lines.add(idx)
+                    in_page_toc_lines.update(range(probe, end))
+                    idx = end
+                    continue
+            idx += 1
+
+        # 2. Inline TOC bars, standalone anchor-link spam, and breadcrumb candidates.
+        for idx in range(line_count):
+            if fenced[idx] or idx in in_page_toc_lines:
+                continue
+            stripped = lines[idx].strip()
+            if not stripped:
+                continue
+            if _is_standalone_anchor_spam_line(stripped):
+                anchor_spam_lines.add(idx)
+                continue
+            if _is_inline_toc_bar(stripped):
+                inline_toc_lines.add(idx)
+                continue
+            bc = _classify_breadcrumb_line(stripped)
+            if bc is not None:
+                breadcrumbs[idx] = bc
+                if bc[0] == "plain":
+                    plain_breadcrumb_counts[bc[1]] += 1
+
+        # 3. Code-fence-adjacent Copy widgets (scanning outward from each fence boundary in O(n)).
+        repeat_copy_candidates: set[int] = set()
+
+        def _scan_copy_widgets(start: int, step: int) -> None:
+            pos = start
+            while 0 <= pos < line_count and not fenced[pos]:
+                stripped = lines[pos].strip()
+                if not stripped or pos in anchor_spam_lines:
+                    pos += step
+                    continue
+                low = " ".join(stripped.lower().split())
+                if low in _CODE_COPY_EXACT_UNAMBIGUOUS:
+                    code_copy_lines.add(pos)
+                    pos += step
+                    continue
+                if low in _CODE_COPY_REPEAT_ONLY:
+                    repeat_copy_candidates.add(pos)
+                    pos += step
+                    continue
+                break
+
+        for idx in range(line_count):
+            if fence_open[idx]:
+                _scan_copy_widgets(idx - 1, -1)
+            if fence_close[idx]:
+                _scan_copy_widgets(idx + 1, 1)
+        if len(repeat_copy_candidates) >= 2:
+            code_copy_lines.update(repeat_copy_candidates)
+
+        # 4. Maximal contiguous markdown navigation-link clusters (>= 4 links outside fences).
+        idx = 0
+        while idx < line_count:
+            if (
+                fenced[idx]
+                or idx in in_page_toc_lines
+                or idx in anchor_spam_lines
+                or idx in inline_toc_lines
+                or idx in code_copy_lines
+            ):
+                idx += 1
+                continue
+            stripped = lines[idx].strip()
+            if _is_extended_or_pure_nav_link_line(stripped) and not _is_chrome_boilerplate_line(
+                stripped, strip_images=strip_images, include_header_controls=False
+            ):
+                end = idx + 1
+                while end < line_count and not fenced[end] and end not in in_page_toc_lines and end not in anchor_spam_lines:
+                    next_stripped = lines[end].strip()
+                    if _is_extended_or_pure_nav_link_line(next_stripped) and not _is_chrome_boilerplate_line(
+                        next_stripped, strip_images=strip_images, include_header_controls=False
+                    ):
+                        end += 1
+                    else:
+                        break
+                if end - idx >= _NAV_LINK_CLUSTER_MIN:
+                    sig = tuple(" ".join(lines[k].strip().split()) for k in range(idx, end))
+                    nav_clusters.append((idx, end, sig))
+                    nav_cluster_at[idx] = (end, sig)
+                idx = end
+                continue
+            idx += 1
+
+    first_heading_idx: int | None = None
+    for idx, raw_line in enumerate(lines):
+        if fenced[idx] or idx in in_page_toc_lines:
+            continue
+        stripped = raw_line.strip()
+        if stripped.startswith("#") and not _is_nav_chrome_heading(stripped, include_header_controls=True):
+            first_heading_idx = idx
+            break
+
+    def _is_extended_header_chrome(idx: int) -> bool:
+        if idx in in_page_toc_lines or idx in inline_toc_lines or idx in anchor_spam_lines or idx in code_copy_lines:
+            return True
+        bc = breadcrumbs.get(idx)
+        if bc is not None:
+            return bc[0] == "linked" or plain_breadcrumb_counts[bc[1]] >= 2
+        return False
+
+    # Header chrome zone: strictly before the first heading (capped at 30 lines by default, or
+    # extended across an unbroken leading chrome/nav-link sidebar prefix up to _EXTENDED_HEADER_MAX_LINES
+    # when extended_doc_chrome is enabled). Under extended_doc_chrome, over-limit leading prefixes
+    # (> _EXTENDED_HEADER_MAX_LINES non-blank span on either heading or no-heading pages) and unique
+    # link lists after ordinary prose are preserved intact so no run is partially sliced.
+    prefix_end = 0
+    over_limit_prefix_end = 0
+    if extended_doc_chrome:
+        scan_limit = first_heading_idx if first_heading_idx is not None else line_count
+        i = 0
+        last_nonblank = -1
+        while i < scan_limit and not fenced[i]:
+            if i in nav_cluster_at:
+                end = nav_cluster_at[i][0]
+                if end <= scan_limit:
+                    last_nonblank = end - 1
+                    i = end
+                    continue
+                break
+            stripped = lines[i].strip()
+            if not stripped:
+                i += 1
+                continue
+            if (
+                _is_chrome_boilerplate_line(stripped, strip_images=strip_images, include_header_controls=True)
+                or _is_extended_header_chrome(i)
+            ):
+                last_nonblank = i
+                i += 1
+                continue
+            break
+        if last_nonblank >= _EXTENDED_HEADER_MAX_LINES:
+            over_limit_prefix_end = i
+            prefix_end = 0
+            header_end = 0
+        else:
+            prefix_end = i
+            header_end = max(min(first_heading_idx, 30), prefix_end) if first_heading_idx is not None else prefix_end
+    elif first_heading_idx is not None:
         header_end = min(first_heading_idx, 30)
     else:
         i = 0
-        while i < len(lines) and not fenced[i]:
+        while i < line_count and not fenced[i]:
             stripped = lines[i].strip()
             if not stripped or _is_chrome_boilerplate_line(
                 stripped, strip_images=strip_images, include_header_controls=True
@@ -685,7 +1078,7 @@ def _strip_page_chrome(
                 i += 1
             elif _is_pure_nav_link_line(stripped):
                 run = i
-                while run < len(lines) and not fenced[run] and _is_pure_nav_link_line(lines[run].strip()):
+                while run < line_count and not fenced[run] and _is_pure_nav_link_line(lines[run].strip()):
                     run += 1
                 if run - i >= _NAV_LINK_CLUSTER_MIN:
                     i = run
@@ -695,46 +1088,82 @@ def _strip_page_chrome(
                 break
         header_end = i
 
+    header_plain_breadcrumbs: set[str] = set()
+    seen_linked_breadcrumbs: set[str] = set()
+    seen_nav_clusters: set[tuple[str, ...]] = set()
+    if extended_doc_chrome:
+        for idx in range(header_end):
+            bc = breadcrumbs.get(idx)
+            if bc is not None:
+                if bc[0] == "plain" and plain_breadcrumb_counts[bc[1]] >= 2:
+                    header_plain_breadcrumbs.add(bc[1])
+                elif bc[0] == "linked":
+                    seen_linked_breadcrumbs.add(bc[1])
+        for start, end, sig in nav_clusters:
+            if start < prefix_end and end <= prefix_end:
+                seen_nav_clusters.add(sig)
+
     # Preserve a trailing Hermes web_extract truncation notice verbatim while still
     # cleaning trailing page chrome immediately above it.
-    preserved_tail_start = len(lines)
-    for idx in range(max(header_end, len(lines) - 8), len(lines)):
+    preserved_tail_start = line_count
+    for idx in range(max(header_end, over_limit_prefix_end, line_count - 8), line_count):
         if not fenced[idx] and lines[idx].strip() == _HERMES_TRUNCATED_HEADER:
             preserved_tail_start = idx
             break
 
     # Trailing footer chrome zone: only contiguous explicit footer/banner/pipe-nav lines at the
-    # very end (never strip trailing markdown link lists, which may be article references/bibliographies).
-    floor = first_heading_idx + 1 if first_heading_idx is not None else header_end
+    # very end (never strip unique trailing markdown link lists, which may be article references).
+    floor = first_heading_idx + 1 if first_heading_idx is not None else max(header_end, over_limit_prefix_end)
     j = preserved_tail_start - 1
     while j >= floor and not fenced[j]:
         stripped = lines[j].strip()
         if not stripped or _is_chrome_boilerplate_line(stripped, strip_images=strip_images):
+            j -= 1
+        elif extended_doc_chrome and (
+            j in in_page_toc_lines
+            or j in inline_toc_lines
+            or j in anchor_spam_lines
+            or j in code_copy_lines
+            or (
+                j in breadcrumbs
+                and (breadcrumbs[j][0] == "linked" or breadcrumbs[j][1] in header_plain_breadcrumbs)
+            )
+        ):
             j -= 1
         else:
             break
     footer_start = j + 1
 
     out: list[str] = []
-    nav_buffer: list[str] = []
+    nav_buffer: list[tuple[int, str]] = []
     blank_run = 0
+    last_kept_idx = -1
 
     def _flush_nav() -> None:
-        nonlocal blank_run
+        nonlocal blank_run, last_kept_idx
         if not nav_buffer:
             return
         if len(nav_buffer) < _NAV_LINK_CLUSTER_MIN:
-            out.extend(nav_buffer)
+            for item_idx, item_line in nav_buffer:
+                out.append(item_line)
+                last_kept_idx = item_idx
             blank_run = 0
         nav_buffer.clear()
 
     # 1. Clean leading header chrome zone (explicit chrome patterns only; no arbitrary prose dedup).
-    for idx in range(header_end):
+    idx = 0
+    while idx < header_end:
         raw_line = lines[idx]
         if fenced[idx]:
             _flush_nav()
             blank_run = 0
             out.append(raw_line)
+            last_kept_idx = idx
+            idx += 1
+            continue
+        if extended_doc_chrome and idx < prefix_end and idx in nav_cluster_at and nav_cluster_at[idx][0] <= prefix_end:
+            _flush_nav()
+            idx = nav_cluster_at[idx][0]
             continue
         stripped = raw_line.strip()
         if not stripped:
@@ -742,38 +1171,104 @@ def _strip_page_chrome(
             blank_run += 1
             if blank_run <= 1 and out:
                 out.append(raw_line)
+            idx += 1
             continue
         if _is_chrome_boilerplate_line(
             stripped, strip_images=strip_images, include_header_controls=True
         ):
             _flush_nav()
+            idx += 1
             continue
-        if _is_pure_nav_link_line(stripped):
-            nav_buffer.append(raw_line)
+        if extended_doc_chrome and _is_extended_header_chrome(idx):
+            _flush_nav()
+            idx += 1
             continue
+        if not extended_doc_chrome and _is_pure_nav_link_line(stripped):
+            nav_buffer.append((idx, raw_line))
+            idx += 1
+            continue
+        if extended_doc_chrome and idx >= prefix_end and idx in nav_cluster_at:
+            seen_nav_clusters.add(nav_cluster_at[idx][1])
         _flush_nav()
         blank_run = 0
         out.append(raw_line)
+        last_kept_idx = idx
+        idx += 1
     _flush_nav()
 
-    # 2. Preserve article body verbatim (only drop unambiguous SPA reload-widget stubs
-    # and collapse multi-blank runs outside code fences).
-    for idx in range(header_end, footer_start):
+    # 2. Preserve article body verbatim (only drop unambiguous SPA reload-widget stubs,
+    # opt-in extended doc chrome, and collapse multi-blank runs outside code fences).
+    idx = header_end
+    while idx < footer_start:
         raw_line = lines[idx]
+        if extended_doc_chrome and idx < over_limit_prefix_end:
+            if idx in nav_cluster_at and nav_cluster_at[idx][0] <= over_limit_prefix_end:
+                end, sig = nav_cluster_at[idx]
+                seen_nav_clusters.add(sig)
+                out.extend(lines[idx:end])
+                blank_run = 0
+                last_kept_idx = end - 1
+                idx = end
+                continue
+            out.append(raw_line)
+            if raw_line.strip():
+                blank_run = 0
+                last_kept_idx = idx
+            else:
+                blank_run += 1
+            idx += 1
+            continue
         if fenced[idx]:
             blank_run = 0
             out.append(raw_line)
+            last_kept_idx = idx
+            idx += 1
             continue
         stripped = raw_line.strip()
         if not stripped:
             blank_run += 1
             if blank_run <= 1 and out:
                 out.append(raw_line)
+            idx += 1
             continue
         if _is_inline_spa_error_widget(stripped):
+            idx += 1
             continue
+        if extended_doc_chrome:
+            if (
+                idx in in_page_toc_lines
+                or idx in inline_toc_lines
+                or idx in anchor_spam_lines
+                or idx in code_copy_lines
+            ):
+                idx += 1
+                continue
+            bc = breadcrumbs.get(idx)
+            if bc is not None:
+                kind, key = bc
+                if kind == "plain" and key in header_plain_breadcrumbs:
+                    idx += 1
+                    continue
+                if kind == "linked":
+                    if key in seen_linked_breadcrumbs:
+                        idx += 1
+                        continue
+                    seen_linked_breadcrumbs.add(key)
+            if idx in nav_cluster_at and nav_cluster_at[idx][0] <= footer_start:
+                end, sig = nav_cluster_at[idx]
+                if sig in seen_nav_clusters:
+                    idx = end
+                    continue
+                seen_nav_clusters.add(sig)
+                out.extend(lines[idx:end])
+                blank_run = 0
+                last_kept_idx = end - 1
+                idx = end
+                continue
         blank_run = 0
         out.append(raw_line)
+        last_kept_idx = idx
+        idx += 1
 
     # 3. Trailing footer chrome zone [footer_start, preserved_tail_start) is omitted;
     # re-attach any trailing Hermes truncation notice verbatim.
@@ -781,8 +1276,8 @@ def _strip_page_chrome(
         out.pop()
     if not out:
         return ""
-    if preserved_tail_start < len(lines):
-        if footer_start < preserved_tail_start:
+    if preserved_tail_start < line_count:
+        if footer_start < preserved_tail_start or (extended_doc_chrome and last_kept_idx < preserved_tail_start - 1):
             sep_line = lines[preserved_tail_start - 1]
             local_blank = "\r" if out[-1].endswith("\r") else ""
             out.append(sep_line if not sep_line.strip() else local_blank)
@@ -799,6 +1294,8 @@ def _project_records(
     records: list[dict[str, Any]],
     version: str,
     omitted: list[str],
+    *,
+    extended_doc_chrome: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Apply full-group drops and optional ranked tail-snippet or web-extract chrome compaction."""
     compact_tail = (
@@ -827,7 +1324,11 @@ def _project_records(
             for key in chrome_fields:
                 val = item.get(key)
                 if isinstance(val, str) and key not in MANDATORY_KEYS:
-                    cleaned_map[key] = _strip_page_chrome(val, strip_images=strip_images)
+                    cleaned_map[key] = _strip_page_chrome(
+                        val,
+                        strip_images=strip_images,
+                        extended_doc_chrome=extended_doc_chrome,
+                    )
             has_any_text_after = any(cleaned.strip() for cleaned in cleaned_map.values()) or any(
                 isinstance(item.get(raw_key), str) and item[raw_key].strip()
                 for raw_key in _EXTRACT_RAW_KEYS
@@ -875,6 +1376,7 @@ class PredictiveProjector:
         client_factory: Callable[[], Any],
         *,
         enabled: Callable[[], bool] = lambda: True,
+        extended_doc_chrome: Callable[[], bool] | bool = False,
         service: AsyncDecisionService | None = None,
         omit_threshold: float = 0.85,
         min_bytes: int = 4096,
@@ -883,6 +1385,11 @@ class PredictiveProjector:
     ) -> None:
         self.client_factory = client_factory
         self.enabled = enabled
+        self._extended_doc_chrome: Callable[[], bool] = (
+            extended_doc_chrome
+            if callable(extended_doc_chrome)
+            else (lambda flag=bool(extended_doc_chrome): flag)
+        )
         self.service = service or AsyncDecisionService()
         self.omit_threshold = omit_threshold
         self.min_bytes = min_bytes
@@ -934,6 +1441,7 @@ class PredictiveProjector:
             counts = dict(self._counts)
         return {
             "enabled": bool(self.enabled()),
+            "extended_doc_chrome": bool(self._extended_doc_chrome()),
             "hooks": ["pre_llm_call", "on_tool_start", "transform_tool_result"],
             "schemas": sorted(SCHEMAS),
             "omit_threshold": self.omit_threshold,
@@ -1361,7 +1869,12 @@ class PredictiveProjector:
         container, records = match
         if "tail_snippets" in omitted and "snippets_and_content" in omitted:
             omitted = [gid for gid in omitted if gid != "tail_snippets"]
-        projected_records, omitted = _project_records(records, version, omitted)
+        projected_records, omitted = _project_records(
+            records,
+            version,
+            omitted,
+            extended_doc_chrome=bool(self._extended_doc_chrome()),
+        )
         if not omitted:
             self._count("policy_retain")
             self._record_event(
