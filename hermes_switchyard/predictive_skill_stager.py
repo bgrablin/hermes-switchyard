@@ -294,6 +294,8 @@ class PredictiveSkillStager:
         self._stages: OrderedDict[str, dict[str, Any]] = OrderedDict()
         # session -> (turn_id, egress_allowed, seq, egress_authority, host allowed_payload)
         self._turns: OrderedDict[str, tuple[str | None, bool, int, str | None, str | None]] = OrderedDict()
+        # A job can outlive its session's bounded entry. Never reuse a turn sequence.
+        self._next_turn_seq = 0
         self._turn_seq: OrderedDict[str, int] = OrderedDict()
         self._catalogs: OrderedDict[str, tuple[tuple[str, str], ...]] = OrderedDict()
         self._last_resolutions: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -345,13 +347,14 @@ class PredictiveSkillStager:
             return dict(entry) if entry is not None else None
 
     def clear_turn(self, session_id: Any, *, drop_stage: bool = False) -> None:
-        """Clear any single-use post_llm_call permit when a turn exits early (platform/override/light)."""
+        """Drop the post-turn permit and, when requested, retire existing and pending stages."""
         session = self._session(session_id)
         if session is None:
             return
         with self._lock:
             self._turns.pop(session, None)
             if drop_stage:
+                self._turn_seq.pop(session, None)
                 self._stages.pop(session, None)
 
     def _count(self, name: str) -> None:
@@ -429,7 +432,10 @@ class PredictiveSkillStager:
     ) -> None:
         try:
             session = self._session(session_id)
-            if session is None or not self._is_enabled():
+            if session is None:
+                return None
+            if not self._is_enabled():
+                self.clear_turn(session, drop_stage=True)
                 return None
             with self._lock:
                 # Strictly single-use permit so omitted turn_id=None cannot stay sticky across turns.
@@ -530,7 +536,7 @@ class PredictiveSkillStager:
             "workspace_signals": signals[:MAX_SIGNALS],
             "skills": skill_rows,
         }
-        answers = self._decide(state, questions)
+        answers = self._decide(state, questions, stage_turn=(session, source_seq))
         if answers is None:
             return
         choice = answers.get("next_skill")
@@ -573,7 +579,13 @@ class PredictiveSkillStager:
             while len(self._stages) > MAX_SESSIONS:
                 self._stages.popitem(last=False)
 
-    def _decide(self, state: dict[str, Any], questions: dict[str, Any]) -> Mapping[str, Any] | None:
+    def _decide(
+        self,
+        state: dict[str, Any],
+        questions: dict[str, Any],
+        *,
+        stage_turn: tuple[str, int] | None = None,
+    ) -> Mapping[str, Any] | None:
         """One bounded Jev call; consent is re-read before and after the client exists."""
         if not self._is_enabled():
             return None
@@ -582,6 +594,11 @@ class PredictiveSkillStager:
                 if not self._is_enabled():
                     return None
                 with request_budget_scope(client, max_requests=1, deadline_seconds=DEADLINE_SECONDS):
+                    if stage_turn is not None:
+                        session, source_seq = stage_turn
+                        with self._lock:
+                            if self._turn_seq.get(session) != source_seq:
+                                return None
                     response = client.decide(state, questions, public_or_sanitized_data_ack=True)
             answers = response.get("answers") if isinstance(response, Mapping) else None
             if not isinstance(answers, Mapping):
@@ -719,31 +736,30 @@ class PredictiveSkillStager:
         """
         fallback: tuple[str, str | None, tuple[Any, ...] | None] = ("fallback", None, None)
         session = self._session(session_id)
-        if not self._is_enabled():
-            self._record_resolution(session, "fallback", "disabled", 0, turn_id=turn_id)
+        enabled = self._is_enabled()
+        if not enabled or egress_allowed is not True:
+            self.clear_turn(session, drop_stage=True)
+            self._record_resolution(session, "fallback", "egress_denied" if enabled else "disabled", 0, turn_id=turn_id)
             return fallback
-        seq = 0
+        previous_seq = None
         if session is not None:
             with self._lock:
-                seq = self._turn_seq.pop(session, 0) + 1
+                previous_seq = self._turn_seq.pop(session, None)
+                self._next_turn_seq += 1
+                seq = self._next_turn_seq
                 self._turn_seq[session] = seq
                 while len(self._turn_seq) > MAX_SESSIONS:
                     self._turn_seq.popitem(last=False)
                 self._turns.pop(session, None)
                 self._turns[session] = (
                     turn_id if isinstance(turn_id, str) else None,
-                    egress_allowed is True,
+                    True,
                     seq,
                     egress_authority if isinstance(egress_authority, str) else None,
                     allowed_payload if isinstance(allowed_payload, str) else None,
                 )
                 while len(self._turns) > MAX_SESSIONS:
                     self._turns.popitem(last=False)
-                if egress_allowed is not True:
-                    self._stages.pop(session, None)
-        if egress_allowed is not True:
-            self._record_resolution(session, "fallback", "egress_denied", 0, turn_id=turn_id)
-            return fallback
         pool = routing_candidate_pool(user_message, candidates)
         by_name = {item["name"]: item for item in pool if isinstance(item, Mapping) and isinstance(item.get("name"), str)}
         # Re-scan with the live redactor every turn (never memoize across redactor revocations),
@@ -764,7 +780,7 @@ class PredictiveSkillStager:
         if entry is None:
             self._record_resolution(session, "fallback", "no_stage", 0, turn_id=turn_id)
             return fallback
-        if entry.get("source_seq") != seq - 1 or self.clock() - entry["ts"] > STAGE_TTL_SECONDS:
+        if entry.get("source_seq") != previous_seq or self.clock() - entry["ts"] > STAGE_TTL_SECONDS:
             self._record_resolution(session, "fallback", "stale_stage", 0, turn_id=turn_id)
             return fallback
         text = _coerce_bounded_text(user_message, MAX_SCANNED_CHARS)

@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- Discard a session's staged skill recommendation and pending staging work when routing is disabled or denied, so an old prediction cannot return after routing resumes.
 - After `/switchyard effort auto`, the status and summary show a pending cap until the next request sets it.
 - `jev_model_route_approved` now honors the same optional `deadline_seconds` as `jev_model_route`. The default stays at 60 seconds.
 - **Driver-neutral desktop computer use (#218).** `jev_computer_use` on desktop apps now follows the Hermes-configured computer-use driver instead of assuming Cua Driver. A driver `unsupported_action` refusal or a first capture with no supported controls ends the run with `unsupported_capability` and a closed reason code (no retry, no provider request for the empty capture), receipts report a bounded `backend` name, tool copy is backend-neutral, and `plugin.yaml` declares `kind: standalone`. There is no click-then-type fallback for a refused `set_value` and no `set_value` fallback for a refused `type`: neither is equivalent or covered by the same approval, so the run stops after the one refused call (offline synthetic and fake-driver tests).
