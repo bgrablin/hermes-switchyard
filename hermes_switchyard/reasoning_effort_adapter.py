@@ -1236,7 +1236,7 @@ def _session_env(name: str) -> str:
 
         get_session_env = require_host_attr("gateway.session_context", "get_session_env")
         return str(get_session_env(name, "") or "")
-    except Exception:  # noqa: BLE001 -- older hosts or no gateway package
+    except Exception:  # older hosts or no gateway package
         return str(os.environ.get(name, "") or "")
 
 
@@ -1470,7 +1470,7 @@ def choose_reasoning_effort(
             "stuck_signal": stuck,
             "jev_latency_ms": latency,
         }
-    except Exception as exc:  # noqa: BLE001 -- fail closed to the requested level
+    except Exception as exc:  # fail closed to the requested level
         # A deadline, a late result, or a socket timeout keeps the cap with its own reason.
         timed_out = isinstance(exc, TimeoutError) and not isinstance(exc, HostCancelled)
         return {
@@ -1602,7 +1602,7 @@ def _close_quietly(clients: Sequence[Any]) -> None:
         if callable(close):
             try:
                 close()
-            except Exception:  # noqa: BLE001 -- closing an idle client never breaks a request
+            except Exception:  # closing an idle client never breaks a request
                 pass
 
 
@@ -1931,7 +1931,7 @@ class ReasoningEffortController:
         try:
             identity = self.client_identity() if self.client_identity is not None else None
             endpoint = identity.get("endpoint") if isinstance(identity, Mapping) else None
-        except Exception:  # noqa: BLE001 -- an unknown route keeps the shorter default
+        except Exception:  # an unknown route keeps the shorter default
             endpoint = None
         return route_deadline_seconds(endpoint)
 
@@ -2030,7 +2030,7 @@ class ReasoningEffortController:
                 self.capture_user_message(
                     user_message, session_id=session_id, task_id=task_id, turn_id=turn_id
                 )
-            except Exception:  # noqa: BLE001 -- capture never breaks a turn
+            except Exception:  # capture never breaks a turn
                 pass
             return None
 
@@ -2079,11 +2079,11 @@ class ReasoningEffortController:
         ) -> None:
             try:
                 self.discard_user_message(session_id=session_id, task_id=task_id, turn_id=turn_id)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
             try:
                 self.flush_turn_records(session_id=session_id, turn_id=turn_id)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
             return None
 
@@ -2262,7 +2262,7 @@ class ReasoningEffortController:
         if writer is not None:
             try:
                 writer(dict(payload))
-            except Exception:  # noqa: BLE001 -- decision records never break a request
+            except Exception:  # decision records never break a request
                 pass
 
     # -- session summary counters ----------------------------------------------
@@ -2428,7 +2428,7 @@ class ReasoningEffortController:
                 if self.receipt_mode == "off" or line is None or not isinstance(response_text, str):
                     return None
                 return response_text.rstrip() + "\n\n" + line
-            except Exception:  # noqa: BLE001 -- a display line never breaks a turn
+            except Exception:  # a display line never breaks a turn
                 return None
 
         return on_transform_llm_output
@@ -2585,7 +2585,7 @@ class ReasoningEffortController:
         def on_post_api_request(api_request_id: Any = None, usage: Any = None, **_kwargs: Any) -> None:
             try:
                 self.record_request_usage(api_request_id, usage)
-            except Exception:  # noqa: BLE001 -- usage accounting never breaks a request
+            except Exception:  # usage accounting never breaks a request
                 pass
             return None
 
@@ -2723,7 +2723,7 @@ class ReasoningEffortController:
                 from .wow import handle_slash
 
                 return handle_slash(str(raw_args), effort_adapter="enabled" if self.enabled else "disabled")
-            except Exception:  # noqa: BLE001 -- a diagnostic command must not crash Hermes
+            except Exception:  # a diagnostic command must not crash Hermes
                 return "Switchyard wow: report unavailable."
         auto_limit = (
             "may go one level higher after a failed tool call"
@@ -2813,7 +2813,7 @@ class ReasoningEffortController:
                     )
                 return "Adaptive reasoning effort: pinned. Your /reasoning level is sent unchanged." + note
             return usage
-        except Exception as exc:  # noqa: BLE001 -- a command must not crash the host
+        except Exception as exc:  # a command must not crash the host
             return f"Switchyard effort command failed: {type(exc).__name__}"
 
     @staticmethod
@@ -2952,7 +2952,7 @@ class ReasoningEffortController:
         raw_request = request if isinstance(request, Mapping) else {}
         try:
             cleaned = strip_receipt_lines(raw_request)
-        except Exception:  # noqa: BLE001 -- a display guard never breaks a request
+        except Exception:  # a display guard never breaks a request
             cleaned = raw_request
         result = self._effort_for_request(cleaned, **context)
         if cleaned is raw_request or result is not None:
@@ -3530,12 +3530,12 @@ class ReasoningEffortController:
             digest = hashlib.sha256(
                 json.dumps(identity, sort_keys=True, separators=(",", ":"), default=repr).encode("utf-8")
             ).hexdigest()
-        except Exception:  # noqa: BLE001 -- an unknown route never reuses a client
+        except Exception:  # an unknown route never reuses a client
             self._client_pool.close()
             return {"reason_code": "kept_requested_on_jev_failure", "error_type": "client_identity_unavailable", "jev_called": False}
         try:
             client, generation = self._client_pool.checkout(factory, digest)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return {"reason_code": "kept_requested_on_jev_failure", "error_type": type(exc).__name__, "jev_called": False}
         if client is None:
             return {"reason_code": "kept_requested_on_jev_failure", "error_type": "client_unavailable", "jev_called": False}
@@ -3575,7 +3575,7 @@ class ReasoningEffortController:
         def work() -> None:
             try:
                 box["choice"] = self._pooled_decision(factory, deadline_at, kwargs)
-            except BaseException as exc:  # noqa: BLE001 -- a worker thread never raises
+            except BaseException as exc:  # a worker thread never raises
                 box["choice"] = {"reason_code": "kept_requested_on_jev_failure", "error_type": type(exc).__name__, "jev_called": True}
             finally:
                 self._decision_slots.release()
@@ -4052,7 +4052,7 @@ def append_effort_record(
             after = path.lstat()
             _LAST_EFFORT_LINE_COUNT = (key, after.st_dev, after.st_ino, after.st_size, len(kept))
             return True
-    except Exception:  # noqa: BLE001 -- diagnostic only
+    except Exception:  # diagnostic only
         return False
 
 
@@ -4218,7 +4218,7 @@ def _register_slash_commands(
         try:
             register_command(name, handler, description=description, args_hint=args_hint)
             registered = True
-        except Exception:  # noqa: BLE001 -- optional slash registration; collision on one keeps the other
+        except Exception:  # optional slash registration; collision on one keeps the other
             pass
     return registered
 
@@ -4232,7 +4232,7 @@ def _register_report_only_command(ctx: Any, reason: str) -> bool:
                 from .wow import handle_slash
 
                 return handle_slash(str(raw_args), effort_adapter=reason)
-            except Exception:  # noqa: BLE001 -- a report must not crash Hermes
+            except Exception:  # a report must not crash Hermes
                 return "Switchyard wow: report unavailable."
         if reason == "disabled":
             from . import host_compat
@@ -4376,14 +4376,14 @@ def register_reasoning_effort_adapter(
         try:
             register_hook("post_tool_call", controller.build_post_tool_call_hook())
             post_tool_registered = True
-        except Exception:  # noqa: BLE001 -- post_tool_call is optional context
+        except Exception:  # post_tool_call is optional context
             post_tool_registered = False
         try:
             # Captures the clean current user message; without it Jev is not called.
             register_hook("pre_llm_call", controller.build_pre_llm_call_hook())
             register_hook("post_llm_call", controller.build_post_llm_call_hook())
             pre_llm_registered = True
-        except Exception:  # noqa: BLE001 -- without capture the user's level is kept
+        except Exception:  # without capture the user's level is kept
             pre_llm_registered = False
         try:
             # Reads only the usage token counts, for the measured saved-token estimate.
@@ -4398,7 +4398,7 @@ def register_reasoning_effort_adapter(
                     live.flush_pending_records()
 
             atexit.register(_flush_on_exit)
-        except Exception:  # noqa: BLE001 -- without usage the saved figure is omitted
+        except Exception:  # without usage the saved figure is omitted
             usage_registered = False
 
     # Close the pooled Jev clients when Hermes unloads the plugin; otherwise idle expiry applies.
@@ -4408,7 +4408,7 @@ def register_reasoning_effort_adapter(
         try:
             on_unload(controller.close)
             pool_close_registered = True
-        except Exception:  # noqa: BLE001 -- the unload hook is optional
+        except Exception:  # the unload hook is optional
             pool_close_registered = False
 
     command_registered = _register_slash_commands(

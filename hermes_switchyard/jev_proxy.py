@@ -178,7 +178,7 @@ def proxy_from_scope(host: str, port: int) -> ProxySettings | None:
     try:
         raw = read_scope(PROXY_SETTING_NAME)
         bypass = read_scope(NO_PROXY_SETTING_NAME)
-    except Exception:  # noqa: BLE001 -- an unreadable scope must not become a direct call
+    except Exception:  # an unreadable scope must not become a direct call
         raise ProxyConfigError() from None
     if raw is None or (type(raw) is str and not raw.strip()):
         return None
@@ -374,7 +374,7 @@ def open_tunnel(settings: ProxySettings, host: str, port: int, context: Any, tim
         for opened in (sock, raw):
             try:
                 opened.close()
-            except Exception:  # noqa: BLE001 -- closing a failed setup never masks its error
+            except Exception:  # closing a failed setup never masks its error
                 pass
         raise
 

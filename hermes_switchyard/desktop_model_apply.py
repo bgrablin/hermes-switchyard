@@ -178,7 +178,7 @@ class ApprovedModelDesktopOfferManager:
         if callable(raw):
             try:
                 raw = raw()
-            except Exception:  # noqa: BLE001 -- degrade to default profile name
+            except Exception:  # degrade to default profile name
                 raw = "default"
         return normalize_profile_name(raw)
 
@@ -189,27 +189,27 @@ class ApprovedModelDesktopOfferManager:
             try:
                 if delegated():
                     return False
-            except Exception:  # noqa: BLE001 -- fail closed
+            except Exception:  # fail closed
                 return False
         fork_origin = getattr(self._ctx, "fork_origin", None)
         if callable(fork_origin):
             try:
                 if fork_origin():
                     return False
-            except Exception:  # noqa: BLE001 -- fail closed
+            except Exception:  # fail closed
                 return False
         cron_exec = getattr(self._ctx, "current_cron_execution", None)
         if callable(cron_exec):
             try:
                 if cron_exec() is not None:
                     return False
-            except Exception:  # noqa: BLE001 -- fail closed
+            except Exception:  # fail closed
                 return False
         turn_client = getattr(self._ctx, "turn_client", None)
         if callable(turn_client):
             try:
                 client = turn_client()
-            except Exception:  # noqa: BLE001 -- fall through to session_surface
+            except Exception:  # fall through to session_surface
                 client = None
             if isinstance(client, Mapping):
                 kind = client.get("kind")
@@ -219,7 +219,7 @@ class ApprovedModelDesktopOfferManager:
         if callable(surface):
             try:
                 bound = surface()
-            except Exception:  # noqa: BLE001 -- fail closed
+            except Exception:  # fail closed
                 return False
             if isinstance(bound, str) and bound.strip():
                 return bound.strip().lower() in _DESKTOP_SURFACES
@@ -299,7 +299,7 @@ class ApprovedModelDesktopOfferManager:
             return False
         try:
             return bool(emit(session_id, DESKTOP_MODEL_ROUTE_EVENT, payload))
-        except Exception:  # noqa: BLE001 -- best-effort out-of-band delivery
+        except Exception:  # best-effort out-of-band delivery
             return False
 
     def publish_recommendation(
@@ -318,7 +318,7 @@ class ApprovedModelDesktopOfferManager:
             return self._publish_recommendation_inner(
                 result, session_id=session_id, conversation_id=conversation_id
             )
-        except Exception:  # noqa: BLE001 -- must never affect jev_model_route_approved
+        except Exception:  # must never affect jev_model_route_approved
             return False
 
     def _publish_recommendation_inner(
@@ -604,7 +604,7 @@ def register_desktop_model_route_apply(
     try:
         register_rpc(RPC_AUTHORIZE_APPLY, manager.authorize_apply)
         register_rpc(RPC_DISMISS, manager.dismiss)
-    except Exception:  # noqa: BLE001 -- fail closed on incompatible host RPC seam
+    except Exception:  # fail closed on incompatible host RPC seam
         manager.close()
         return None, {
             "enabled": True,

@@ -626,7 +626,7 @@ class CopilotReviewRegressionTests(TriageCase):
 
         try:
             report = verify_artifact(self.out, records)
-        except Exception as exc:  # noqa: BLE001 -- the contract is fail-closed, not a raised TypeError
+        except Exception as exc:  # the contract is fail-closed, not a raised TypeError
             self.fail(f"verify_artifact raised {type(exc).__name__}")
         self.assertFalse(report["verified"])
         self.assertTrue(report["errors"])

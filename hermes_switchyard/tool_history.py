@@ -400,7 +400,7 @@ def append_tool_record(
                     key, after.st_dev, after.st_ino, after.st_size, len(trimmed),
                 )
             return ok
-    except Exception:  # noqa: BLE001 -- telemetry must never break an explicit tool call
+    except Exception:  # telemetry must never break an explicit tool call
         return False
 
 

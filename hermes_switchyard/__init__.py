@@ -139,7 +139,7 @@ def _active_host_context_engine() -> str | None:
                 config = loaded
             else:
                 return None
-    except Exception:  # noqa: BLE001 -- unreadable or non-Hermes host
+    except Exception:  # unreadable or non-Hermes host
         return None
     context_cfg = config.get("context")
     if isinstance(context_cfg, dict):
@@ -276,16 +276,16 @@ def _load_hermes_seams() -> SimpleNamespace:
     )
     try:
         seams.registry = require_host_attr("tools.registry", "registry")
-    except Exception:  # noqa: BLE001 -- absent or incompatible Hermes runtime
+    except Exception:  # absent or incompatible Hermes runtime
         pass
     try:
         seams.get_tool_definitions = require_host_attr("model_tools", "get_tool_definitions")
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     try:
         seams.resolve_toolset = require_host_attr("toolsets", "resolve_toolset")
         seams.validate_toolset = require_host_attr("toolsets", "validate_toolset")
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
 
     def default_selection():
@@ -294,7 +294,7 @@ def _load_hermes_seams() -> SimpleNamespace:
         try:
             coding_selection = require_host_attr("agent.coding_context", "coding_selection")
             posture = coding_selection(platform="cli", config=config)
-        except Exception:  # noqa: BLE001 -- the coding posture is optional in Hermes
+        except Exception:  # the coding posture is optional in Hermes
             posture = None
         if posture:
             return "coding_posture", [str(name) for name in posture]
@@ -386,7 +386,7 @@ def _selection_reaches(seams: SimpleNamespace, enabled_toolsets: list[str], tool
         try:
             if tool_name in seams.resolve_toolset(toolset):
                 return True
-        except Exception:  # noqa: BLE001 -- a name Hermes cannot resolve reaches nothing
+        except Exception:  # a name Hermes cannot resolve reaches nothing
             continue
     return False
 
@@ -424,7 +424,7 @@ def _exposure_failure_reason(
     if check is not None:
         try:
             available = bool(check())
-        except Exception:  # noqa: BLE001 -- Hermes hides a tool whose check raises
+        except Exception:  # Hermes hides a tool whose check raises
             available = False
         if not available:
             return "availability_check_failed"
@@ -540,7 +540,7 @@ def _coding_focus_override(config: dict[str, Any]) -> dict[str, Any]:
     try:
         coding_selection = require_host_attr("agent.coding_context", "coding_selection")
         posture = coding_selection(platform="cli", config=config)
-    except Exception:  # noqa: BLE001 -- coding posture is optional in Hermes
+    except Exception:  # coding posture is optional in Hermes
         posture = None
     if not posture:
         return {
@@ -599,7 +599,7 @@ def _disabled_toolset_names(config: dict[str, Any]) -> list[str] | None:
         return None
     try:
         return [str(item).strip() for item in parse_config_string_list(raw) if str(item).strip()]
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -612,7 +612,7 @@ def _required_toolset_suppression(
         return None
     try:
         resolve_toolset = require_host_attr("toolsets", "resolve_toolset")
-    except Exception:  # noqa: BLE001 -- unavailable in some Hermes builds
+    except Exception:  # unavailable in some Hermes builds
         resolve_toolset = None
 
     required_tools: dict[str, set[str]] = {}
@@ -621,7 +621,7 @@ def _required_toolset_suppression(
         if resolve_toolset is not None:
             try:
                 names.update(str(name) for name in resolve_toolset(toolset))
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         required_tools[toolset] = names
 
@@ -643,7 +643,7 @@ def _required_toolset_suppression(
         if not hits and resolve_toolset is not None:
             try:
                 resolved = {str(value) for value in resolve_toolset(name)}
-            except Exception:  # noqa: BLE001
+            except Exception:
                 resolved = set()
             for toolset in toolsets:
                 required = required_tools.get(toolset, set())
@@ -715,11 +715,11 @@ def ensure_platform_toolsets(
     try:
         load_config = require_host_attr("hermes_cli.config", "load_config")
         save_config = require_host_attr("hermes_cli.config", "save_config")
-    except Exception as exc:  # noqa: BLE001 -- config may be unavailable offline
+    except Exception as exc:  # config may be unavailable offline
         return _ensure_failure('config_unavailable', detail=type(exc).__name__, platforms=platforms, toolsets=toolsets)
     try:
         config = load_config()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return _ensure_failure('config_unreadable', detail=type(exc).__name__, platforms=platforms, toolsets=toolsets)
     if not isinstance(config, dict):
         return _ensure_failure('config_invalid', detail='config_not_object', platforms=platforms, toolsets=toolsets)
@@ -812,7 +812,7 @@ def ensure_platform_toolsets(
     if changed:
         try:
             save_config(config)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return _ensure_failure(
                 'config_unwritable',
                 detail=type(exc).__name__,
@@ -827,7 +827,7 @@ def ensure_platform_toolsets(
             )
         try:
             reloaded = load_config()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return _ensure_failure(
                 'config_not_persisted',
                 detail=type(exc).__name__,
@@ -915,7 +915,7 @@ def ensure_platform_toolsets(
     else:
         try:
             reloaded = load_config()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return _ensure_failure(
                 'config_unreadable',
                 detail=type(exc).__name__,
@@ -1042,11 +1042,11 @@ def configure_cache_locked_compaction(
     try:
         load_config = require_host_attr("hermes_cli.config", "load_config")
         save_config = require_host_attr("hermes_cli.config", "save_config")
-    except Exception as exc:  # noqa: BLE001 -- offline or non-Hermes host
+    except Exception as exc:  # offline or non-Hermes host
         return _fail("config_unavailable", detail=type(exc).__name__)
     try:
         config = load_config()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return _fail("config_unreadable", detail=type(exc).__name__)
     if not isinstance(config, dict):
         return _fail("config_invalid", detail="config_not_object")
@@ -1102,11 +1102,11 @@ def configure_cache_locked_compaction(
     config["context"]["engine"] = target
     try:
         save_config(config)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return _fail("config_unwritable", detail=type(exc).__name__, engine=previous, previous=previous)
     try:
         reloaded = load_config()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return _fail("config_not_persisted", detail=type(exc).__name__, engine=None, previous=previous, changed=None)
     if not isinstance(reloaded, dict):
         return _fail("config_not_persisted", detail="reloaded_config_not_object", engine=None, previous=previous, changed=None)
@@ -1148,7 +1148,7 @@ def _tool_exposure_report(requested_toolsets: Any = None, *, seams: SimpleNamesp
         return report
     try:
         entries = {name: seams.registry.get_entry(name) for name in TOOL_TOOLSETS}
-    except Exception:  # noqa: BLE001 -- a registry API this plugin does not understand
+    except Exception:  # a registry API this plugin does not understand
         return _unavailable_exposure("hermes_registry_unreadable")
     report["evidence"] = "registry_only"
     report["unavailable_reason"] = None
@@ -1157,7 +1157,7 @@ def _tool_exposure_report(requested_toolsets: Any = None, *, seams: SimpleNamesp
     catalog = None
     try:
         selection = _resolve_selection(seams, requested_toolsets)
-    except Exception:  # noqa: BLE001 -- the default selection could not be resolved
+    except Exception:  # the default selection could not be resolved
         report["unavailable_reason"] = "selection_unresolved"
     if selection is not None:
         report["selection"] = selection
@@ -1166,7 +1166,7 @@ def _tool_exposure_report(requested_toolsets: Any = None, *, seams: SimpleNamesp
         else:
             try:
                 catalog = _catalog_names(seams, selection["enabled_toolsets"], selection["disabled_toolsets"])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 report["unavailable_reason"] = "catalog_query_failed"
     if catalog is not None:
         report["evidence"] = "hermes_tool_definitions"
@@ -1203,7 +1203,7 @@ def _computer_use_opted_out() -> bool:
         return False
     try:
         return reader() is not True
-    except Exception:  # noqa: BLE001 -- an unreadable setting is reported as a normal exposure failure
+    except Exception:  # an unreadable setting is reported as a normal exposure failure
         return False
 
 
@@ -1214,7 +1214,7 @@ def _effective_provider() -> str | None:
         return None
     try:
         provider = resolver()
-    except Exception:  # noqa: BLE001 -- an invalid route is reported through the tools' own checks
+    except Exception:  # an invalid route is reported through the tools' own checks
         return None
     return provider if provider in PROVIDERS else None
 
@@ -1226,7 +1226,7 @@ def _configured_browser_executable() -> Any:
         return None
     try:
         return reader()
-    except Exception:  # noqa: BLE001 -- an unreadable setting falls back to discovery
+    except Exception:  # an unreadable setting falls back to discovery
         return None
 
 
@@ -1345,7 +1345,7 @@ def _cli_handler(args):
 
         try:
             report = discover_report(include_style=getattr(args, "style", False))
-        except Exception as exc:  # noqa: BLE001 -- registry/provider text must not reach output
+        except Exception as exc:  # registry/provider text must not reach output
             reason = "catalog_unavailable"
             if isinstance(exc, CatalogError) and str(exc) in {
                 "invalid_catalog", "catalog_too_large", "catalog_too_confusable",
@@ -1372,7 +1372,7 @@ def _cli_handler(args):
                 credential_presence[provider] = False
         try:
             exposure = _tool_exposure_report(getattr(args, "toolsets", None))
-        except Exception:  # noqa: BLE001 -- a fault in the report must not hide the rest of status
+        except Exception:  # a fault in the report must not hide the rest of status
             exposure = _unavailable_exposure("exposure_report_failed")
         effective_provider = _effective_provider()
         credential_missing = not _credential_ready(credential_presence, effective_provider)
@@ -1409,7 +1409,7 @@ def _cli_handler(args):
         }
         try:
             legacy_warnings = legacy_cleanup.status_warnings()
-        except Exception:  # noqa: BLE001 -- keep the rest of local status available
+        except Exception:  # keep the rest of local status available
             legacy_warnings = ["Legacy artifact scan unavailable (local check failed)."]
         payload["legacy_warnings"] = legacy_warnings
         cwd_shadow = _cwd_shadow_warning()
@@ -1422,7 +1422,7 @@ def _cli_handler(args):
                 browser_diagnostic = browser_use.probe_browser_startup(
                     browser_executable=_configured_browser_executable()
                 )
-            except Exception:  # noqa: BLE001 -- a probe fault must not hide the rest of status
+            except Exception:  # a probe fault must not hide the rest of status
                 browser_diagnostic = browser_use.startup_diagnostic([], reason="browser_probe_failed")
             payload["browser_startup"] = browser_diagnostic
         exit_code = 0
@@ -1626,7 +1626,7 @@ def _cli_handler(args):
     if command == "cleanup":
         try:
             result = legacy_cleanup.cleanup_legacy_artifacts(apply=getattr(args, "apply", False) is True)
-        except Exception:  # noqa: BLE001 -- never expose raw config or filesystem errors
+        except Exception:  # never expose raw config or filesystem errors
             emit("Legacy cleanup failed before a report could be prepared.")
             return 1
         for line in legacy_cleanup.format_cleanup_report(result):
@@ -2241,14 +2241,14 @@ def register(ctx):
         try:
             _route()
             return True
-        except Exception:  # noqa: BLE001 -- invalid route config stays hidden
+        except Exception:  # invalid route config stays hidden
             return False
 
     def effective_provider():
         """Return the provider the configured route resolves to, or None when it is invalid."""
         try:
             return _route()[2]
-        except Exception:  # noqa: BLE001 -- an invalid route stays hidden, as in the tool checks
+        except Exception:  # an invalid route stays hidden, as in the tool checks
             return None
 
     _ROUTE_STATUS["effective_provider"] = effective_provider
@@ -2325,7 +2325,7 @@ def register(ctx):
             if callable(on_unload):
                 try:
                     on_unload(projector.service.shutdown)
-                except Exception:  # noqa: BLE001 -- unload callback is optional
+                except Exception:  # unload callback is optional
                     pass
         if projector is not None:
             _LIVE_STATUS_READERS["predictive_field_projection"] = projector.status
@@ -2380,7 +2380,7 @@ def register(ctx):
                 if callable(on_unload):
                     try:
                         on_unload(verifier.close)
-                    except Exception:  # noqa: BLE001 -- unload callback is optional
+                    except Exception:  # unload callback is optional
                         pass
                 _LIVE_STATUS_READERS["speculative_verification"] = verifier.status
                 verification_status = verifier.status()
@@ -2412,7 +2412,7 @@ def register(ctx):
             )
             try:
                 registration = ctx.register_context_engine(engine)
-            except Exception:  # noqa: BLE001 -- a host that rejects the engine keeps its compressor
+            except Exception:  # a host that rejects the engine keeps its compressor
                 engine.close()
                 cache_locked_status["reason"] = "host_context_engine_rejected"
             else:
@@ -2424,7 +2424,7 @@ def register(ctx):
                     if callable(on_unload):
                         try:
                             on_unload(engine.close)
-                        except Exception:  # noqa: BLE001 -- unload callback is optional
+                        except Exception:  # unload callback is optional
                             pass
                     _LIVE_STATUS_READERS["cache_locked_compaction"] = engine.status
                     cache_locked_status = engine.status()
@@ -2591,7 +2591,7 @@ def register(ctx):
         if callable(skill_view_observer):
             try:
                 ctx.register_hook("post_tool_call", skill_view_observer)
-            except Exception:  # noqa: BLE001 -- observation is optional
+            except Exception:  # observation is optional
                 pass
         # Load mode only: tell the model a pre-loaded SKILL.md needs no skill_view.
         if (
@@ -2703,7 +2703,7 @@ def register(ctx):
                         public_or_sanitized_data_ack=_resolved_public_data_ack(args, standing_ack),
                     )
             return json.dumps(with_client(assess))
-        except Exception as exc:  # noqa: BLE001 -- tool handlers return structured errors
+        except Exception as exc:  # tool handlers return structured errors
             return _error(exc)
 
     def computer_handler(args, **kwargs):
@@ -2746,7 +2746,7 @@ def register(ctx):
                 backend=computer_use_backend_name(),
             ))
             return json.dumps(result)
-        except Exception as exc:  # noqa: BLE001 -- tool handlers return structured errors
+        except Exception as exc:  # tool handlers return structured errors
             return _error(exc)
 
     def skill_handler(args, **kwargs):
@@ -2762,7 +2762,7 @@ def register(ctx):
                     public_or_sanitized_data_ack=_resolved_public_data_ack(args, standing_ack),
                     deadline_seconds=args.get("deadline_seconds", DEFAULT_OPERATION_DEADLINE_SECONDS),
                 )))
-        except Exception as exc:  # noqa: BLE001 -- tool handlers return structured errors
+        except Exception as exc:  # tool handlers return structured errors
             return _error(exc)
 
     def multi_skill_handler(args, **kwargs):
@@ -2777,7 +2777,7 @@ def register(ctx):
                     public_or_sanitized_data_ack=_resolved_public_data_ack(args, standing_ack),
                     deadline_seconds=args.get("deadline_seconds", DEFAULT_OPERATION_DEADLINE_SECONDS),
                 )))
-        except Exception as exc:  # noqa: BLE001 -- tool handlers return structured errors
+        except Exception as exc:  # tool handlers return structured errors
             return _error(exc)
 
     def route_handler(args, **kwargs):
@@ -2792,7 +2792,7 @@ def register(ctx):
                     public_or_sanitized_data_ack=_resolved_public_data_ack(args, standing_ack),
                     deadline_seconds=args.get("deadline_seconds", DEFAULT_OPERATION_DEADLINE_SECONDS),
                 )))
-        except Exception as exc:  # noqa: BLE001 -- tool handlers return structured errors
+        except Exception as exc:  # tool handlers return structured errors
             return _error(exc)
 
     def approved_route_handler(args, **kwargs):
@@ -2825,7 +2825,7 @@ def register(ctx):
                     conversation_id=kwargs.get("conversation_id"),
                 )
             return json.dumps(result)
-        except Exception as exc:  # noqa: BLE001 -- tool handlers return structured errors
+        except Exception as exc:  # tool handlers return structured errors
             return _error(exc)
 
     def session_search_rerank_handler(args, **kwargs):
@@ -2847,7 +2847,7 @@ def register(ctx):
             deadline_seconds = args.get("deadline_seconds", DEFAULT_OPERATION_DEADLINE_SECONDS)
             try:
                 active_client = client()
-            except Exception:  # noqa: BLE001 -- missing key/route fails open to FTS
+            except Exception:  # missing key/route fails open to FTS
                 return json.dumps(
                     rerank_session_search(
                         retrieved_screen_enabled=setting_bool("retrieved_screen_enabled", False),
@@ -2879,7 +2879,7 @@ def register(ctx):
                 )
             finally:
                 active_client.close()
-        except Exception as exc:  # noqa: BLE001 -- tool handlers return structured errors
+        except Exception as exc:  # tool handlers return structured errors
             return _error(exc)
 
 
@@ -2927,7 +2927,7 @@ def register(ctx):
                 )
                 if record is not None:
                     tool_history.append_tool_record(record)
-            except Exception:  # noqa: BLE001 -- local telemetry must never break a tool call
+            except Exception:  # local telemetry must never break a tool call
                 pass
             return raw_output
 

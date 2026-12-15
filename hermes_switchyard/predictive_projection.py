@@ -1487,7 +1487,7 @@ class PredictiveProjector:
                         reject_reason = "skipped_long_prompt"
                     else:
                         intent = (text, hashlib.sha256(text.encode("utf-8")).hexdigest()[:16])
-        except Exception:  # noqa: BLE001 -- an unreadable turn is simply ineligible
+        except Exception:  # an unreadable turn is simply ineligible
             intent = None
             reject_reason = "skipped_ineligible_intent"
         with self._lock:
@@ -1521,7 +1521,7 @@ class PredictiveProjector:
         try:
             if self.enabled():
                 self._submit(scope, intent, PREWARM)
-        except Exception:  # noqa: BLE001 -- pre-warming is only an optimization
+        except Exception:  # pre-warming is only an optimization
             pass
 
     def _record_failed_decision(self, key: tuple[tuple[str, ...], str, str], *, gen: int | None = None) -> None:
@@ -1605,7 +1605,7 @@ class PredictiveProjector:
                 # Warm all schemas in one Jev call so follow-up tools on the same turn
                 # (for example web_search followed by web_extract) hit at zero extra latency.
                 self._submit(scope, intent, PREWARM)
-        except Exception:  # noqa: BLE001 -- an observer must never affect the tool
+        except Exception:  # an observer must never affect the tool
             pass
         return None
 
@@ -1728,7 +1728,7 @@ class PredictiveProjector:
                 tool_name, args, result, session_id, task_id, turn_id, tool_call_id, status, error_type, error,
                 error_message, ok,
             )
-        except Exception:  # noqa: BLE001 -- fail open to the stock result
+        except Exception:  # fail open to the stock result
             return None
 
     def _record_event(
@@ -1758,7 +1758,7 @@ class PredictiveProjector:
                 turn_id=turn_id,
             )
             append_projection_record(record, data_dir=base)
-        except Exception:  # noqa: BLE001 -- telemetry must never affect tool results
+        except Exception:  # telemetry must never affect tool results
             pass
 
     def _transform(
@@ -1923,7 +1923,7 @@ class PredictiveProjector:
                     body_text = json.dumps(projected, ensure_ascii=False, allow_nan=False)
                     text = f"{prefix}{body_text}{suffix}"
                     saved_bytes = size - len(text.encode("utf-8"))
-        except Exception:  # noqa: BLE001 -- fail open without touching the archive directory
+        except Exception:  # fail open without touching the archive directory
             return None
         if saved_bytes < MIN_SAVED_BYTES:
             self._count("skipped_low_savings")
@@ -1964,7 +1964,7 @@ class PredictiveProjector:
                 if path.exists() or path.is_symlink():
                     return None
                 return path
-            except Exception:  # noqa: BLE001 -- never project without a valid archive target
+            except Exception:  # never project without a valid archive target
                 return None
 
     def _archive(self, path: Path, raw: str) -> bool:
@@ -2002,7 +2002,7 @@ class PredictiveProjector:
                     except OSError:
                         pass
                 return path.is_file() and not path.is_symlink()
-            except Exception:  # noqa: BLE001 -- never project without an archived original
+            except Exception:  # never project without an archived original
                 if created is not None:
                     try:
                         os.unlink(created)
@@ -2221,7 +2221,7 @@ def append_projection_record(
                     key, after.st_dev, after.st_ino, after.st_size, len(trimmed),
                 )
             return ok
-    except Exception:  # noqa: BLE001 -- history is diagnostic; never break a turn
+    except Exception:  # history is diagnostic; never break a turn
         return False
 
 

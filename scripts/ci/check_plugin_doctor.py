@@ -404,7 +404,7 @@ def evaluate_doctor_report(
         else:
             try:
                 formatted = format_text()
-            except Exception:  # noqa: BLE001 -- never leak raw host exception text
+            except Exception:  # never leak raw host exception text
                 failure_codes.add("report_format_text_failed")
             else:
                 if not isinstance(formatted, str) or not formatted.strip():
@@ -624,7 +624,7 @@ def run_plugin_doctor_check(
         )
         try:
             report = doctor_fn(plugin_root)
-        except Exception as exc:  # noqa: BLE001 -- closed-set error code only
+        except Exception as exc:  # closed-set error code only
             raise DoctorDriftError("hermes_doctor_execution_failed") from exc
         return report, sha_matches_pin, module_origin_verified
 

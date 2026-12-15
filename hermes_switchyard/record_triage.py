@@ -490,7 +490,7 @@ def run_record_triage(
                 result = client.decide(state, questions, public_or_sanitized_data_ack=True)
                 if not isinstance(result, dict) or not isinstance(result.get("answers"), dict):
                     raise TypeError("Jev response must be an object with answers")
-            except Exception as exc:  # noqa: BLE001 -- provider and transport text never leaves this boundary
+            except Exception as exc:  # provider and transport text never leaves this boundary
                 reason = _failure_reason(exc)
                 accounting.fail(exc.partial if isinstance(exc, PartialAccountingError) else ())
                 for record in batch:
@@ -501,7 +501,7 @@ def run_record_triage(
                 continue
             try:
                 accounting.complete(result)
-            except Exception:  # noqa: BLE001 -- malformed accounting must not discard the answers
+            except Exception:  # malformed accounting must not discard the answers
                 accounting.usage_incomplete = True
                 accounting.cost_missing = True
             for record in batch:
@@ -510,7 +510,7 @@ def run_record_triage(
                     decisions[record["id"]] = _parse_answers(
                         record["id"], result["answers"], disposition_threshold, severity_threshold
                     )
-                except Exception:  # noqa: BLE001 -- one hostile answer must not lose the rest of the run
+                except Exception:  # one hostile answer must not lose the rest of the run
                     decisions[record["id"]] = _decision("unassessed", reason="malformed_answer")
 
     entries: list[dict[str, Any]] = []
@@ -519,7 +519,7 @@ def run_record_triage(
         rid = record["id"]
         try:
             consumer, payload = _consume(record, decisions[rid])
-        except Exception:  # noqa: BLE001 -- a consumer fault must not lose other records' actions
+        except Exception:  # a consumer fault must not lose other records' actions
             consumer = {"status": "failed", "action": None, "reason": "consumer_error",
                         "file": None, "sha256": None}
             payload = None

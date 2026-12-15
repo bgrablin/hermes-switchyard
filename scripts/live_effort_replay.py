@@ -326,7 +326,7 @@ if __name__ == "__main__":
             with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink):
                 result = run_installed(Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], Path(sys.argv[6]))
             print(json.dumps(result, sort_keys=True))
-        except Exception as exc:  # noqa: BLE001 -- never print credentials or provider exception text
+        except Exception as exc:  # never print credentials or provider exception text
             print(json.dumps({"ok": False, "error": str(exc) if isinstance(exc, ReplayError) else type(exc).__name__}))
             raise SystemExit(1)
     else:

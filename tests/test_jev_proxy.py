@@ -157,7 +157,7 @@ class _Server(threading.Thread):
     def _serve(self, connection: socket.socket) -> None:
         try:
             self.handle(connection)
-        except Exception as exc:  # noqa: BLE001 -- a double never fails the test by raising
+        except Exception as exc:  # a double never fails the test by raising
             self.record_fault(exc)
         finally:
             with contextlib.suppress(OSError):

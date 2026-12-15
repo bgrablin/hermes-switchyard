@@ -314,7 +314,7 @@ def redact_for_jev(text: str) -> tuple[str | None, str | None]:
         return None, REDACTION_UNAVAILABLE_REASON
     try:
         redacted = redactor(text)
-    except Exception:  # noqa: BLE001 -- fail closed
+    except Exception:  # fail closed
         return None, REDACTION_UNAVAILABLE_REASON
     if not isinstance(redacted, str) or redacted == _HERMES_UNAVAILABLE_MARKER:
         return None, REDACTION_UNAVAILABLE_REASON

@@ -670,7 +670,7 @@ def build_stage2_skills(
         if detail == HOSTED_DETAIL_EXCERPT and excerpt_loader is not None:
             try:
                 raw_excerpt = excerpt_loader(name)
-            except Exception:  # noqa: BLE001 -- detail is optional; fail closed to names
+            except Exception:  # detail is optional; fail closed to names
                 raw_excerpt = None
             excerpt = _bounded_detail(raw_excerpt, MAX_DETAIL_EXCERPT_CHARS)
             if excerpt is not None:

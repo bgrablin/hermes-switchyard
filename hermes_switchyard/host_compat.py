@@ -43,7 +43,7 @@ def require_host_attr(module: str, name: str) -> Any:
         return getattr(importlib.import_module(module), name)
     except ImportError:
         raise
-    except Exception as exc:  # noqa: BLE001 -- moved name or a host module that fails to import
+    except Exception as exc:  # moved name or a host module that fails to import
         raise ImportError(f"Hermes host seam {module}.{name} is unavailable") from exc
 
 
@@ -53,7 +53,7 @@ def require_host_module(module: str) -> Any:
         return importlib.import_module(module)
     except ImportError:
         raise
-    except Exception as exc:  # noqa: BLE001 -- a host module that fails to import
+    except Exception as exc:  # a host module that fails to import
         raise ImportError(f"Hermes host module {module} is unavailable") from exc
 
 
@@ -72,7 +72,7 @@ def computer_use_backend_name() -> str | None:
         return None
     try:
         return reader()
-    except Exception:  # noqa: BLE001 -- an unreadable selection is reported, never guessed
+    except Exception:  # an unreadable selection is reported, never guessed
         return ""
 
 
@@ -94,7 +94,7 @@ def platform_tools(config: dict[str, Any], platform: str) -> list[str] | None:
         return None
     try:
         return [str(name) for name in resolver(config, platform)]
-    except Exception:  # noqa: BLE001 -- signature or behavior drift
+    except Exception:  # signature or behavior drift
         return None
 
 
@@ -127,7 +127,7 @@ def detect_hardline_command(command: str) -> bool | None:
         return None
     try:
         verdict, _description = detector(command)
-    except Exception:  # noqa: BLE001 -- unavailable or drifted host policy
+    except Exception:  # unavailable or drifted host policy
         return None
     if type(verdict) is not bool:
         return None
@@ -137,7 +137,7 @@ def detect_hardline_command(command: str) -> bool | None:
             try:
                 if incomplete(command):
                     return None
-            except Exception:  # noqa: BLE001 -- fail closed when incomplete-scan status cannot be read
+            except Exception:  # fail closed when incomplete-scan status cannot be read
                 return None
     return verdict
 
@@ -206,7 +206,7 @@ def authorize_speculative_terminal(command: str, args: Mapping[str, Any], contex
             # A block, approval request, rewrite, or any other directive needs Hermes' own path.
             if any(result is not None for result in results or ()) or hook_args != dict(args):
                 return False
-    except Exception:  # noqa: BLE001 -- unreadable policy never serves a cached result
+    except Exception:  # unreadable policy never serves a cached result
         return False
     return True
 
@@ -240,7 +240,7 @@ def redact_terminal_output(output: str, command: str) -> str | None:
         return None
     try:
         redacted = redactor(output, command)
-    except Exception:  # noqa: BLE001 -- drifted seam: caller uses its own redactor
+    except Exception:  # drifted seam: caller uses its own redactor
         return None
     return redacted if isinstance(redacted, str) else None
 
@@ -252,7 +252,7 @@ def session_cwd(task_id: Any = None) -> str | None:
     if callable(overrides_fn) and task is not None:
         try:
             overrides = overrides_fn(task)
-        except Exception:  # noqa: BLE001 -- drifted host seam
+        except Exception:  # drifted host seam
             overrides = None
         if isinstance(overrides, dict):
             override_cwd = overrides.get("cwd")
@@ -263,7 +263,7 @@ def session_cwd(task_id: Any = None) -> str | None:
         return None
     try:
         value = reader(task)
-    except Exception:  # noqa: BLE001 -- drifted or unavailable host seam
+    except Exception:  # drifted or unavailable host seam
         return None
     return value if isinstance(value, str) and value.strip() else None
 
@@ -274,7 +274,7 @@ def terminal_backend_is_local(task_id: Any = None) -> bool:
     if callable(reader):
         try:
             env_type = reader("TERMINAL_ENV", "local")
-        except Exception:  # noqa: BLE001 -- refusal scope or drifted seam: fail closed
+        except Exception:  # refusal scope or drifted seam: fail closed
             return False
     else:
         env_type = os.environ.get("TERMINAL_ENV", "local")
@@ -283,7 +283,7 @@ def terminal_backend_is_local(task_id: Any = None) -> bool:
     if callable(overrides_fn) and task is not None:
         try:
             overrides = overrides_fn(task)
-        except Exception:  # noqa: BLE001 -- fail closed if task overrides cannot be read
+        except Exception:  # fail closed if task overrides cannot be read
             return False
         if isinstance(overrides, dict):
             override_type = overrides.get("env_type")
@@ -302,7 +302,7 @@ def scope_terminal_cwd() -> tuple[bool, str | None]:
     if callable(reader):
         try:
             raw = reader()
-        except Exception:  # noqa: BLE001 -- active refusal scope: fail closed
+        except Exception:  # active refusal scope: fail closed
             return False, None
     else:
         raw = os.environ.get("TERMINAL_CWD", "")
@@ -310,7 +310,7 @@ def scope_terminal_cwd() -> tuple[bool, str | None]:
     if callable(session_reader):
         try:
             scoped = session_reader()
-        except Exception:  # noqa: BLE001 -- drifted seam: fall through to TERMINAL_CWD
+        except Exception:  # drifted seam: fall through to TERMINAL_CWD
             scoped = ""
         if isinstance(scoped, str) and scoped.strip() and scoped.strip() not in {".", "auto", "cwd"}:
             return True, os.path.expanduser(scoped.strip())
@@ -334,7 +334,7 @@ def host_redactor(ctx: Any) -> Callable[[str], str] | None:
     try:
         if not isinstance(redact_text("", force=True), str):
             return None
-    except Exception:  # noqa: BLE001 -- older or incompatible host
+    except Exception:  # older or incompatible host
         return None
     return lambda text: redact_text(text, force=True)
 
@@ -583,7 +583,7 @@ def host_cache_phase(source: Any) -> str | None:
             return "warm"
         if cold(window):
             return "cold"
-    except Exception:  # noqa: BLE001 -- clock drift or storage errors: no verdict
+    except Exception:  # clock drift or storage errors: no verdict
         return None
     return None
 
@@ -598,7 +598,7 @@ def build_fallback_compressor(**kwargs: Any) -> Any | None:
         return None
     try:
         return _call_with_supported_kwargs(compressor, **kwargs)
-    except Exception:  # noqa: BLE001 -- drifted constructor or missing model metadata
+    except Exception:  # drifted constructor or missing model metadata
         return None
 
 

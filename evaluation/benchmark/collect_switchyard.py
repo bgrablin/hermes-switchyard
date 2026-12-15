@@ -75,7 +75,7 @@ def _runtime_key() -> str:
     try:
         from agent.secret_scope import get_secret
         value = get_secret("OPENROUTER_API_KEY")
-    except Exception:  # noqa: BLE001 - do not expose scope details
+    except Exception:  # do not expose scope details
         raise RuntimeError("hermes_secret_scope_unavailable") from None
     if not isinstance(value, str) or not value.strip():
         raise RuntimeError("openrouter_key_unavailable_in_supported_scope")
@@ -137,7 +137,7 @@ def _collect(args: argparse.Namespace) -> int:
                       "selected_skills": [result["selected"]] if result.get("selected") else []}
             provider_ms = result.get("latency_ms")
             successful = True
-        except Exception as exc:  # noqa: BLE001 - retain a bounded failed measurement
+        except Exception as exc:  # retain a bounded failed measurement
             result = {"status": "failed", "selected": None, "selected_skills": [],
                       "abstention_reason": None, "model": client_module.EXPECTED_MODEL,
                       "provider": "openrouter", "reasoning": None, "usage": {}}
@@ -217,7 +217,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return collect(args)
-    except Exception as exc:  # noqa: BLE001 - no provider/error text is printed
+    except Exception as exc:  # no provider/error text is printed
         print(f"switchyard collection refused: {type(exc).__name__}", file=sys.stderr)
         return 2
 

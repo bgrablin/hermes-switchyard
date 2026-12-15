@@ -209,7 +209,7 @@ class RendererCrashTests(unittest.TestCase):
             started = time.monotonic()
             try:
                 outcome["value"] = session._cdp("Runtime.evaluate", expression="document.readyState")
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 outcome["error"] = exc
             outcome["seconds"] = time.monotonic() - started
 

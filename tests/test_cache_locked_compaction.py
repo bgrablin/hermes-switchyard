@@ -790,7 +790,7 @@ class LiveHermesContractTests(HermesHomeTestCase):
             from hermes_cli.plugins_context import PluginContext
             from hermes_cli.plugins_manifest import PluginManifest
             manager = PluginManager()
-        except Exception as exc:  # noqa: BLE001 -- host internals drift; contract test above still runs
+        except Exception as exc:  # host internals drift; contract test above still runs
             self.skipTest(f"Hermes PluginManager unavailable: {exc}")
         ctx = PluginContext(PluginManifest(name="hermes-switchyard"), manager)
         engine = make_engine()

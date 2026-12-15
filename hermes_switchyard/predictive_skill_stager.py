@@ -147,7 +147,7 @@ def safe_skill(candidate: Any) -> tuple[str, str] | None:
     try:
         if not _public_text(name) or (description and not _public_text(description)):
             return None
-    except Exception:  # noqa: BLE001 -- any scan failure keeps the skill local
+    except Exception:  # any scan failure keeps the skill local
         return None
     return name, description
 
@@ -183,7 +183,7 @@ class SkillFacetCache:
             if path is None or path.is_symlink() or not path.is_file():
                 return
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001 -- an unreadable cache starts empty
+        except Exception:  # an unreadable cache starts empty
             return
         for key, entry in (raw.get("entries", {}) if isinstance(raw, dict) else {}).items():
             vector = entry.get("facets") if isinstance(entry, dict) else None
@@ -219,7 +219,7 @@ class SkillFacetCache:
                 os.replace(temporary, path)
                 temporary = None
                 return True
-            except Exception:  # noqa: BLE001 -- the cache is an optimization only
+            except Exception:  # the cache is an optimization only
                 return False
             finally:
                 if temporary is not None:
@@ -361,7 +361,7 @@ class PredictiveSkillStager:
     def _is_enabled(self) -> bool:
         try:
             return self.enabled() is True
-        except Exception:  # noqa: BLE001 -- unreadable settings mean off
+        except Exception:  # unreadable settings mean off
             return False
 
     @staticmethod
@@ -407,7 +407,7 @@ class PredictiveSkillStager:
                 self._signals[session] = (kept + new)[-MAX_SIGNALS:]
                 while len(self._signals) > MAX_SESSIONS:
                     self._signals.popitem(last=False)
-        except Exception:  # noqa: BLE001 -- an observer never affects the tool
+        except Exception:  # an observer never affects the tool
             pass
         return None
 
@@ -460,7 +460,7 @@ class PredictiveSkillStager:
                 functools.partial(self._stage, session, summary, signals, catalog, source_seq, expected_tid),
             ):
                 self._count("stage_jobs")
-        except Exception:  # noqa: BLE001 -- staging is best-effort
+        except Exception:  # staging is best-effort
             pass
         return None
 
@@ -587,7 +587,7 @@ class PredictiveSkillStager:
             if not isinstance(answers, Mapping):
                 raise ValueError("Jev response has no answers")
             return answers
-        except Exception:  # noqa: BLE001 -- a failed decision is "no stage"
+        except Exception:  # a failed decision is "no stage"
             self._count("jev_errors")
             return None
 
@@ -662,7 +662,7 @@ class PredictiveSkillStager:
         try:
             if action != "loaded":
                 self.invalidate_skill(skill_name)
-        except Exception:  # noqa: BLE001 -- lifecycle observation is optional
+        except Exception:  # lifecycle observation is optional
             pass
         return None
 

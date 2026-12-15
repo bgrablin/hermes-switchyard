@@ -227,7 +227,7 @@ def build_hook(*, enabled: bool, root: str, standing_ack: bool, client_factory: 
                 if refusal_capacity_reached or scope in refused:
                     return None
                 return output
-        except Exception:  # noqa: BLE001 -- optional prefetch must never block normal Hermes work
+        except Exception:  # optional prefetch must never block normal Hermes work
             return None
 
     return hook

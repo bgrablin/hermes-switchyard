@@ -245,7 +245,7 @@ def compaction_history_path() -> Path | None:
     try:
         base = receipt_state._plugin_data_dir()
         return base.expanduser() / COMPACTION_HISTORY_FILENAME if base is not None else None
-    except Exception:  # noqa: BLE001 -- history is diagnostic; an unusable profile path disables it
+    except Exception:  # history is diagnostic; an unusable profile path disables it
         return None
 
 
@@ -377,7 +377,7 @@ def append_compaction_record(
             after = target.lstat()
             _LAST_HISTORY_LINE_COUNT = (key, after.st_dev, after.st_ino, after.st_size, len(trimmed))
             return True
-    except Exception:  # noqa: BLE001 -- history is diagnostic; it never affects compaction
+    except Exception:  # history is diagnostic; it never affects compaction
         return False
 
 
@@ -412,7 +412,7 @@ def read_compaction_history(
                 continue
             records.append(parsed)
         return records
-    except Exception:  # noqa: BLE001 -- a missing or unreadable history reads as empty
+    except Exception:  # a missing or unreadable history reads as empty
         return []
 
 
@@ -502,7 +502,7 @@ class _SharedScorer:
         if self._send_excerpts and self._excerpts_allowed is not None:
             try:
                 allowed = self._excerpts_allowed() is True
-            except Exception:  # noqa: BLE001 -- unreadable opt-in keeps text local
+            except Exception:  # unreadable opt-in keeps text local
                 allowed = False
             if not allowed:
                 self._send_excerpts = False
@@ -517,14 +517,14 @@ class _SharedScorer:
             path = self.history_path if self.history_path is not None else compaction_history_path()
             if path is not None:
                 append_compaction_record(record, path=path)
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     def record(self, event: str, *, session_id: str | None = None, **fields: Any) -> None:
         """Append one closed-set event to the local history; telemetry never affects compaction."""
         try:
             self._write_record(build_compaction_record(event, session_id=session_id, **fields))
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     def record_async(self, event: str, *, session_id: str | None = None, **counts: int) -> None:
@@ -556,7 +556,7 @@ class _SharedScorer:
                         self._history_pending = max(0, self._history_pending - 1)
                         if self._history_pending == 0:
                             self._history_cond.notify_all()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     def remember(self, block_id: str, value: tuple[str, int] | None) -> None:
@@ -631,7 +631,7 @@ class _SharedScorer:
                             or not 0 <= retention <= 3):
                         raise TypeError("Invalid Jev compaction score")
                     scores.append((block_id, (kind, round(retention))))
-            except Exception as exc:  # noqa: BLE001 -- fail open without persisting provider text
+            except Exception as exc:  # fail open without persisting provider text
                 detail = hosted_error_detail(exc)
                 if called and detail in {"http_403_policy", "http_403_moderation"}:
                     # Do not keep resubmitting the same rejected prefix on every turn.
@@ -850,7 +850,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
         try:
             if self._automatic_compression_blocked():
                 return self._compression_block_reason() or "blocked"
-        except Exception:  # noqa: BLE001 -- drifted host guard: do not block
+        except Exception:  # drifted host guard: do not block
             return None
         return None
 
@@ -963,7 +963,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
                 shared.release(block_ids)
                 shared.count("batches_dropped")
                 self._record("batch_dropped")
-        except Exception:  # noqa: BLE001 -- an observer must never affect the turn
+        except Exception:  # an observer must never affect the turn
             pass
         return None
 
@@ -1105,7 +1105,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
             counts = dict(self._shared.counts)
         try:
             enabled = bool(self._shared.enabled())
-        except Exception:  # noqa: BLE001 -- a broken config read reports disabled
+        except Exception:  # a broken config read reports disabled
             enabled = False
         return {"enabled": enabled, "registered": True, "engine_name": ENGINE_NAME,
                 "cache_ttl_seconds": self.cache_ttl_seconds, "send_excerpts": self.send_excerpts, **counts}

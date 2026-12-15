@@ -245,7 +245,7 @@ def collect(args: argparse.Namespace) -> int:
             ) if completed.returncode == 0 else (_ for _ in ()).throw(RuntimeError("hermes_oneshot_failed"))
             provider_calls = result.pop("provider_calls")
             successful = True
-        except Exception as exc:  # noqa: BLE001 - retain a bounded failed measurement
+        except Exception as exc:  # retain a bounded failed measurement
             if isinstance(exc, subprocess.TimeoutExpired):
                 stdout = _subprocess_output_text(exc.stdout)
             if not usage and usage_path.exists():
@@ -325,7 +325,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return collect(args)
-    except Exception as exc:  # noqa: BLE001 - do not print provider/auth details
+    except Exception as exc:  # do not print provider/auth details
         print(f"luna collection refused: {type(exc).__name__}", file=sys.stderr)
         return 2
 

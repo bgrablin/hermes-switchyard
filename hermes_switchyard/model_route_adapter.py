@@ -227,7 +227,7 @@ def accept_model_route(
         return result
     try:
         applied = apply_callback(receipt)
-    except Exception as exc:  # noqa: BLE001 -- surface as typed refusal
+    except Exception as exc:  # surface as typed refusal
         result["accept_status"] = "refused"
         result["accept_reason"] = "apply_callback_failed"
         result["accept_error_type"] = type(exc).__name__
