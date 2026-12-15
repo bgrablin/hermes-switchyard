@@ -2,14 +2,24 @@
 
 ## Unreleased
 
+### Added
+
+- **Expanded `wow` diagnostics and `--human` CLI summaries (#313).** `wow` adds `compaction-history.jsonl`, per-source UTC bounds, compaction scoring failures, follow-up skill loads, and single-request explicit-tool elapsed-time medians. Interactive terminals show responsive headings and counts (`NO_COLOR=1` and `TERM=dumb` supported), while `stats`, `scan-catalog`, and `test` keep JSON defaults and add `--human`.
 - Lead `/switchyard wow` and `hermes switchyard wow` human text with a shared plain-language summary of measured local activity (verified skill preloads, trimmed tool payloads, below-cap effort turns, light-turn bypasses, extractive compactions, provider-reported routing cost, and nonzero failures), omit unknown/unrecorded placeholders and empty diagnostic sections, and keep `--json` output and all underlying metrics unchanged.
+
+### Changed
+
+- **Out-of-band opt-in activity notices (`activity_notice_enabled`, default `false`) (#316, #313).** Removed `ctx.post_card` and `conversation.cards` so notices never add session-FIFO inputs, fake prompt bubbles, or transcript rows. `inline` renders a dismissible Desktop/Web composer-top banner via `ctx.emit_to_session` and `desktop/plugin.js` (falling back to `ctx.post_message`), `toast`, Ink TUI, and CLI use `ctx.post_message`, and detached forks stay silent. Live Desktop/Web display remains unconfirmed.
+- **Setup-incomplete skills in routing and staging (#313).** Automatic skill routing and staging skip `setup_needed` skills, keep explicit overrides, and return metadata only. Holds clear once `skill_view` reports availability.
+- **Cache-locked compaction scoring and excerpt guards (#313).** Policy-rejected blocks stay verbatim while cached, incomplete score batches fail closed, opt-in excerpt consent is rechecked before dispatch, and `compaction-history.jsonl` records payload modes and typed errors.
+- **Local history compatibility and validation (#313, #320, #325).** Downgrading to `v0.7.0` drops `receipt-history.jsonl` rows with `setup_needed` (rejected by earlier versions too) and `compaction-history.jsonl` rows with `payload_mode` or `hosted_error_detail` on compaction. Current versions refuse symlinks, reparse points, and unsafe parents for `receipt-history.jsonl`, skip directory creation on reads, and drop malformed `effort-history.jsonl` lines while keeping valid `v0.5.4` and `v0.7.0` records.
+- **Contributor checks and CI (#304, #306, #313, #319, #321, #322, #323, #324).** Added Windows PR runs, Plugin Doctor drift gating, `scripts/dev_check.py`, a standalone offline `tests/e2e/` notice harness outside required CI, dynamic Action pin checks with Dependabot cooldown and grouping (`setup-uv` 10.4.2), Ruff `B033`, and stricter test import guards.
+
+### Fixed
+
+- **Predictive field projection edge cases (#318).** Preserved CRLF endings and trailing newlines during web-extract chrome stripping, and skipped projection on nested error or warning envelopes (offline synthetic tests).
+- **Operations skill and install guide accuracy (#317, #313).** Updated `after-install.md` to the 4,000-character scrubbed projection prompt limit, and aligned opt-in `hermes-switchyard-operations` (`expose_operations_skill`, default `false`) with consent switches, projection coverage, `verified` (`false`) computer-use limits, and out-of-band notices.
 - Warn when a local `./hermes-switchyard` folder redirects Plugin Doctor, show installed vs. local versions when safely available, and explain how to check the installed plugin; `cleanup` reports the shadow without modifying external checkouts.
-- Deliver opt-in local activity notices out-of-band: Desktop/Web inline notices use `ctx.emit_to_session` (`COMPOSER_AREAS.top` in `desktop/plugin.js`), falling back to `ctx.post_message` when event delivery is unavailable; toast, Ink TUI/CLI, and other local surfaces use `ctx.post_message`. Remove `ctx.post_card` and `conversation.cards` so notices no longer add session-FIFO inputs, fake prompt bubbles, or transcript rows.
-- Run the same Ubuntu and Windows checks on pull requests and main. Isolate the installed effort replay and report elapsed time, limit and request preparation separately on deadline failures. (#312)
-- Keep policy-rejected blocks verbatim while cached, validate complete score batches and record typed failures and payload modes. Recheck excerpt permission before dispatch. (#307)
-- Skip known setup-incomplete skills in automatic routing and staging. Distinguish setup from load failures and deferred loads. Add a synthetic 252-skill shortlist and confidence check without changing routing thresholds. (#302, #308)
-- Show retained coverage, compaction scoring, follow-up skill loads, cost coverage and elapsed-time samples in `wow`. Add responsive terminal reports, readable `--human` summaries and a compact Desktop activity row. (#309, #310)
-- Correct the install guide's field projection limit to 4,000 scrubbed characters. (#311)
 - Clear the Desktop/Web inline activity notice when the next user message is submitted in that conversation and keep dismissed or expired turns from returning on navigation or event replay, while preserving same-turn updates, fresh turns, and other sessions' notices. (#329)
 
 ## 0.7.0 (2026-12-10)
