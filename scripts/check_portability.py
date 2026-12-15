@@ -52,7 +52,6 @@ SYNTHETIC_CREDENTIAL_VALUES = frozenset(
         "test-key",
         "fixture-key",
         "fixture-key-value",
-        "fixture-key",
         "fixture-profile-a",
         "fixture-profile-b",
         "offline-only-placeholder",
