@@ -51,6 +51,7 @@ from .two_stage_routing import TWO_STAGE_CONFIG_KEYS, TwoStageConfig, skill_exce
 
 from . import egress_redaction
 from .host_compat import (
+    computer_use_backend_name,
     ctx_get_config,
     host_attr,
     host_redactor,
@@ -2598,6 +2599,7 @@ def register(ctx):
                 allowed_hotkeys=args.get("allowed_hotkeys"),
                 public_or_sanitized_data_ack=ack,
                 deadline_seconds=args.get("deadline_seconds", DEFAULT_OPERATION_DEADLINE_SECONDS),
+                backend=computer_use_backend_name(),
             ))
             return json.dumps(result)
         except Exception as exc:  # noqa: BLE001 -- tool handlers return structured errors
@@ -2844,7 +2846,7 @@ def register(ctx):
             "hermes_switchyard toolset is enabled. Prefer jev_computer_use for multi-step GUI goals. "
             "If the goal or start_url is a public https page, the plugin runs a DOM browser loop: "
             "one Jev request per step, page clicks, no Hermes computer_use between actions. "
-            "Desktop apps without a URL still use Cua Driver. Standing public_or_sanitized_data_ack "
+            "Desktop apps without a URL use the configured Hermes computer-use driver. Standing public_or_sanitized_data_ack "
             "is on after install; omit the field. Pass false to refuse one call. That acknowledgement "
             "is not blanket egress authorization and does not override mandatory skills, the user's "
             "native/computer-use preference, or other required controls. DONE returns "

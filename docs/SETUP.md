@@ -15,7 +15,7 @@ You need:
 - **Hermes Agent** **0.21.3 or newer** with native plugin support. Adaptive reasoning effort also needs Hermes **0.21.4 or newer**, and `hermes plugins config` / Desktop **Settings → Plugins** require **0.21.6 or newer**. On older versions, those newer host features stay inactive.
 - **Network access** to the Hermes plugin catalog (or `github.com/bgrablin/hermes-switchyard` for source installs). The repository is public, so no token is needed. Never put a token in a Git URL.
 - **One Jev API key:** either `TYPESAFE_API_KEY` (direct TypeSafe) or `OPENROUTER_API_KEY` (OpenRouter), with enough credit on that account.
-- **For browser goals:** a Chromium-family browser (Chrome, Chromium, or Edge). **For desktop apps:** Hermes' Cua Driver-backed `computer_use` tool on Windows, macOS, or Linux.
+- **For browser goals:** a Chromium-family browser (Chrome, Chromium, or Edge). **For desktop apps:** Hermes' `computer_use` tool with its configured driver (Cua Driver by default) on Windows, macOS, or Linux.
 - **For contributors only:** Python 3.11+ to run the repository's offline checks.
 
 > **Billing note:** Jev calls are billed by TypeSafe or OpenRouter. A ChatGPT or Codex subscription does not pay for them, even if Codex supplies your main Hermes model.
@@ -258,7 +258,7 @@ On a Hermes without `register_middleware`, the feature records `noop_seam_unavai
 - **`jev_model_route`** filters and ranks explicit model candidates you supply. It is advisory only and does **not** change the active model or use a fallback provider.
 - **`jev_model_route_approved`** routes against your profile's versioned, unexpired `approved_model_registry` with fail-closed empty/stale/budget outcomes. It is also advisory only (`applied: false`).
 - **`jev_session_search_rerank`** re-ranks a compact, redacted shortlist of Hermes `session_search` cards for past-session recall questions, failing open to stock FTS order if Jev is unavailable or below confidence thresholds.
-- **`jev_computer_use`** runs bounded steps toward a goal: in a fresh browser for public web pages, or through Hermes' Cua Driver for desktop apps. It rechecks targets before acting. A finished run is a *completion candidate* with `verified: false`, until something else independently checks the result. Desktop receipts are always unverified. The browser receipt's dual-gate verified state isn't reached by the current loop; see [Action evidence](DOM-BROWSER-BACKEND.md#action-evidence).
+- **`jev_computer_use`** runs bounded steps toward a goal: in a fresh browser for public web pages, or through Hermes' configured computer-use driver for desktop apps. It rechecks targets before acting. A finished run is a *completion candidate* with `verified: false`, until something else independently checks the result. Desktop receipts are always unverified. The browser receipt's dual-gate verified state isn't reached by the current loop; see [Action evidence](DOM-BROWSER-BACKEND.md#action-evidence).
 
 Jev may abstain. A confidence number is not a correctness guarantee.
 
@@ -289,7 +289,7 @@ A Codex login, a different `jev_model`, or a key for the *other* provider won't 
 
 - Automatic skill routing is **on by default on large catalogs** (`automatic_skill_recommendation: true`, `predictive_skill_staging: true`, `automatic_skill_min_catalog_size: 40`, `automatic_skill_hosted_detail: descriptions`). Auto-discovered catalogs under 40 skills skip routing with zero Jev calls unless explicit `automatic_skill_candidates` are configured. On `>= 40`-skill catalogs it defaults to `hosted_sanitized` + `load` and loads at most one accepted skill per turn through Hermes' normal `skill_view` loader. Naming a skill yourself, an abstention, an invalid answer, or a loader rejection all prevent the automatic load. If a framed `SKILL.md` would exceed Hermes' `hooks.output_spill.max_chars` limit (10,000 characters by default), Switchyard sends a short pointer instead and records `load_deferred`; skills that still need setup are not pre-loaded and fall back to advisory context. For stricter privacy, switch to `automatic_skill_hosted_detail: names`, `automatic_skill_routing_mode: local_only`, `automatic_skill_consumer_mode: advisory`, or disable `automatic_skill_recommendation: false`.
 - Switchyard never changes your active Hermes model, never uses provider fallback, and doesn't claim calibrated correctness or independently certify that a GUI task finished.
-- For desktop work, Cua Driver remains Hermes' own executor. Switchyard adds the decision layer on top and does not bypass Cua Driver's approvals or platform limits.
+- For desktop work, the configured Hermes driver (Cua Driver by default) remains Hermes' own executor. Switchyard adds the decision layer on top and does not bypass its approvals or platform limits. A driver that cannot perform an action, or that exposes no supported controls, ends the run with `unsupported_capability`; see [Desktop runs](DOM-BROWSER-BACKEND.md#desktop-runs-and-the-configured-driver).
 
 ## Optional: automatic source prefetch
 

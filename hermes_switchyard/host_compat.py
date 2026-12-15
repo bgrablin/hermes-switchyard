@@ -63,6 +63,17 @@ def host_attr(module: str, name: str) -> Any:
         return None
 
 
+def computer_use_backend_name() -> str | None:
+    """Selected Hermes computer-use driver name, or None on a host without driver selection."""
+    reader = host_attr("plugins.computer_use", "configured_backend_name")
+    if not callable(reader):
+        return None
+    try:
+        return reader()
+    except Exception:  # noqa: BLE001 -- an unreadable selection is reported, never guessed
+        return ""
+
+
 def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Call ``fn`` dropping keyword arguments its current signature does not accept."""
     try:

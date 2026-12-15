@@ -11,7 +11,7 @@
 | Goal | Backend | How it runs |
 | --- | --- | --- |
 | Has a public `https` URL (as `start_url` or in the goal) | **DOM browser** | A fresh, headless Chromium-family browser with a throwaway profile. Hermes' own `computer_use` is never called between clicks. |
-| A desktop app, no public URL | **Cua Driver** | Hermes' native `computer_use` tool, with its usual approvals |
+| A desktop app, no public URL | **Configured Hermes driver** | Hermes' native `computer_use` tool and its selected driver (Cua Driver by default), with its usual approvals |
 
 **What the browser will never do:**
 
@@ -74,6 +74,31 @@ code before the first provider request:
 capability boundary and names the caller's next option. The capability set is also
 reported on every receipt as `capabilities`, so a caller can see the whole set and
 not just the mismatch.
+
+### Desktop runs and the configured driver
+
+A desktop run uses whichever Hermes computer-use driver `computer_use.backend` selects
+(`cua` when unset). Every receipt carries `backend`, a bounded driver name, or `unknown`
+when it cannot be read; a host without driver selection reports `cua`. A desktop run stops
+with `status: unsupported_capability` and a closed reason code, never driver-supplied text:
+
+| Code | Trigger |
+| --- | --- |
+| `no_compatible_controls` | the first capture has no control this loop can address (a supported role, an integer index, and a label); malformed driver elements are ignored. Stops before any provider request or desktop action. Controls hidden only by content policy (for example a password or delete label) do not count as a driver misfit |
+| `unsupported_action` | Hermes reports `code: unsupported_action` for an action the selected driver cannot perform; the receipt adds `unsupported_driver_action`, and the action is not retried or replaced by another input path |
+
+Switchyard never substitutes one input action for another after a refusal, in either
+direction:
+
+- A refused `set_value` does not fall back to click then type. `set_value` replaces a
+  field's whole value; click then type inserts at the caret, and a capture carries no field
+  contents, so existing text could be kept or mixed in. A click can also move focus or
+  activate the control, and in Hermes `click`, `type`, and `set_value` are separate approval
+  scopes, so the grant for `set_value` does not cover them.
+- A refused `type` does not fall back to `set_value`, which would overwrite the field.
+
+The run stops after the single refused call, with no click or type attempt. A caller can
+retry with a goal that names the action the driver supports.
 
 ### Typing: how caller values are checked and protected
 

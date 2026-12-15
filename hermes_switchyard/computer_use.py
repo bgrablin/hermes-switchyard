@@ -86,6 +86,15 @@ _BASE_HOTKEYS = {
     "END": "end",
     "SPACE": "space",
 }
+# Closed reason codes for a desktop run that stops because the configured Hermes
+# computer-use driver cannot do what this loop needs. Never driver-supplied text.
+DESKTOP_UNSUPPORTED_REASONS = ("no_compatible_controls", "unsupported_action")
+_DRIVER_ACTIONS = frozenset({
+    "click", "double_click", "right_click", "middle_click", "drag", "type",
+    "set_value", "key", "scroll", "wait",
+})
+_DEFAULT_BACKEND = "cua"
+_BACKEND_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _TARGET_PARTITION_SIZE = 200
 _TARGET_NONE = "__jev_no_target__"
 _CUA_CONFIDENCE_THRESHOLD = 0.80
@@ -151,19 +160,23 @@ def _normalize_role(value: Any) -> str:
     return _ROLE_ALIASES.get(key, "")
 
 
-def _safe_controls(capture: dict[str, Any], excluded_labels: set[str] | None = None) -> list[dict[str, Any]]:
+def _structural_controls(capture: dict[str, Any]) -> list[dict[str, Any]]:
+    """Capture elements this loop can address at all: a mapped role, an integer index, a label.
+
+    Malformed driver elements are skipped here. Content policy (denied labels) is applied
+    separately by ``_safe_controls`` so a policy exclusion is never read as a driver misfit.
+    """
+    elements = capture.get("elements")
+    if not isinstance(elements, (list, tuple)):
+        return []
     controls = []
-    excluded = {label.casefold() for label in (excluded_labels or set())}
-    for element in capture.get("elements") or []:
+    for element in elements:
+        if not isinstance(element, dict):
+            continue
         raw_label = str(element.get("label") or "").strip()
         role = _normalize_role(element.get("role"))
         label = _sanitize_label(raw_label)
         if not label or role not in _ALLOWED_ROLES or element.get("index") is None:
-            continue
-        lowered = label.casefold()
-        if lowered in _DENIED_EXACT_LABELS or lowered in excluded:
-            continue
-        if any(part in lowered for part in _DENIED_LABEL_PARTS):
             continue
         try:
             index = int(element["index"])
@@ -172,9 +185,22 @@ def _safe_controls(capture: dict[str, Any], excluded_labels: set[str] | None = N
         controls.append({
             "index": index,
             "role": role,
-            "label": label[:100],
+            "label": label,  # full sanitized label: policy filters see it untruncated
             "focused": element.get("focused") is True,
         })
+    return controls
+
+
+def _safe_controls(capture: dict[str, Any], excluded_labels: set[str] | None = None) -> list[dict[str, Any]]:
+    excluded = {label.casefold() for label in (excluded_labels or set())}
+    controls = []
+    for control in _structural_controls(capture):
+        lowered = control["label"].casefold()
+        if lowered in _DENIED_EXACT_LABELS or lowered in excluded:
+            continue
+        if any(part in lowered for part in _DENIED_LABEL_PARTS):
+            continue
+        controls.append({**control, "label": control["label"][:100]})
     controls.sort(key=lambda item: (item["role"] not in {"TabItem", "PageTab"}, item["index"]))
     return controls
 
@@ -234,6 +260,40 @@ def _capture(dispatch: Callable[[str, dict], Any], app: str) -> dict[str, Any]:
                 capture["elements"] = full["elements"]
     return capture
 
+
+
+def _closed_backend_name(raw: Any) -> str:
+    """Bounded driver name for receipts; None means a host without driver selection."""
+    if raw is None:
+        return _DEFAULT_BACKEND
+    if type(raw) is str and _BACKEND_NAME.fullmatch(raw):
+        return raw
+    return "unknown"
+
+
+def _has_compatible_controls(capture: dict[str, Any]) -> bool:
+    """True when the driver exposed any control this loop can address.
+
+    Uses the same structural rules as ``_safe_controls`` but ignores label policy, so a
+    capture whose only controls are intentionally excluded keeps today's behavior.
+    """
+    return bool(_structural_controls(capture))
+
+
+def _unsupported_receipt(
+    *, reason: str, driver_action: str | None, operation_id: str, goal: str, app: str,
+    actions: list[dict[str, Any]], decisions: list[dict[str, Any]], text_calls: list[dict[str, Any]],
+    started: float, capture: dict[str, Any] | None,
+) -> dict[str, Any]:
+    receipt = _operation_receipt(
+        operation_id=operation_id, goal=goal, app=app, actions=actions,
+        decisions=decisions, text_calls=text_calls, started=started,
+        status="unsupported_capability", capture=capture, failure_phase="capability",
+    )
+    receipt["unsupported_capabilities"] = [reason]
+    if driver_action in _DRIVER_ACTIONS:
+        receipt["unsupported_driver_action"] = driver_action
+    return receipt
 
 
 def _capture_identity(capture: dict[str, Any]) -> tuple[str, str]:
@@ -830,6 +890,14 @@ def _run_computer_goal_impl(
     progress_history: list[tuple[Any, ...]] = []
     operation_remaining_deadline()
     capture = _capture(dispatch, app)
+    if not _has_compatible_controls(capture):
+        # The configured driver exposed no element with a supported role. Stop
+        # before any Jev request and before any desktop action.
+        return _unsupported_receipt(
+            reason="no_compatible_controls", driver_action=None,
+            operation_id=operation_id, goal=goal, app=app, actions=actions,
+            decisions=decisions, text_calls=text_calls, started=started, capture=capture,
+        )
     status = "step_limit"
 
     try:
@@ -1265,6 +1333,15 @@ def _run_computer_goal_impl(
                     decisions=decisions, text_calls=text_calls, started=started,
                     status="partial_failure", capture=capture, failure_phase="action_dispatch",
                 )
+            if action_result.get("ok") is not True and action_result.get("code") == "unsupported_action":
+                # Hermes reports an action the active driver cannot perform. Nothing
+                # was done, so the action is not recorded as attempted, and it is
+                # never retried through a different input path.
+                return _unsupported_receipt(
+                    reason="unsupported_action", driver_action=str(arguments.get("action")),
+                    operation_id=operation_id, goal=goal, app=app, actions=actions,
+                    decisions=decisions, text_calls=text_calls, started=started, capture=capture,
+                )
             semantic_state = _semantic_action_state(action_result)
             action_record.update(semantic_state)
             actions.append(action_record)
@@ -1361,11 +1438,14 @@ def run_computer_goal(
     allowed_hotkeys: list[str] | None = None,
     public_or_sanitized_data_ack: bool = True,
     deadline_seconds: float = DEFAULT_OPERATION_DEADLINE_SECONDS,
+    backend: str | None = None,
 ) -> dict[str, Any]:
+    """Run one bounded desktop operation; ``backend`` names the selected Hermes driver (None: host without driver selection)."""
+    backend_name = _closed_backend_name(backend)
     with request_budget_scope(
         client, MAX_OPERATION_REQUESTS, deadline_seconds=deadline_seconds
     ):
-        return _run_computer_goal_impl(
+        receipt = _run_computer_goal_impl(
             goal=goal, app=app, max_steps=max_steps, dispatch=dispatch, client=client,
             min_actions_before_done=min_actions_before_done, text_helper=text_helper,
             text_inputs=text_inputs,
@@ -1373,3 +1453,5 @@ def run_computer_goal(
             public_or_sanitized_data_ack=public_or_sanitized_data_ack,
             deadline_seconds=deadline_seconds,
         )
+        receipt["backend"] = backend_name
+        return receipt

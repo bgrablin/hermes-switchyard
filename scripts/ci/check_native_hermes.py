@@ -148,6 +148,8 @@ def inspect_native_plugin(
         raise NativeCompatibilityError("Hermes' manifest parser rejected plugin.yaml")
     if parsed_manifest.name != EXPECTED_PLUGIN or parsed_manifest.manifest_version != EXPECTED_MANIFEST_VERSION:
         raise NativeCompatibilityError("Hermes' manifest parser returned an unexpected plugin identity")
+    if getattr(parsed_manifest, "kind", "standalone") != "standalone":
+        raise NativeCompatibilityError("Hermes' manifest parser did not classify the plugin as standalone")
 
     try:
         with doctor_runtime(plugin_root) as host:
