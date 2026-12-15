@@ -79,6 +79,13 @@ body:
     validations:
       required: true
   - type: textarea
+    id: failing-check
+    attributes:
+      label: Failing check (optional)
+      description: If you already have one, name the smallest test or command that fails and paste its sanitized result line (for example a `unittest` module or `hermes plugins doctor --ci`). Maintainers replay this first.
+    validations:
+      required: false
+  - type: textarea
     id: expected
     attributes:
       label: Expected behavior

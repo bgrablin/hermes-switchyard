@@ -12,7 +12,7 @@ Changelog: internal-only — <specific reason user behavior is unchanged>
 
 ## Checks run
 
-- [ ] `"$HERMES_PYTHON" scripts/dev_check.py --json` (offline compile, portability, pinned Ruff, native `validate` / `doctor --ci` / schema & handler checks, parallel unit suite, and `evaluation/evaluate.py --validate`)
+- [ ] `"$HERMES_PYTHON" scripts/dev_check.py --json` (see `docs/CI.md` for step selection)
 - [ ] `python3 scripts/check_portability.py --history` and `python3 scripts/build_release.py --source-sha "$(git rev-parse --verify HEAD)" --output-dir <tmp>` (when touching `RELEASE_FILES` or release verification)
 - [ ] Other checks (list below, e.g. targeted `unittest`, `actionlint` / `shellcheck` for workflow edits):
 
@@ -22,6 +22,7 @@ Changelog: internal-only — <specific reason user behavior is unchanged>
 - Note when a result is synthetic only.
 - Note when a live provider or real GUI check is still pending.
 - Note when no comparative benchmark has been measured.
+- For a bug fix (skip otherwise): the failing check red before the change, the same check green after, the regression test kept, and, when a loopback script covers it, its sanitized `--json` fields (see `CONTRIBUTING.md`).
 -->
 
 ## Public-safe check

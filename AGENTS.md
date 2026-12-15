@@ -190,19 +190,28 @@ Security reports go through `SECURITY.md`, not a public issue.
 
 ## Checks
 
-From the repository root, the offline checks in `CONTRIBUTING.md` are the default:
+Run from the repository root with `"$HERMES_PYTHON"`, the Python of the pre-provisioned
+pinned Hermes virtual environment (`docs/CI.md`); plain system Python lacks `hermes-agent`
+and fails in cascades. Never use a real user profile: targeted runs need a disposable
+`HOME` and `HERMES_HOME`.
 
-- Targeted/offline unit tests (`python3 -m unittest ...`; `tests/test_ci_contracts.py`
-  needs `ruamel.yaml` and `packaging`). Note: running the **full** unit suite
-  requires the pinned native Hermes runtime (plain system Python without
-  `hermes-agent` causes cascading hosted-routing and redaction failures). Always
-  run with a fresh disposable `HERMES_HOME`, never a real user profile.
-- `python3 evaluation/evaluate.py --validate`
-- `python3 scripts/check_portability.py` (note: `--history` walks every commit in
-  `git rev-list --all` via per-file `git show`, which can take many minutes in
-  multi-branch worktrees; run it on clean checkouts or rely on CI).
-- `UV_NO_CONFIG=1 uvx --from ruff==0.11.13 ruff check .` (matches the exact CI pin).
-- `python3 scripts/build_release.py --source-sha "$(git rev-parse --verify HEAD)" --output-dir <tmp>`
-  when changing files in `RELEASE_FILES`.
+- **Default gate:** `"$HERMES_PYTHON" scripts/dev_check.py --json`, as listed in the PR
+  template. See `CONTRIBUTING.md` and `docs/CI.md` for setup and step selection.
+- **While iterating:** `"$HERMES_PYTHON" -B -m unittest discover -s tests -p 'test_<area>*.py'`.
+- **Bug reports:** follow "Fix a reported bug" in `CONTRIBUTING.md` (red replay, fix,
+  independent replay, kept regression, post-release recheck).
+- **Pull request vs release CI:** PRs run the offline compatibility matrix, Workflow lint,
+  CodeQL, the PR changelog check, and the separate Tier 1 loopback job. Release verification
+  (`release-candidate.yml`, run on demand) adds `"$HERMES_PYTHON" scripts/check_portability.py --history`
+  (every commit, which can take many minutes in a multi-branch checkout, so run it on demand
+  or rely on CI), the deterministic ZIP build, and the installed-archive checks.
+- **Shipped changes:** when changing files in `RELEASE_FILES` or other shipped surfaces,
+  build and verify the ZIP with
+  `"$HERMES_PYTHON" scripts/build_release.py --source-sha "$(git rev-parse --verify HEAD)" --output-dir <tmp>`.
+- **Changelog gate:** `"$HERMES_PYTHON" scripts/ci/check_pr_changelog.py --base <base-sha> --head HEAD`
+  requires evidence only when the PR touches shipped surfaces (`hermes_switchyard/`, bundled
+  skills, `__init__.py`, `plugin.yaml`, `desktop/`, install/setup/configuration guides). It reads
+  only Git, not the PR description, so it cannot accept a `Changelog: internal-only` rationale;
+  CI applies that rule from the PR body.
+- **Workflow edits:** the pinned `actionlint` / `ShellCheck` job must pass.
 - Tests use synthetic fixtures and must not call a live provider or a real desktop.
-  For workflow edits, the pinned `actionlint` / `ShellCheck` job must pass.
