@@ -80,6 +80,78 @@ class ReceiptSchemaTests(unittest.TestCase):
                 }
                 self.assertEqual(receipt_state.validate_receipt(receipt), valid)
 
+    def test_staging_fallback_subreasons_and_hybrid_bounds_validate_closed_set(self):
+        receipt = build_routing_receipt(_skipped_result())
+        for staging, expected in (
+            ({"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0}, True),
+            (
+                {
+                    "mode": "fallback",
+                    "reason": "pivot_fallback",
+                    "narrowed_count": 0,
+                    "fallback_reason": "no_inside_match",
+                },
+                True,
+            ),
+            (
+                {
+                    "mode": "fallback",
+                    "reason": "shortlist_miss_fallback",
+                    "narrowed_count": 0,
+                    "fallback_reason": "outside_outscored",
+                },
+                True,
+            ),
+            (
+                {
+                    "mode": "shortlist",
+                    "reason": "hybrid_shortlist_hit",
+                    "narrowed_count": 24,
+                    "fallback_reason": "outside_outscored",
+                },
+                True,
+            ),
+            (
+                {
+                    "mode": "shortlist",
+                    "reason": "hybrid_shortlist_hit",
+                    "narrowed_count": 25,
+                    "fallback_reason": "outside_outscored",
+                },
+                False,
+            ),
+            (
+                {
+                    "mode": "shortlist",
+                    "reason": "hybrid_shortlist_hit",
+                    "narrowed_count": 10,
+                    "fallback_reason": "no_inside_match",
+                },
+                False,
+            ),
+            (
+                {
+                    "mode": "fallback",
+                    "reason": "no_stage",
+                    "narrowed_count": 0,
+                    "fallback_reason": "bypass_or_empty",
+                },
+                False,
+            ),
+            (
+                {
+                    "mode": "fallback",
+                    "reason": "pivot_fallback",
+                    "narrowed_count": 0,
+                    "fallback_reason": "arbitrary",
+                },
+                False,
+            ),
+        ):
+            with self.subTest(staging=staging):
+                candidate = dict(receipt, staging=staging)
+                self.assertEqual(receipt_state.validate_receipt(candidate), expected)
+
     def test_receipt_has_stable_typed_fields_and_advisory_semantics(self):
         receipt = build_routing_receipt(_skipped_result())
         self.assertIn(receipt["terminal_state"], _TERMINAL)

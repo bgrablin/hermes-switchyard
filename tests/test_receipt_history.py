@@ -260,18 +260,55 @@ class HistoryStorageTests(_Isolated):
     def test_staging_metadata_round_trips_and_rejects_invalid_values(self):
         valid = _local_selection()
         valid["staging"] = {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 6}
+        legacy_pivot = _local_selection()
+        legacy_pivot["staging"] = {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0}
+        subreason_pivot = _local_selection()
+        subreason_pivot["staging"] = {
+            "mode": "fallback",
+            "reason": "pivot_fallback",
+            "narrowed_count": 0,
+            "fallback_reason": "outside_outscored",
+        }
+        hybrid_shortlist = _local_selection()
+        hybrid_shortlist["staging"] = {
+            "mode": "shortlist",
+            "reason": "hybrid_shortlist_hit",
+            "narrowed_count": 10,
+            "fallback_reason": "outside_outscored",
+        }
         self.assertTrue(self.append(valid, session_id="s1", turn_id="t-valid"))
+        self.assertTrue(self.append(legacy_pivot, session_id="s1", turn_id="t-legacy-pivot"))
+        self.assertTrue(self.append(subreason_pivot, session_id="s1", turn_id="t-subreason-pivot"))
+        self.assertTrue(self.append(hybrid_shortlist, session_id="s1", turn_id="t-hybrid"))
         rows = rh.read_history(data_dir=self.data)
-        self.assertEqual(rows[-1]["receipt"]["staging"], {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 6})
+        self.assertEqual(rows[0]["receipt"]["staging"], {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 6})
+        self.assertEqual(rows[1]["receipt"]["staging"], {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0})
+        self.assertEqual(
+            rows[2]["receipt"]["staging"],
+            {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0, "fallback_reason": "outside_outscored"},
+        )
+        self.assertEqual(
+            rows[3]["receipt"]["staging"],
+            {"mode": "shortlist", "reason": "hybrid_shortlist_hit", "narrowed_count": 10, "fallback_reason": "outside_outscored"},
+        )
         stats = rh.compute_stats(rows)
-        self.assertEqual(stats["staging"]["observed_turns"], 1)
-        self.assertEqual(stats["staging"]["shortlist_hits"], 1)
+        self.assertEqual(stats["staging"]["observed_turns"], 4)
+        self.assertEqual(stats["staging"]["shortlist_hits"], 2)
+        self.assertEqual(stats["staging"]["hybrid_shortlist_hits"], 1)
+        self.assertEqual(stats["staging"]["pivot_fallbacks"], 2)
+        self.assertEqual(stats["staging"]["by_fallback_reason"], {"outside_outscored": 2})
 
         for bad_staging in (
             {"mode": "unknown_mode", "reason": "shortlist_hit", "narrowed_count": 1},
             {"mode": "shortlist", "reason": "free text secret", "narrowed_count": 1},
             {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": -1},
             {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 0},
+            {"mode": "shortlist", "reason": "hybrid_shortlist_hit", "narrowed_count": 25, "fallback_reason": "outside_outscored"},
+            {"mode": "shortlist", "reason": "hybrid_shortlist_hit", "narrowed_count": 8, "fallback_reason": "no_inside_match"},
+            {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 8, "fallback_reason": "outside_outscored"},
+            {"mode": "fallback", "reason": "no_stage", "narrowed_count": 0, "fallback_reason": "no_inside_match"},
+            {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0, "fallback_reason": "raw user text"},
+            {"mode": "fallback", "reason": "pivot_fallback", "narrowed_count": 0, "fallback_reason": None},
             {"mode": "zero_rtt", "reason": "pivot_fallback", "narrowed_count": 0},
             {"mode": "zero_rtt", "reason": "zero_rtt_hit", "narrowed_count": 2},
             {"mode": "fallback", "reason": "zero_rtt_hit", "narrowed_count": 0},

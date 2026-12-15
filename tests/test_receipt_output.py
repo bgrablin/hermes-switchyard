@@ -48,14 +48,41 @@ class ReceiptOutputTests(unittest.TestCase):
     def test_staging_shows_mode_reason_and_narrowing_when_present(self):
         receipt = _hosted_receipt()
         self.assertNotIn("Staging:", format_routing_receipt(receipt))
-        for mode, reason, narrowed, expected in (
-            ("zero_rtt", "zero_rtt_hit", 1, "zero rtt (zero rtt hit, narrowed to 1 candidate)"),
-            ("shortlist", "shortlist_hit", 12, "shortlist (shortlist hit, narrowed to 12 candidates)"),
-            ("fallback", "no_stage", 0, "fallback (no stage)"),
-            ("fallback", "shortlist_miss_fallback", 0, "fallback (shortlist miss fallback)"),
+        for staging, expected in (
+            (
+                {"mode": "zero_rtt", "reason": "zero_rtt_hit", "narrowed_count": 1},
+                "zero rtt (zero rtt hit, narrowed to 1 candidate)",
+            ),
+            (
+                {"mode": "shortlist", "reason": "shortlist_hit", "narrowed_count": 12},
+                "shortlist (shortlist hit, narrowed to 12 candidates)",
+            ),
+            (
+                {
+                    "mode": "shortlist",
+                    "reason": "hybrid_shortlist_hit",
+                    "narrowed_count": 10,
+                    "fallback_reason": "outside_outscored",
+                },
+                "shortlist (hybrid shortlist hit: outside outscored, narrowed to 10 candidates)",
+            ),
+            ({"mode": "fallback", "reason": "no_stage", "narrowed_count": 0}, "fallback (no stage)"),
+            (
+                {
+                    "mode": "fallback",
+                    "reason": "pivot_fallback",
+                    "narrowed_count": 0,
+                    "fallback_reason": "no_inside_match",
+                },
+                "fallback (pivot fallback: no inside match)",
+            ),
+            (
+                {"mode": "fallback", "reason": "shortlist_miss_fallback", "narrowed_count": 0},
+                "fallback (shortlist miss fallback)",
+            ),
         ):
-            with self.subTest(mode=mode):
-                staged = dict(receipt, staging={"mode": mode, "reason": reason, "narrowed_count": narrowed})
+            with self.subTest(staging=staging):
+                staged = dict(receipt, staging=staging)
                 self.assertIn(f"Staging: {expected}", format_routing_receipt(staged).splitlines())
 
     def test_partial_cost_is_labeled_incomplete_on_hosted_error(self):
