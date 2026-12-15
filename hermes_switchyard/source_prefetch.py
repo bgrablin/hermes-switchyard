@@ -11,6 +11,7 @@ from typing import Any
 from .source_find import MAX_QUERY_CHARS, locate
 from .source_bundle import MAX_FILES, locate_many
 from .egress import source_lookup_needs_local_handling
+from .session_disposal import DeletedSessions
 
 _NAMED_SOURCE = re.compile(
     r"^In\s+(?:`([^`\n]+)`|\"([^\"\n]+)\"|([^\s,]+)),?\s+"
@@ -148,17 +149,19 @@ def request_sources(message: Any) -> list[str] | None:
     return filenames
 
 
-def build_hook(*, enabled: bool, root: str, standing_ack: bool, client_factory: Any):
+def build_hook(*, enabled: bool, root: str, standing_ack: bool, client_factory: Any,
+               deleted_sessions: DeletedSessions | None = None):
     """Never cache evidence; suppress the 256 most recent eligible lookup keys."""
     consumed: OrderedDict[tuple[str, ...], None] = OrderedDict()
     refused: set[tuple[str, ...]] = set()
+    retired_sessions = deleted_sessions or DeletedSessions()
     refusal_capacity_reached = False
     lock = threading.Lock()
 
     def refuse(scope):
         nonlocal refusal_capacity_reached
         with lock:
-            if scope in refused:
+            if scope[0] in retired_sessions or scope in refused:
                 return
             if len(refused) >= 256:
                 # Never forget a refusal to make room. At capacity, leave all
@@ -169,7 +172,7 @@ def build_hook(*, enabled: bool, root: str, standing_ack: bool, client_factory: 
 
     def consume(scope, key):
         with lock:
-            if refusal_capacity_reached or scope in refused or key in consumed:
+            if scope[0] in retired_sessions or refusal_capacity_reached or scope in refused or key in consumed:
                 return False
             consumed[key] = None
             while len(consumed) > 256:
@@ -224,11 +227,20 @@ def build_hook(*, enabled: bool, root: str, standing_ack: bool, client_factory: 
             # Publication and refusal share a linearization point. A refusal
             # observed while locate was in flight must suppress its result.
             with lock:
-                if refusal_capacity_reached or scope in refused:
+                if scope[0] in retired_sessions or refusal_capacity_reached or scope in refused:
                     return None
                 return output
         except Exception:  # optional prefetch must never block normal Hermes work
             return None
 
+    def dispose_sessions(session_ids: frozenset[str]) -> None:
+        """Release turn keys once the entire deleted session is suppressed."""
+        with lock:
+            retired_sessions.update(session_ids)
+            for key in [k for k in consumed if k[0] in session_ids]:
+                consumed.pop(key, None)
+            refused.difference_update([scope for scope in refused if scope[0] in session_ids])
+
+    setattr(hook, "dispose_sessions", dispose_sessions)
     return hook
 

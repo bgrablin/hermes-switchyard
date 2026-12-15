@@ -52,6 +52,7 @@ from .effort_capabilities import (
 )
 from .egress_redaction import REDACTION_UNAVAILABLE_REASON, redact_for_jev
 from .routing import _choice_metrics, _criteria, _decision_metadata, _noul_score
+from .session_disposal import DeletedSessions
 from .trivial_turn import is_effort_trivial_turn
 
 DEFAULT_EFFORT = "medium"
@@ -187,12 +188,15 @@ _LAST_REGISTRATION: dict[str, Any] = {
     "reason": "register_reasoning_effort_adapter_not_called",
     "enabled": False,
 }
-_LAST_RECEIPT: dict[str, Any] = {
+_EMPTY_RECEIPT: dict[str, Any] = {
     "effort": DEFAULT_EFFORT,
     "reason_code": "default_no_prior",
     "applied": False,
     "source": "uninitialized",
 }
+_LAST_RECEIPT = dict(_EMPTY_RECEIPT)
+_LAST_RECEIPT_LOCK = threading.Lock()
+_LAST_RECEIPT_OWNER: weakref.ReferenceType[ReasoningEffortController] | None = None
 
 
 def mark_composed_llm_request_registered() -> dict[str, Any]:
@@ -1857,6 +1861,7 @@ class ReasoningEffortController:
         client_identity: Callable[[], Any] | None = None,
         capability_resolver: EffortCapabilitiesResolver | None = None,
         capability_lookup: EffortLookupPort | None = None,
+        deleted_sessions: DeletedSessions | None = None,
     ) -> None:
         self.enabled = enabled is True
         # Deprecated: the fallback is always the request's own level.
@@ -1901,8 +1906,9 @@ class ReasoningEffortController:
         self._mode_seq = 0
         # Leaf lock: taken while a state lock is held, so it must never wait on another lock.
         self._mode_seq_lock = threading.Lock()
-        self._task_states: OrderedDict[str, _SessionEffortState] = OrderedDict()
-        self._foreground_tasks: OrderedDict[str, None] = OrderedDict()
+        self._task_states: OrderedDict[str, tuple[str, _SessionEffortState]] = OrderedDict()
+        self._foreground_tasks: OrderedDict[str, str] = OrderedDict()
+        self._retired_sessions = deleted_sessions or DeletedSessions()
         # Scope (task ID, else session ID) -> (turn ID, captured current-turn message).
         # Holds only the scanned, bounded excerpt of the latest turn per scope.
         self._turn_tasks: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
@@ -1913,8 +1919,11 @@ class ReasoningEffortController:
         self._turn_receipts_lock = threading.Lock()
         # Scope -> (last turn ID, user turn count) for the metadata-only turn_index.
         self._turn_index: OrderedDict[str, tuple[str, int]] = OrderedDict()
+        self._scope_sessions: OrderedDict[str, str] = OrderedDict()
         # Hermes api_request_id -> the effort this plugin sent, for post_api_request usage.
         self._request_usage: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._deleted_records: deque[tuple[contextvars.Context, list[dict[str, Any]]]] = deque()
+        self._deleted_record_writer: threading.Thread | None = None
         # Set when post_api_request is registered: a foreground decision record waits for its
         # request's usage (prompt-cache tokens) and is written when it arrives or is evicted.
         self.defer_records_for_usage = False
@@ -1936,6 +1945,71 @@ class ReasoningEffortController:
         return route_deadline_seconds(endpoint)
 
     # -- current-turn capture --------------------------------------------------
+
+    def dispose_sessions(self, session_ids: frozenset[str]) -> None:
+        """Drop resident effort state and hand deferred records to the local writer."""
+        global _LAST_RECEIPT, _LAST_RECEIPT_OWNER
+        with self._registry_lock:
+            self._retired_sessions.update(session_ids)
+            for session in session_ids:
+                self._sessions.pop(session, None)
+                self._pending_modes.pop(session, None)
+            for task in [task for task, owner in self._foreground_tasks.items() if owner in session_ids]:
+                del self._foreground_tasks[task]
+            for task in [task for task, (owner, _) in self._task_states.items() if owner in session_ids]:
+                del self._task_states[task]
+            for key in [key for key, owner in self._key_to_session.items() if owner in session_ids]:
+                del self._key_to_session[key]
+                self._pending_modes.pop(key, None)
+        with self._turn_tasks_lock:
+            scopes = {
+                scope
+                for scope in self._turn_tasks.keys() | self._turn_index.keys() | self._scope_sessions.keys()
+                if self._scope_sessions.get(scope, scope) in session_ids
+            }
+            for scope in scopes:
+                self._turn_tasks.pop(scope, None)
+                self._turn_index.pop(scope, None)
+                self._scope_sessions.pop(scope, None)
+        with self._turn_receipts_lock:
+            for turn in [turn for turn, entry in self._turn_receipts.items() if entry.get("session") in session_ids]:
+                self._turn_receipts.pop(turn, None)
+            records = []
+            for request in [request for request, item in self._request_usage.items() if item.get("session") in session_ids]:
+                pending = self._request_usage.pop(request)
+                if "record" in pending:
+                    records.append(pending["record"])
+            if records:
+                self._deleted_records.append((contextvars.copy_context(), records))
+                if self._deleted_record_writer is None:
+                    # Finish accepted accounting even if a standalone delete command exits.
+                    writer = threading.Thread(target=self._drain_deleted_records, daemon=False,
+                                              name="switchyard-effort-receipts")
+                    try:
+                        writer.start()
+                    except RuntimeError:
+                        pass  # The existing unload/exit flush can drain the queued records.
+                    else:
+                        self._deleted_record_writer = writer
+        with _LAST_RECEIPT_LOCK:
+            if (_LAST_RECEIPT_OWNER is not None and _LAST_RECEIPT_OWNER() is self
+                    and _LAST_RECEIPT.get("session_id") in session_ids):
+                _LAST_RECEIPT = dict(_EMPTY_RECEIPT)
+                _LAST_RECEIPT_OWNER = None
+
+    def _drain_deleted_records(self) -> None:
+        while True:
+            with self._turn_receipts_lock:
+                if not self._deleted_records:
+                    self._deleted_record_writer = None
+                    return
+                context, records = self._deleted_records.popleft()
+            context.run(self._write_records, records)
+            del context, records
+
+    def _write_records(self, records: list[dict[str, Any]]) -> None:
+        for record in records:
+            self._write_record(record)
 
     @staticmethod
     def _capture_scope(*, session_id: Any, task_id: Any) -> str | None:
@@ -1961,6 +2035,9 @@ class ReasoningEffortController:
         turn = _turn_key(turn_id)
         if scope is None or turn is None:
             return False
+        session_key = _identifier(session_id)
+        if (session_key or scope) in self._retired_sessions:
+            return False
         excerpt, scan_reason = _task_scan(user_message)
         metadata = None
         if scan_reason == REDACTION_UNAVAILABLE_REASON:
@@ -1968,6 +2045,13 @@ class ReasoningEffortController:
             metadata = request_metadata(user_message)
             scan_reason = None if metadata is not None else scan_reason
         with self._turn_tasks_lock:
+            if (session_key or scope) in self._retired_sessions:
+                return False
+            if session_key is not None:
+                self._scope_sessions[scope] = session_key
+                self._scope_sessions.move_to_end(scope)
+                while len(self._scope_sessions) > _TURN_TASK_LIMIT:
+                    self._scope_sessions.popitem(last=False)
             self._capture_seq += 1
             last_turn, count = self._turn_index.get(scope, (None, 0))
             if last_turn != turn:
@@ -2026,7 +2110,7 @@ class ReasoningEffortController:
                     return None
                 if parent_session_id is not _MISSING:
                     # The host sent the field and it is empty: this is the foreground turn.
-                    self.mark_foreground_task(task_id)
+                    self.mark_foreground_task(task_id, session_id=session_id)
                 self.capture_user_message(
                     user_message, session_id=session_id, task_id=task_id, turn_id=turn_id
                 )
@@ -2036,7 +2120,7 @@ class ReasoningEffortController:
 
         return on_pre_llm_call
 
-    def mark_foreground_task(self, task_id: Any) -> None:
+    def mark_foreground_task(self, task_id: Any, *, session_id: Any = None) -> None:
         """Record *task_id* as a foreground task.
 
         Hermes fires ``pre_llm_call`` once per user turn, after turn-start compression and
@@ -2049,10 +2133,14 @@ class ReasoningEffortController:
         task = _identifier(task_id)
         if task is None:
             return
+        session = _identifier(session_id)
         with self._registry_lock:
+            owner = session or self._foreground_tasks.get(task, task)
+            if owner in self._retired_sessions:
+                return
             if task in self._task_states:
                 return  # an earlier request already labeled this task as delegated
-            self._foreground_tasks[task] = None
+            self._foreground_tasks[task] = owner
             self._foreground_tasks.move_to_end(task)
             while len(self._foreground_tasks) > _TASK_STATE_LIMIT:
                 self._foreground_tasks.popitem(last=False)
@@ -2062,8 +2150,12 @@ class ReasoningEffortController:
         scope = self._capture_scope(session_id=session_id, task_id=task_id)
         if scope is None:
             return
+        session = _identifier(session_id)
         turn = _turn_key(turn_id)
         with self._turn_tasks_lock:
+            owner = self._scope_sessions.get(scope, scope)
+            if (session or owner) in self._retired_sessions or (session is not None and session != owner):
+                return
             entry = self._turn_tasks.get(scope)
             if entry is not None and (turn is None or entry[0] == turn):
                 del self._turn_tasks[scope]
@@ -2100,7 +2192,7 @@ class ReasoningEffortController:
                 self._sessions[key] = state
             return state
 
-    def _resolve(self, *, session_id: Any, task_id: Any, bind: bool) -> tuple[str, _SessionEffortState]:
+    def _resolve(self, *, session_id: Any, task_id: Any, bind: bool) -> tuple[str, _SessionEffortState | None]:
         """Return the receipt session key and the state that owns this request or tool call.
 
         A delegated child or background fork can share the session ID with a different task
@@ -2118,22 +2210,27 @@ class ReasoningEffortController:
         task = _identifier(task_id)
         session = _identifier(session_id)
         with self._registry_lock:
+            owner = session or self._foreground_tasks.get(task, key)
+            if owner in self._retired_sessions:
+                return key, None
             if task is not None and session is not None and task != session and not (
                 task in self._foreground_tasks
                 or task in self._pending_modes
                 or task == self.session_env("HERMES_SESSION_KEY").strip()
             ):
-                state = self._task_states.get(task)
-                if state is None:
+                entry = self._task_states.get(task)
+                if entry is None:
                     state = _SessionEffortState(self.mode)
                     state.delegated = True
-                    self._task_states[task] = state
+                else:
+                    _, state = entry
+                self._task_states[task] = (session, state)
                 self._task_states.move_to_end(task)
                 while len(self._task_states) > _TASK_STATE_LIMIT:
                     self._task_states.popitem(last=False)
                 return key, state
             if task is not None:
-                self._foreground_tasks[task] = None
+                self._foreground_tasks[task] = owner
                 self._foreground_tasks.move_to_end(task)
                 while len(self._foreground_tasks) > _TASK_STATE_LIMIT:
                     self._foreground_tasks.popitem(last=False)
@@ -2205,6 +2302,8 @@ class ReasoningEffortController:
         task_id: Any = None,
     ) -> None:
         _, state = self._resolve(session_id=session_id, task_id=task_id, bind=False)
+        if state is None:
+            return
         with state.lock:
             summary = summarize_tool_outcome(
                 tool_name=outcome.get("tool") or outcome.get("tool_name"),
@@ -2230,11 +2329,14 @@ class ReasoningEffortController:
                 state.turn_wrote = True
 
     def _publish(self, receipt: Mapping[str, Any], state: _SessionEffortState) -> dict[str, Any]:
-        global _LAST_RECEIPT
+        global _LAST_RECEIPT, _LAST_RECEIPT_OWNER
         payload = dict(receipt)
         # Host request identity for post_api_request usage; kept out of receipts and records.
         api_request_id = payload.pop("_api_request_id", None)
-        _LAST_RECEIPT = dict(payload)
+        with _LAST_RECEIPT_LOCK:
+            if payload.get("session_id") not in self._retired_sessions:
+                _LAST_RECEIPT = dict(payload)
+                _LAST_RECEIPT_OWNER = weakref.ref(self)
         state.last_choice = dict(payload)
         if (
             payload.get("effort") in ALLOWED_EFFORTS
@@ -2300,12 +2402,16 @@ class ReasoningEffortController:
         if turn is None:
             return
         reason = receipt.get("reason_code")
+        session = _identifier(receipt.get("session_id"))
         route_pass = reason in {"no_host_effort", "no_room"} and receipt.get("mode") != "pinned"
         known_effort = requested in ALLOWED_EFFORTS and sent in ALLOWED_EFFORTS
         with self._turn_receipts_lock:
+            if session in self._retired_sessions:
+                return
             entry = self._turn_receipts.get(turn)
             if entry is None:
                 entry = {
+                    "session": session,
                     "requested": requested, "sent": [], "jev_calls": 0, "jev_ms": 0.0, "cached": 0,
                     "kept": None, "metadata_only": False, "lowered": 0, "measured": 0,
                     "metric": None, "saved": 0, "local": 0, "timeouts": 0,
@@ -2453,6 +2559,8 @@ class ReasoningEffortController:
         defer = self.defer_records_for_usage and self.record_decision is not None and turn is not None
         flushed: list[dict[str, Any]] = []
         with self._turn_receipts_lock:
+            if session in self._retired_sessions:
+                return False
             existing = self._request_usage.get(request_id)
             if existing is not None and "record" in existing:
                 flushed.append(existing.pop("record"))
@@ -2510,8 +2618,10 @@ class ReasoningEffortController:
         """Write decision records still waiting for usage (plugin unload / exit)."""
         with self._turn_receipts_lock:
             pending = [item.pop("record") for item in self._request_usage.values() if "record" in item]
-        for record in pending:
-            self._write_record(record)
+            deleted, self._deleted_records = self._deleted_records, deque()
+        self._write_records(pending)
+        for context, records in deleted:
+            context.run(self._write_records, records)
 
     def record_request_usage(self, api_request_id: Any, usage: Any) -> None:
         """Apply measured token usage for one request that this plugin saw.
@@ -2533,9 +2643,13 @@ class ReasoningEffortController:
             record = pending["record"]
             record.update(cache_tokens)
             self._write_record(record)
+        session_id = _identifier(pending.get("session"))
+        if session_id in self._retired_sessions:
+            return
         if not isinstance(usage, Mapping):
             return
-        state = self._sessions.get(str(pending["session"])) if pending.get("session") else None
+        with self._registry_lock:
+            state = self._sessions.get(str(pending["session"])) if pending.get("session") else None
         if state is not None and sum(cache_tokens.values()) >= WARM_CACHE_LATCH_TOKENS:
             # A cached (read or just written) prefix this large is warm: hold the effort level,
             # unless the session already switched routes/models or reset its cache window.
@@ -2573,6 +2687,8 @@ class ReasoningEffortController:
             state.saved[metric] = state.saved.get(metric, 0) + delta
         turn = pending.get("turn")
         with self._turn_receipts_lock:
+            if session_id in self._retired_sessions:
+                return
             entry = self._turn_receipts.get(turn) if turn else None
             if entry is not None and entry["metric"] in (None, metric):
                 entry["metric"] = metric
@@ -2613,6 +2729,8 @@ class ReasoningEffortController:
         """Set ``auto`` or ``pinned`` for one session (the current one by default)."""
         wanted = normalize_mode(mode)
         if session_id is not None:
+            if _identifier(session_id) in self._retired_sessions:
+                return {"ok": False, "reason": "session_deleted", "mode": wanted}
             existing, pending_keys = (session_id if session_id in self._sessions else None), [session_id]
         else:
             existing, pending_keys = self._command_session()
@@ -2621,10 +2739,17 @@ class ReasoningEffortController:
             if not pending_keys:
                 return {"ok": False, "reason": "session_unknown", "mode": wanted}
             with self._registry_lock:
+                if any(_identifier(k) in self._retired_sessions for k in pending_keys):
+                    return {"ok": False, "reason": "session_deleted", "mode": wanted}
                 for key in pending_keys:
                     self._pending_modes[key] = (seq, wanted)
             return {"ok": True, "pending": True, "mode": wanted, "session_id": pending_keys[0]}
-        state = self._sessions[existing]
+        with self._registry_lock:
+            if _identifier(existing) in self._retired_sessions:
+                return {"ok": False, "reason": "session_deleted", "mode": wanted}
+            state = self._sessions.get(existing)
+        if state is None:
+            return {"ok": False, "reason": "session_unknown", "mode": wanted}
         with state.lock:
             self._apply_mode(state, wanted, seq)
         return {"ok": True, "pending": False, "mode": wanted, "session_id": existing}
@@ -2979,6 +3104,8 @@ class ReasoningEffortController:
         api_mode = context.get("api_mode")
         base_url = context.get("base_url")
         key, state = self._resolve(session_id=session_id, task_id=task_id, bind=True)
+        if state is None:
+            return None
         base = {"session_id": key, "model": str(model) if model else None, "mode": state.mode}
         if turn_id is not None:
             base["turn_id"] = turn_id
@@ -3370,6 +3497,9 @@ class ReasoningEffortController:
             capabilities=capabilities,
             capability_resolver=self._capabilities,
         )
+        # Keep accounting for a completed decision without claiming a discarded rewrite.
+        if receipt.get("session_id") in self._retired_sessions:
+            return self._unchanged(state, reason="session_deleted", requested=requested, base=receipt)
         receipt["applied"] = self._effort_changed(raw_request, modified, provider, api_mode)
         if modified == dict(raw_request):
             receipt["source"] = "host_request_unchanged"
@@ -3377,6 +3507,9 @@ class ReasoningEffortController:
             return None
         receipt["source"] = "llm_request_middleware" if receipt["applied"] else "wire_sanitization"
         self._publish(receipt, state)
+        # The local writer can finish after deletion. Leave receipt stripping to the caller.
+        if receipt.get("session_id") in self._retired_sessions:
+            return None
         return {
             "request": modified,
             "source": "hermes-switchyard",
@@ -4278,6 +4411,8 @@ def register_reasoning_effort_adapter(
     receipt_line: Any = None,
     client_identity: Callable[[], Any] | None = None,
     register_llm_request: bool = True,
+    on_controller: Callable[[ReasoningEffortController], None] | None = None,
+    deleted_sessions: DeletedSessions | None = None,
 ) -> dict[str, Any]:
     """Register llm_request middleware, turn and tool hooks, and ``/switchyard``.
 
@@ -4348,6 +4483,7 @@ def register_reasoning_effort_adapter(
         step_adaptation=settings["step_adaptation"],
         receipt_mode=settings["receipt_mode"],
         client_identity=client_identity,
+        deleted_sessions=deleted_sessions,
     )
     _ACTIVE_LLM_REQUEST_CALLBACK = controller.on_llm_request
     register_middleware = getattr(ctx, "register_middleware", None)
@@ -4439,5 +4575,7 @@ def register_reasoning_effort_adapter(
     }
     # Keep the live controller on the function for tests; never put it in receipts.
     register_reasoning_effort_adapter.last_controller = controller  # type: ignore[attr-defined]
+    if callable(on_controller):
+        on_controller(controller)
     _LAST_REGISTRATION = dict(receipt)
     return receipt

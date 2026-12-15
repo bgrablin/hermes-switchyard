@@ -236,6 +236,12 @@ All six runtime switches default to `false` and add no listeners when off. Guide
 | `public_or_sanitized_data_ack` | `true` | Your standing agreement that inputs to explicit Jev tools, default-on `predictive_field_projection`, `predictive_skill_staging`, `cache_locked_compaction` registration, and opt-in `speculative_verification`, `cohort_delegation_routing`, and `adaptive_reasoning_effort` are public or sanitized. `false` refuses all of those hosted Jev calls; also set `automatic_skill_public_or_sanitized_data_ack: false` (or `automatic_skill_routing_mode: local_only`) to stop hosted automatic skill routing. A tool caller can also refuse a single call. |
 | `defer_switchyard_tool_schemas` | `false` | Experimental opt-in. When `true`, registers `llm_request` middleware (Hermes deep-copies requests per middleware) to hide the six decision-tool descriptions on turns that will not use them. Toggling tool schemas mid-session can invalidate provider prompt caches. Leave off unless you understand the trade-off. |
 
+## Conversation deletion
+
+When Hermes delivers `on_session_delete` after a committed removal in the same process and profile, Switchyard clears the removed sessions' in-memory state and cancels their queued background work. It ignores soft archives. The local writer attempts to save pending effort receipts in `effort-history.jsonl`. Lock contention or a write failure can leave gaps. Hermes owns conversation and provider storage. Switchyard retains its local histories.
+
+When plugin hooks are enabled, standalone CLI deletes notify plugins in the CLI process only. Owner-routed bulk deletes and prunes can notify the gateway owner. Safe workers skip plugin dispatch. Cleanup depends on Hermes delivering the hook to the process holding Switchyard state.
+
 ## Settings that do not exist
 
 The Research Navigator (F1) and DOM Progress & Recovery (F2) prototypes failed their release evaluations and are **not** in this release. Do not copy their settings from the old pull requests.

@@ -38,6 +38,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
@@ -50,6 +51,7 @@ from .client import hosted_error_detail, request_budget_scope
 from .egress_redaction import redact_for_jev
 from .host_compat import context_compressor_base, host_cache_phase
 from .reasoning_effort_adapter import _effort_scan_reason
+from .session_disposal import DeletedSessions
 from .tool_history import _is_safe_directory, _is_safe_regular_file
 
 ENGINE_NAME = "switchyard-cache-locked"
@@ -471,7 +473,8 @@ class _SharedScorer:
                  service: AsyncDecisionService | None, clock: Callable[[], float],
                  send_excerpts: bool, excerpts_allowed: Callable[[], bool] | None,
                  history_path: Path | str | None = None,
-                 history_service: AsyncDecisionService | None = None) -> None:
+                 history_service: AsyncDecisionService | None = None,
+                 deleted_sessions: DeletedSessions | None = None) -> None:
         self.client_factory = client_factory
         self.enabled = enabled
         self.clock = clock
@@ -492,6 +495,9 @@ class _SharedScorer:
         # block_id -> (kind, retention), or None for a block that must stay local.
         self.scores: OrderedDict[str, tuple[str, int] | None] = OrderedDict()
         self.in_flight: set[str] = set()
+        self._retired_sessions = deleted_sessions or DeletedSessions()
+        self._block_sessions: dict[str, str] = {}
+        self._engines: weakref.WeakSet[CacheLockedContextEngine] = weakref.WeakSet()
         self.counts = dict.fromkeys((
             "warm_deferrals", "cold_proactive_triggers", "extractive_compactions", "fallback_compactions",
             "blocks_scored", "tombstones_written", "jev_calls", "jev_errors", "batches_dropped",
@@ -559,34 +565,73 @@ class _SharedScorer:
         except Exception:
             pass
 
-    def remember(self, block_id: str, value: tuple[str, int] | None) -> None:
+    def is_retired(self, session_scope: str | None) -> bool:
+        return session_scope in self._retired_sessions
+
+    def dispose_sessions(self, session_ids: frozenset[str]) -> None:
+        """Clear cached block scores and reset live engine handles for deleted sessions."""
         with self.lock:
+            self._retired_sessions.update(session_ids)
+            for block in [block for block, owner in self._block_sessions.items() if owner in session_ids]:
+                del self._block_sessions[block]
+                self.scores.pop(block, None)
+                self.in_flight.discard(block)
+            engines = tuple(self._engines)
+        self.service.cancel_where(
+            lambda key: isinstance(key, tuple)
+            and len(key) == 3
+            and key[0] == "cache_locked_batch"
+            and key[1] in session_ids
+        )
+        for engine in engines:
+            engine._dispose_session(session_ids)
+
+    def remember(
+        self,
+        block_id: str,
+        value: tuple[str, int] | None,
+        *,
+        session_scope: str | None = None,
+    ) -> None:
+        with self.lock:
+            if self.is_retired(session_scope):
+                return
+            if session_scope is not None:
+                self._block_sessions[block_id] = session_scope
             self.scores[block_id] = value
             self.scores.move_to_end(block_id)
             while len(self.scores) > MAX_SCORED_BLOCKS:
-                self.scores.popitem(last=False)
+                evicted, _ = self.scores.popitem(last=False)
+                if evicted not in self.in_flight:
+                    self._block_sessions.pop(evicted, None)
 
     def score(self, block_id: str) -> tuple[str, int] | None:
         with self.lock:
             return self.scores.get(block_id)
 
-    def claim(self, block_id: str) -> bool:
+    def claim(self, block_id: str, *, session_scope: str | None = None) -> bool:
         """Reserve an unscored block for one batch; False when known or already queued."""
         with self.lock:
-            if block_id in self.scores or block_id in self.in_flight:
+            if self.is_retired(session_scope) or block_id in self.scores or block_id in self.in_flight:
                 return False
+            if session_scope is not None:
+                self._block_sessions[block_id] = session_scope
             self.in_flight.add(block_id)
             return True
 
     def release(self, block_ids: list[str]) -> None:
         with self.lock:
             self.in_flight.difference_update(block_ids)
+            for block_id in block_ids:
+                if block_id not in self.scores:
+                    self._block_sessions.pop(block_id, None)
 
     def score_batch(self, blocks: list[dict[str, Any]], block_ids: list[str],
-                    session_id: str | None = None) -> None:
+                    session_id: str | None = None, session_scope: str | None = None) -> None:
         event: tuple[str, dict[str, Any]] | None = None
+        scope = session_scope if session_scope is not None else session_id
         try:
-            if not self.enabled():
+            if not self.enabled() or self.is_retired(scope):
                 return
             questions: dict[str, dict[str, Any]] = {}
             for i in range(len(blocks)):
@@ -637,14 +682,14 @@ class _SharedScorer:
                     # Do not keep resubmitting the same rejected prefix on every turn.
                     # A local-only entry is never eligible for a tombstone.
                     for block_id in block_ids:
-                        self.remember(block_id, None)
+                        self.remember(block_id, None, session_scope=scope)
                 self.count("jev_errors")
                 event = ("batch_error", {"jev_calls": int(called), "jev_errors": 1,
                                          "payload_mode": payload_mode if called else None,
                                          "hosted_error_detail": detail})
                 return
             for block_id, score in scores:
-                self.remember(block_id, score)
+                self.remember(block_id, score, session_scope=scope)
             self.count("blocks_scored", len(scores))
             event = ("batch_scored", {"blocks_scored": len(scores), "jev_calls": 1, "payload_mode": payload_mode})
         finally:
@@ -685,6 +730,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
         excerpts_allowed: Callable[[], bool] | None = None,
         history_path: Path | str | None = None,
         history_service: AsyncDecisionService | None = None,
+        deleted_sessions: DeletedSessions | None = None,
         _shared: _SharedScorer | None = None,
     ) -> None:
         if _shared is None:
@@ -692,7 +738,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
                 raise ValueError("client_factory is required")
             _shared = _SharedScorer(
                 client_factory, enabled, service, clock, send_excerpts, excerpts_allowed,
-                history_path, history_service=history_service,
+                history_path, history_service=history_service, deleted_sessions=deleted_sessions,
             )
         if _INHERITS_COMPRESSOR:
             # Model and window arrive later through update_model(); quiet keeps construction silent.
@@ -705,21 +751,24 @@ class CacheLockedContextEngine(_ContextEngineBase):
         self.cold_proactive_ratio = cold_proactive_ratio
         # A CacheWindow, its payload, or an agent Hermes' prompt-cache clock can read; None = own estimate.
         self.cache_clock_source: Any = None
-        self.last_prompt_tokens = 0
-        self.last_completion_tokens = 0
-        self.last_total_tokens = 0
         self.context_length = 0  # set before threshold_tokens: no model-metadata probe before update_model()
         self.threshold_tokens = 0
-        self.compression_count = 0
         self.threshold_percent = 0.75
         self.protect_first_n = 3
         self.protect_last_n = 6
         self.emit_automatic_compaction_status = True
         self.model = self.base_url = self.provider = self.api_mode = ""
         self.api_key = ""
+        self._state_lock = threading.Lock()
         self._reset_cache_state()
+        with self._shared.lock:
+            self._shared._engines.add(self)
 
-    def _reset_cache_state(self) -> None:
+    def _reset_cache_state(self, *, keep_scope: bool = False) -> None:
+        self.last_prompt_tokens = 0
+        self.last_completion_tokens = 0
+        self.last_total_tokens = 0
+        self.compression_count = 0
         self.last_cache_read_tokens = 0
         self.last_cache_write_tokens = 0
         self.last_cache_hit_ratio = 0.0
@@ -729,11 +778,18 @@ class CacheLockedContextEngine(_ContextEngineBase):
         self._last_cache_tokens = 0
         # blocks_scored when a cold pass below the stock threshold last ran; retry only on new scores.
         self._cold_pass_scored = -1
-        self._session_scope = f"eng-{id(self)}-{self._shared.clock()}"
+        if not keep_scope:
+            self._session_scope = f"eng-{id(self)}-{self._shared.clock()}"
         # The Hermes session id for history records; the internal scope above is never recorded.
         self._history_session_id: str | None = None
         # (decision, prompt tokens, responses seen) of the last recorded deferral or trigger.
         self._last_phase_key: tuple[str, Any, int] | None = None
+
+    def _dispose_session(self, session_ids: frozenset[str]) -> None:
+        with self._state_lock:
+            if self._session_scope in session_ids:
+                self.cache_clock_source = None
+                self._reset_cache_state(keep_scope=True)
 
     # -- per-agent copies -------------------------------------------------
     @property
@@ -761,18 +817,14 @@ class CacheLockedContextEngine(_ContextEngineBase):
 
     # -- usage and triggering ------------------------------------------------
     def update_from_response(self, usage: dict[str, Any]) -> None:
+        scope = self._session_scope
+        if self._shared.is_retired(scope):
+            return
         usage = usage if isinstance(usage, dict) else {}
         prompt = _int(usage.get("prompt_tokens"))
         completion = _int(usage.get("completion_tokens"))
         total = usage.get("total_tokens")
         total = _int(total) if total is not None else prompt + completion
-        if _INHERITS_COMPRESSOR:
-            # Stock bookkeeping: the anti-thrash verdict pairs the real prompt count with the last compaction.
-            super().update_from_response(
-                {**usage, "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total})
-        self.last_prompt_tokens, self.last_completion_tokens, self.last_total_tokens = prompt, completion, total
-        if "prompt_tokens" not in usage:
-            return  # an empty usage reading says nothing about the cache
         cache_read = usage.get("cache_read_tokens")
         if cache_read is None:
             cache_read = usage.get("cache_read_input_tokens")
@@ -780,17 +832,25 @@ class CacheLockedContextEngine(_ContextEngineBase):
         if cache_write is None:
             cache_write = usage.get("cache_creation_input_tokens")
         now = self._shared.clock()
-        self.last_cache_read_tokens = _int(cache_read)
-        self.last_cache_write_tokens = _int(cache_write)
-        self.last_cache_hit_ratio = self.last_cache_read_tokens / max(prompt, 1)
-        self.last_response_ts = now
-        self.responses_seen += 1
-        # A fresh write (the first request after a compaction) leaves a warm cache just like a read.
-        cached = max(self.last_cache_read_tokens, self.last_cache_write_tokens)
-        if cached >= self.warm_cache_tokens:
-            self._last_warm_ts, self._last_cache_tokens = now, cached
-        else:
-            self._last_warm_ts, self._last_cache_tokens = None, cached
+        with self._state_lock:
+            if scope != self._session_scope or self._shared.is_retired(scope):
+                return
+            if _INHERITS_COMPRESSOR:
+                # Stock bookkeeping: the anti-thrash verdict pairs the real prompt count with the last compaction.
+                super().update_from_response(
+                    {**usage, "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total})
+            self.last_prompt_tokens, self.last_completion_tokens, self.last_total_tokens = prompt, completion, total
+            if "prompt_tokens" not in usage:
+                return  # an empty usage reading says nothing about the cache
+            self.last_cache_read_tokens = _int(cache_read)
+            self.last_cache_write_tokens = _int(cache_write)
+            self.last_cache_hit_ratio = self.last_cache_read_tokens / max(prompt, 1)
+            self.last_response_ts = now
+            self.responses_seen += 1
+            # A fresh write leaves a warm cache just like a read.
+            cached = max(self.last_cache_read_tokens, self.last_cache_write_tokens)
+            self._last_warm_ts = now if cached >= self.warm_cache_tokens else None
+            self._last_cache_tokens = cached
 
     def hard_ceiling(self) -> int:
         reserve = max(
@@ -821,6 +881,8 @@ class CacheLockedContextEngine(_ContextEngineBase):
         return "warm" if self._last_warm_ts is not None else "lukewarm"
 
     def _decide_compression(self, prompt_tokens: int | None = None) -> tuple[bool, str | None]:
+        if self._shared.is_retired(self._session_scope):
+            return False, None
         tokens = prompt_tokens if prompt_tokens is not None else max(self.last_prompt_tokens, 0)
         if self.context_length <= 0 or self.threshold_tokens <= 0:
             return False, None
@@ -870,18 +932,21 @@ class CacheLockedContextEngine(_ContextEngineBase):
         return should, None
 
     def should_compress(self, prompt_tokens: int | None = None) -> bool:
+        scope = self._session_scope
         _, decision = self._decide_compression(prompt_tokens)
         phase_event = _PHASE_EVENTS.get(decision)
-        if phase_event is None:
-            self._last_phase_key = None
-        else:
+        key = (decision, prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens,
+               self.responses_seen) if phase_event else None
+        with self._state_lock:
+            if scope != self._session_scope or self._shared.is_retired(scope):
+                return False
+            record = key != self._last_phase_key
+            self._last_phase_key = key
+        if phase_event is not None:
             counter, event = phase_event
             self._shared.count(counter)
             # Hermes re-checks one prompt size within a turn; record that decision once.
-            key = (decision, prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens,
-                   self.responses_seen)
-            if key != self._last_phase_key:
-                self._last_phase_key = key
+            if record:
                 self._record(event)
         return self.should_compress_info(prompt_tokens)[0]
 
@@ -897,17 +962,30 @@ class CacheLockedContextEngine(_ContextEngineBase):
 
     def on_session_start(self, session_id: str, **kwargs: Any) -> None:
         # Hermes 1.0 passes no clock source here; one is used only when a host or caller attaches it.
-        if isinstance(session_id, str) and session_id.strip():
-            self._session_scope = session_id.strip()
-            self._history_session_id = receipt_history.sanitize_session_id(self._session_scope)
-        source = kwargs.get("prompt_cache_window", kwargs.get("agent"))
-        if source is not None:
-            self.cache_clock_source = source
+        with self._state_lock:
+            if isinstance(session_id, str) and session_id.strip():
+                scope = session_id.strip()
+                if self._shared.is_retired(scope):
+                    if self._history_session_id is None:
+                        self._session_scope = scope
+                        self.cache_clock_source = None
+                        self._reset_cache_state(keep_scope=True)
+                    return
+                self._session_scope = scope
+                self._history_session_id = receipt_history.sanitize_session_id(scope)
+            source = kwargs.get("prompt_cache_window", kwargs.get("agent"))
+            if source is not None:
+                self.cache_clock_source = source
         super().on_session_start(session_id, **kwargs)
 
     def on_session_reset(self) -> None:
+        scope = self._session_scope
+        if self._shared.is_retired(scope):
+            return
         super().on_session_reset()
-        self._reset_cache_state()
+        with self._state_lock:
+            if scope == self._session_scope and not self._shared.is_retired(scope):
+                self._reset_cache_state()
 
     # -- off-path scoring ----------------------------------------------------
     def on_turn_complete(self, messages: list[dict[str, Any]], usage: dict[str, Any] | None = None,
@@ -916,6 +994,10 @@ class CacheLockedContextEngine(_ContextEngineBase):
         try:
             shared = self._shared
             if not isinstance(messages, list) or not shared.enabled():
+                return None
+            with self._state_lock:
+                scope, history_id = self._session_scope, self._history_session_id
+            if shared.is_retired(scope):
                 return None
             names = _tool_names(messages)
             ages = _users_after(messages)
@@ -936,8 +1018,8 @@ class CacheLockedContextEngine(_ContextEngineBase):
                 text = _text(message)
                 if not text.strip() or text.startswith(TOMBSTONE_PREFIX):
                     continue
-                block_id = _block_id(role, text, self._session_scope)
-                if not shared.claim(block_id):
+                block_id = _block_id(role, text, scope)
+                if not shared.claim(block_id, session_scope=scope):
                     continue
                 block: dict[str, Any] = {"role": role}
                 if role == "tool":
@@ -945,7 +1027,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
                 if send_excerpts:
                     excerpt = self._excerpt(text, head_tail=role != "user")
                     if excerpt is None:
-                        shared.remember(block_id, None)  # restricted or unredactable: keep local, never resend
+                        shared.remember(block_id, None, session_scope=scope)  # keep restricted blocks local
                         shared.release([block_id])
                         continue
                     block["excerpt"] = excerpt
@@ -957,12 +1039,18 @@ class CacheLockedContextEngine(_ContextEngineBase):
                 block_ids.append(block_id)
             if not blocks:
                 return None
-            key = ("cache_locked_batch", hashlib.sha256("".join(block_ids).encode("ascii")).hexdigest()[:16])
-            job = functools.partial(shared.score_batch, blocks, block_ids, session_id=self._history_session_id)
+            key = ("cache_locked_batch", scope, hashlib.sha256("".join(block_ids).encode("ascii")).hexdigest()[:16])
+            job = functools.partial(
+                shared.score_batch, blocks, block_ids,
+                session_id=history_id, session_scope=scope,
+            )
             if not shared.service.submit(key, job):
                 shared.release(block_ids)
                 shared.count("batches_dropped")
                 self._record("batch_dropped")
+            elif shared.is_retired(scope):
+                shared.service.cancel_where(lambda item: item == key)
+                shared.release(block_ids)
         except Exception:  # an observer must never affect the turn
             pass
         return None
@@ -999,6 +1087,9 @@ class CacheLockedContextEngine(_ContextEngineBase):
     def compress(self, messages: list[dict[str, Any]], current_tokens: int | None = None,
                  focus_topic: str | None = None, force: bool = False,
                  memory_context: str = "", **kwargs: Any) -> list[dict[str, Any]]:
+        scope = self._session_scope
+        if self._shared.is_retired(scope):
+            return messages
         tokens = current_tokens if current_tokens is not None else max(self.last_prompt_tokens, 0)
         # Explicit /compress (force=True) runs directly on the untombstoned transcript so a
         # focused summary never loses details to prior extractive tombstoning.
@@ -1009,7 +1100,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
             )
             if result is None:
                 return messages
-            return self._compacted(result, "fallback_compactions", strip_persistence=True, count_pass=False)
+            return self._compacted(result, "fallback_compactions", scope=scope, strip_persistence=True, count_pass=False)
         # The LLM summarizer is only for /compress or at or above the stock threshold (the hard
         # ceiling is never below it). A cold-cache pass below the threshold stays extractive.
         summarizer_allowed = tokens >= self.threshold_tokens
@@ -1028,7 +1119,7 @@ class CacheLockedContextEngine(_ContextEngineBase):
             text = _text(message)
             if not text.strip() or text.startswith(TOMBSTONE_PREFIX):
                 continue
-            score = self._shared.score(_block_id(role, text, self._session_scope))
+            score = self._shared.score(_block_id(role, text, scope))
             if score is None or score[0] not in TOMBSTONE_KINDS or score[1] > 1:
                 continue
             label = _tool_name(message, names) if role == "tool" else "assistant"
@@ -1045,23 +1136,28 @@ class CacheLockedContextEngine(_ContextEngineBase):
             self._shared.count("tombstones_written", tombstones)
         reclaimed = {"tombstones": tombstones, "reclaimed_bytes": bytes_saved}
         if not summarizer_allowed:
-            self._cold_pass_scored = self._blocks_scored()
+            scored = self._blocks_scored()
+            with self._state_lock:
+                if scope == self._session_scope and not self._shared.is_retired(scope):
+                    self._cold_pass_scored = scored
             if tombstones:
-                return self._compacted(out, "extractive_compactions", strip_persistence=True, **reclaimed)
+                return self._compacted(out, "extractive_compactions", scope=scope, strip_persistence=True, **reclaimed)
             return messages  # no-op: nothing scored to reclaim, and no LLM below the threshold
         estimated = tokens - chars_saved // 4
         fits = estimated < self.threshold_tokens or (
             tokens > 0 and estimated <= tokens * 0.8 and estimated < self.hard_ceiling())
         if tombstones and fits and not force:
-            return self._compacted(out, "extractive_compactions", strip_persistence=True, **reclaimed)
+            return self._compacted(out, "extractive_compactions", scope=scope, strip_persistence=True, **reclaimed)
+        if self._shared.is_retired(scope):
+            return messages
         result = self._summarize(out, current_tokens=tokens, focus_topic=focus_topic, force=force,
                                  memory_context=memory_context, **kwargs)
         if result is None:
             if tombstones:
-                return self._compacted(out, "extractive_compactions", strip_persistence=True, **reclaimed)
+                return self._compacted(out, "extractive_compactions", scope=scope, strip_persistence=True, **reclaimed)
             return out
         # The inherited summarizer already counted its own pass.
-        return self._compacted(result, "fallback_compactions", strip_persistence=True, count_pass=False,
+        return self._compacted(result, "fallback_compactions", scope=scope, strip_persistence=True, count_pass=False,
                                **reclaimed)
 
     def _summarize(self, messages: list[dict[str, Any]], **kwargs: Any) -> list[dict[str, Any]] | None:
@@ -1071,17 +1167,19 @@ class CacheLockedContextEngine(_ContextEngineBase):
         return super().compress(messages, **kwargs)
 
     def _compacted(self, messages: list[dict[str, Any]], counter: str,
-                   *, strip_persistence: bool = False, count_pass: bool = True,
+                   *, scope: str, strip_persistence: bool = False, count_pass: bool = True,
                    tombstones: int = 0, reclaimed_bytes: int = 0) -> list[dict[str, Any]]:
         if strip_persistence:
             for item in messages:
                 if isinstance(item, dict):
                     item.pop("_db_persisted", None)
         self._shared.count(counter)
-        if count_pass:
-            self.compression_count += 1
-        self.last_prompt_tokens = -1  # Hermes convention: compaction ran, await real usage
-        self._last_phase_key = None
+        with self._state_lock:
+            if scope == self._session_scope and not self._shared.is_retired(scope):
+                if count_pass:
+                    self.compression_count += 1
+                self.last_prompt_tokens = -1  # Hermes awaits real prompt usage after compaction.
+                self._last_phase_key = None
         # Only the bytes the tombstones removed; an LLM summary's own savings are not measured.
         self._record(_COMPACTION_EVENT_FOR[counter], tombstones_written=tombstones, reclaimed_bytes=reclaimed_bytes)
         return messages
@@ -1109,6 +1207,9 @@ class CacheLockedContextEngine(_ContextEngineBase):
             enabled = False
         return {"enabled": enabled, "registered": True, "engine_name": ENGINE_NAME,
                 "cache_ttl_seconds": self.cache_ttl_seconds, "send_excerpts": self.send_excerpts, **counts}
+
+    def dispose_sessions(self, session_ids: frozenset[str]) -> None:
+        self._shared.dispose_sessions(session_ids)
 
     def close(self) -> None:
         self._shared.close()

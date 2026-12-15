@@ -715,3 +715,20 @@ def reload_gateway_plugins(plugin_name: str = "hermes-switchyard") -> dict[str, 
         "activated_now": activated_now,
         "deferred": deferred,
     }
+
+
+def active_profile_name() -> str | None:
+    """Return the active Hermes profile name for the bound home, or None."""
+    get_hermes_home = host_attr("hermes_constants", "get_hermes_home")
+    profile_for_home = host_attr("hermes_constants", "profile_name_for_home")
+    if not callable(get_hermes_home) or not callable(profile_for_home):
+        return None
+    try:
+        resolved = profile_for_home(get_hermes_home())
+    except Exception:
+        # Host profile lookup is optional.
+        return None
+    if isinstance(resolved, str):
+        cleaned = resolved.strip()
+        return cleaned or None
+    return None

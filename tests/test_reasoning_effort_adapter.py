@@ -1026,6 +1026,44 @@ class SemanticCurrentTurnTests(unittest.TestCase):
         return final["output_config"]["effort"] if "output_config" in final else (
             final["reasoning"]["effort"] if "reasoning" in final else final.get("reasoning_effort"))
 
+    def test_deleted_session_keeps_its_cap_and_strips_legacy_receipts(self):
+        class RetiringClient(FakeClient):
+            def decide(self, *args, **kwargs):
+                reply = super().decide(*args, **kwargs)
+                controller.dispose_sessions(frozenset({"gone"}))
+                return reply
+
+        client = RetiringClient(choice="low")
+        controller, records, _ = self.make(client)
+        legacy = "Answer.\n\nswitchyard: effort high→low · local (no Jev call)"
+        for session, expected in (("gone", "high"), ("live", "low")):
+            with self.subTest(session=session):
+                capture_turn(controller, "status ping", session_id=session)
+                request = opus("high", messages=[{"role": "assistant", "content": legacy}])
+                result = controller.on_llm_request(request, session_id=session, turn_id="t1", **OPUS_ROUTE)
+                self.assertEqual(result["request"]["messages"][0]["content"], "Answer.")
+                self.assertEqual(result["request"]["output_config"]["effort"], expected)
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual([row["session_id"] for row in records if row["jev_called"]], ["gone", "live"])
+        self.assertEqual(records[0]["reason_code"], "session_deleted")
+        self.assertFalse(records[0]["applied"])
+        self.assertEqual(records[0]["effort"], "high")
+        self.assertNotIn("gone", controller._sessions)
+
+    def test_deletion_in_accounting_suppresses_the_pending_rewrite(self):
+        controller, records, _ = self.make(FakeClient(choice="low"))
+
+        def record(row):
+            records.append(row)
+            controller.dispose_sessions(frozenset({"gone"}))
+
+        controller.record_decision = record
+        capture_turn(controller, "status ping", session_id="gone")
+        result = controller.on_llm_request(opus("high"), session_id="gone", turn_id="t1", **OPUS_ROUTE)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["jev_called"])
+        self.assertIsNone(result)
+
     def test_choose_state_distinguishes_short_routine_from_short_consequential(self):
         states = []
         for text in ("status ping", "drop the prod users table"):

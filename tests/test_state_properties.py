@@ -460,6 +460,39 @@ class StagingStateProperties(HermesHomeTestCase):
                     self.assertEqual(h.stage_calls, {})
                     self.assertEqual(h.resolve("sa", "ztag3")[1], "no_stage")
 
+    def test_deletion_during_ranking_cannot_return_a_staged_hit(self) -> None:
+        h = self.make_harness()
+        h.resolve("sa", "ztag1")
+        h.post("sa", "ztag1")
+        h.queue.run_all()
+        catalog, text = SESSIONS["sa"]
+        rank = pss._rank_candidates
+
+        def retire(*args):
+            h.stager._retired_sessions.update(frozenset({"sa"}))
+            return rank(*args)
+
+        with patch.object(pss, "_rank_candidates", side_effect=retire) as ranking:
+            hit = h.stager.resolve_for_turn("sa", text, catalog, turn_id="ztag2", egress_allowed=True)
+        ranking.assert_called_once()
+        self.assertEqual(hit, ("fallback", None, None))
+        self.assertIsNone(h.stager.last_resolution("sa", turn_id="ztag2"))
+
+    def test_deletion_marked_during_client_setup_prevents_dispatch_before_disposal(self) -> None:
+        h = self.make_harness()
+        h.resolve("sa", "ztag1")
+        h.resolve("sb", "ztag2")
+        h.queue.run_all()
+        h.post("sa", "ztag1")
+        h.post("sb", "ztag2")
+        # The host hook marks all deleted IDs before invoking the first disposer.
+        # Simulate client setup finishing while an earlier disposer is still busy.
+        h.before_client = lambda: h.stager._retired_sessions.update(frozenset({"sa"}))
+        h.queue.run_all()
+        self.assertIsNone(h.before_client)
+        self.assertEqual(h.stager.status()["jev_errors"], 0)
+        self.assertEqual(set(h.stage_calls), {"ztag2"})
+
     def test_revocation_during_client_setup_prevents_dispatch_after_reenable(self) -> None:
         h = self.make_harness()
         h.resolve("sa", "ztag1")

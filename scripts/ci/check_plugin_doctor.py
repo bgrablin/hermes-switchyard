@@ -54,6 +54,7 @@ PINNED_OPT_IN_HOOK_EXCEPTIONS: frozenset[str] = frozenset({
 # Multiple default-on features share pre_llm_call and post_tool_call, so a set-only
 # check would miss dropping one of those handlers.
 PINNED_DEFAULT_HOOK_COUNTS: dict[str, int] = {
+    "on_session_delete": 1,
     "on_skill_lifecycle": 1,
     "on_tool_start": 1,
     "post_llm_call": 1,

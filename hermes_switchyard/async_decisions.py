@@ -39,28 +39,35 @@ class AsyncDecisionService:
         self._lock = threading.Lock()
         self._closed = False
         self._in_flight = 0  # counts every queued (including cancelled) and running item
-        self._queue: queue.SimpleQueue[tuple[Future[Any], Callable[[], Any]] | None] = queue.SimpleQueue()
+        self._queue: queue.SimpleQueue[Future[Any] | None] = queue.SimpleQueue()
+        self._queued_calls: dict[Future[Any], Callable[[], Any]] = {}
         self._workers: list[threading.Thread] = []
         self._entries: OrderedDict[Hashable, tuple[Future[Any], float, dict[str, Any]]] = OrderedDict()
         self._counts = dict.fromkeys(_COUNTERS, 0)
 
     def _evict(self, now: float) -> None:
         for key in [k for k, (_, at, _) in self._entries.items() if now - at > self._ttl]:
-            self._entries.pop(key)[0].cancel()
+            self._cancel_locked(self._entries.pop(key)[0])
         while len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)[1][0].cancel()
+            self._cancel_locked(self._entries.popitem(last=False)[1][0])
+
+    def _cancel_locked(self, future: Future[Any]) -> None:
+        self._queued_calls.pop(future, None)
+        future.cancel()
 
     def _worker_loop(self) -> None:
         while True:
-            item = self._queue.get()
-            if item is None:
+            future = self._queue.get()
+            if future is None:
                 return
-            future, fn = item
-            item = None
+            with self._lock:
+                fn = self._queued_calls.pop(future, None)
             try:
                 if not future.set_running_or_notify_cancel():
                     continue
                 try:
+                    # A cancelled entry loses its callable before the worker sees it.
+                    assert fn is not None
                     future.set_result(fn())
                 except BaseException as exc:  # stored on Future, never leaked
                     future.set_exception(exc)
@@ -96,13 +103,14 @@ class AsyncDecisionService:
             future: Future[Any] = Future()
             previous = self._entries.pop(key, None)
             if previous is not None:
-                previous[0].cancel()
+                self._cancel_locked(previous[0])
             self._entries[key] = (future, now, dict(metadata or {}))
             self._in_flight += 1
             self._counts["submitted"] += 1
-            self._evict(now)
             ctx = contextvars.copy_context()
-            self._queue.put((future, functools.partial(ctx.run, fn)))
+            self._queued_calls[future] = functools.partial(ctx.run, fn)
+            self._evict(now)
+            self._queue.put(future)
             return True
 
     def pop_ready(self, key: Hashable) -> tuple[Any, dict[str, Any]] | None:
@@ -173,12 +181,21 @@ class AsyncDecisionService:
             counts["pending"] = self._in_flight
             return counts
 
+    def cancel_where(self, predicate: Callable[[Hashable], bool]) -> int:
+        """Cancel and drop queued or finished entries matching *predicate*."""
+        removed = 0
+        with self._lock:
+            for key in [k for k in self._entries if predicate(k)]:
+                self._cancel_locked(self._entries.pop(key)[0])
+                removed += 1
+        return removed
+
     def shutdown(self) -> None:
         """Cancel queued work and stop workers without waiting for running calls."""
         with self._lock:
             self._closed = True
             for future, _, _ in self._entries.values():
-                future.cancel()
+                self._cancel_locked(future)
             self._entries.clear()
             workers = len(self._workers)
             self._workers.clear()

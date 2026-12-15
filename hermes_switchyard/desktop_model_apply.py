@@ -36,6 +36,7 @@ from .automatic import _catalog_scan_reason
 from .egress_redaction import redact_for_jev
 from .host_compat import ctx_get_config
 from .model_policy import _parse_deadline, _validate_registry
+from .session_disposal import DeletedSessions
 
 DESKTOP_MODEL_ROUTE_EVENT = "model_route_recommendation"
 DESKTOP_MODEL_ROUTE_WIRE_EVENT = f"plugin.hermes-switchyard.{DESKTOP_MODEL_ROUTE_EVENT}"
@@ -146,6 +147,7 @@ class ApprovedModelDesktopOfferManager:
         settings_reader: Callable[[str, Any], Any] | None = None,
         ttl_seconds: float = DEFAULT_OFFER_TTL_SECONDS,
         now_fn: Callable[[], datetime] | None = None,
+        deleted_sessions: DeletedSessions | None = None,
     ) -> None:
         self._ctx = ctx
         self._read_setting = settings_reader or (
@@ -157,6 +159,7 @@ class ApprovedModelDesktopOfferManager:
         self._offers_by_id: OrderedDict[str, _PendingOffer] = OrderedDict()
         self._active_by_session: dict[str, str] = {}
         self._retired_ids: OrderedDict[str, str] = OrderedDict()
+        self._deleted_sessions = deleted_sessions or DeletedSessions()
         self._closed = False
 
     def close(self) -> None:
@@ -166,6 +169,17 @@ class ApprovedModelDesktopOfferManager:
             self._offers_by_id.clear()
             self._active_by_session.clear()
             self._retired_ids.clear()
+
+    def dispose_sessions(self, session_ids: frozenset[str]) -> None:
+        """Drop pending offers associated with the removed session rows."""
+        with self._lock:
+            self._deleted_sessions.update(session_ids)
+            retired = self._retire_session_offers_locked(session_ids, "session_deleted")
+        for offer in retired:
+            self._emit(offer.target_session_id, {
+                "action": "clear", "session_id": offer.target_session_id, "profile": offer.profile,
+                "offer_id": offer.offer_id, "reason": "session_deleted",
+            })
 
     def _current_utc(self) -> datetime:
         current = self._now()
@@ -282,15 +296,16 @@ class ApprovedModelDesktopOfferManager:
         while len(self._retired_ids) > MAX_RETIRED_OFFERS:
             self._retired_ids.popitem(last=False)
 
-    def _retire_session_offers_locked(self, session_ids: frozenset[str], reason: str) -> list[str]:
-        retired: list[str] = []
+    def _retire_session_offers_locked(self, session_ids: frozenset[str], reason: str) -> list[_PendingOffer]:
+        retired: list[_PendingOffer] = []
         seen: set[str] = set()
         for sid in session_ids:
             existing_id = self._active_by_session.get(sid)
             if existing_id and existing_id not in seen:
                 seen.add(existing_id)
+                if offer := self._offers_by_id.get(existing_id):
+                    retired.append(offer)
                 self._retire_offer_locked(existing_id, reason)
-                retired.append(existing_id)
         return retired
 
     def _emit(self, session_id: str, payload: dict[str, Any]) -> bool:
@@ -344,12 +359,14 @@ class ApprovedModelDesktopOfferManager:
         if not target_sid:
             return False
         session_ids = frozenset(sid for sid in (clean_conv, clean_sess) if sid)
+        if any(sid in self._deleted_sessions for sid in session_ids):
+            return False
         profile = self._profile_name()
 
         status = result.get("status")
         if status != "selected":
             with self._lock:
-                if self._closed:
+                if self._closed or any(sid in self._deleted_sessions for sid in session_ids):
                     return False
                 retired = self._retire_session_offers_locked(session_ids, "superseded")
             if retired:
@@ -434,7 +451,7 @@ class ApprovedModelDesktopOfferManager:
                 payload["note"] = safe_note
 
         with self._lock:
-            if self._closed:
+            if self._closed or any(sid in self._deleted_sessions for sid in session_ids):
                 return False
             self._retire_session_offers_locked(session_ids, "superseded")
             self._offers_by_id[offer.offer_id] = offer
@@ -451,7 +468,7 @@ class ApprovedModelDesktopOfferManager:
                 while len(self._retired_ids) > MAX_RETIRED_OFFERS:
                     self._retired_ids.popitem(last=False)
 
-        delivered = self._emit(target_sid, payload)
+        delivered = not any(sid in self._deleted_sessions for sid in session_ids) and self._emit(target_sid, payload)
         if not delivered:
             with self._lock:
                 if offer.offer_id in self._offers_by_id:
@@ -532,6 +549,10 @@ class ApprovedModelDesktopOfferManager:
             }
 
         effective_expiry = min(offer.expires_at, live_deadline)
+        with self._lock:
+            if (self._offers_by_id.get(offer_id) is not offer
+                    or any(sid in self._deleted_sessions for sid in offer.session_ids)):
+                return {"ok": False, "authorized": False, "reason": "offer_retired", "clear": True}
         return {
             "ok": True,
             "authorized": True,
@@ -582,6 +603,7 @@ def register_desktop_model_route_apply(
     *,
     enabled: bool = False,
     settings_reader: Callable[[str, Any], Any] | None = None,
+    deleted_sessions: DeletedSessions | None = None,
 ) -> tuple[ApprovedModelDesktopOfferManager | None, dict[str, Any]]:
     """Register opt-in Desktop model-route apply RPCs when supported by the host."""
     if enabled is not True:
@@ -600,7 +622,7 @@ def register_desktop_model_route_apply(
             "scope": "session",
             "reason": "host_desktop_rpc_seam_unavailable",
         }
-    manager = ApprovedModelDesktopOfferManager(ctx, settings_reader=settings_reader)
+    manager = ApprovedModelDesktopOfferManager(ctx, settings_reader=settings_reader, deleted_sessions=deleted_sessions)
     try:
         register_rpc(RPC_AUTHORIZE_APPLY, manager.authorize_apply)
         register_rpc(RPC_DISMISS, manager.dismiss)

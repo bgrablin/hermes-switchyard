@@ -2281,7 +2281,11 @@ def register(ctx):
         return value if type(value) is bool else default
 
     from .browser_plan import BrowserPlanCache
+    from .session_disposal import DeletedSessions, build_session_delete_hook
+
     browser_plan_cache = BrowserPlanCache()
+    deleted_sessions = DeletedSessions()
+    session_disposers: list[Callable[[frozenset[str]], None]] = []
 
     notices = None
     if ctx_get_config(ctx, "activity_notice_enabled", default=True) is True:
@@ -2290,7 +2294,9 @@ def register(ctx):
         notices = ActivityNoticeTracker(
             ctx,
             style=ctx_get_config(ctx, "activity_notice_style", default=DEFAULT_ACTIVITY_NOTICE_STYLE),
+            deleted_sessions=deleted_sessions,
         )
+        session_disposers.append(notices.dispose_sessions)
         if callable(getattr(ctx, "on_unload", None)):
             with contextlib.suppress(Exception):
                 ctx.on_unload(notices.close)
@@ -2307,18 +2313,27 @@ def register(ctx):
     from .stuck_detection import StuckDetector
     if callable(getattr(ctx, "register_hook", None)):
         pruning = setting_bool("repeated_output_compaction", False)
-        stuck = StuckDetector(client) if standing_ack and setting_bool("cross_tool_stuck_detection", False) else None
-        output_guard = OutputCompactionGuard() if pruning else None
+        stuck = (
+            StuckDetector(client, deleted_sessions=deleted_sessions)
+            if standing_ack and setting_bool("cross_tool_stuck_detection", False) else None
+        )
+        output_guard = OutputCompactionGuard(deleted_sessions=deleted_sessions) if pruning else None
+        if output_guard is not None:
+            session_disposers.append(output_guard.dispose_sessions)
+        if stuck is not None:
+            session_disposers.append(stuck.dispose_sessions)
         if pruning:
             ctx.register_hook("pre_llm_call", output_guard.capture)
         projector = None
         if standing_ack and setting_bool("predictive_field_projection", True):
             from .predictive_projection import PredictiveProjector
             projector = PredictiveProjector(
-                client,
-                enabled=lambda: setting_bool("predictive_field_projection", True) and setting_bool("public_or_sanitized_data_ack", True),
+                client, deleted_sessions=deleted_sessions,
+                enabled=lambda: setting_bool("predictive_field_projection", True)
+                and setting_bool("public_or_sanitized_data_ack", True),
                 extended_doc_chrome=lambda: setting_bool("predictive_field_projection_doc_chrome", False),
             )
+            session_disposers.append(projector.dispose_sessions)
             ctx.register_hook("pre_llm_call", projector.capture_intent)
             ctx.register_hook("on_tool_start", projector.on_tool_start)
             on_unload = getattr(ctx, "on_unload", None)
@@ -2348,8 +2363,13 @@ def register(ctx):
     _LIVE_STATUS_READERS.pop("cohort_delegation_routing", None)
     if standing_ack and setting_bool("cohort_delegation_routing", False):
         from .cohort_routing import CohortRouter, register_cohort_router
-        cohort = CohortRouter(client, enabled=lambda: setting_bool("cohort_delegation_routing", False) and setting_bool("public_or_sanitized_data_ack", True))
+        cohort = CohortRouter(
+            client, deleted_sessions=deleted_sessions,
+            enabled=lambda: setting_bool("cohort_delegation_routing", False)
+            and setting_bool("public_or_sanitized_data_ack", True),
+        )
         if register_cohort_router(ctx, cohort):
+            session_disposers.append(cohort.dispose_sessions)
             _LIVE_STATUS_READERS["cohort_delegation_routing"] = cohort.status
             cohort_status = cohort.status()
         else:
@@ -2370,10 +2390,11 @@ def register(ctx):
             recipes = parse_recipes(ctx_get_config(ctx, "speculative_verification_recipes", default=[]), root) if root else ()
             if root and recipes:
                 verifier = SpeculativeVerifier(
-                    client, root=root, recipes=recipes,
+                    client, root=root, recipes=recipes, deleted_sessions=deleted_sessions,
                     enabled=lambda: setting_bool("speculative_verification", False)
                     and setting_bool("public_or_sanitized_data_ack", True),
                 )
+                session_disposers.append(verifier.dispose_sessions)
                 ctx.register_hook("post_tool_call", verifier.post_tool_call)
                 ctx.register_middleware("tool_execution", verifier.tool_execution)
                 on_unload = getattr(ctx, "on_unload", None)
@@ -2404,7 +2425,7 @@ def register(ctx):
             )
             engine_type = notices.engine_class(CacheLockedContextEngine) if notices else CacheLockedContextEngine
             engine = engine_type(
-                client, cache_ttl_seconds=ttl,
+                client, cache_ttl_seconds=ttl, deleted_sessions=deleted_sessions,
                 send_excerpts=setting_bool("cache_locked_compaction_send_excerpts", False),
                 excerpts_allowed=lambda: setting_bool("cache_locked_compaction_send_excerpts", False),
                 enabled=lambda: setting_bool("cache_locked_compaction", True)
@@ -2420,6 +2441,7 @@ def register(ctx):
                     engine.close()
                     cache_locked_status["reason"] = "host_context_engine_rejected"
                 else:
+                    session_disposers.append(engine.dispose_sessions)
                     on_unload = getattr(ctx, "on_unload", None)
                     if callable(on_unload):
                         try:
@@ -2493,7 +2515,7 @@ def register(ctx):
             from .predictive_skill_stager import PredictiveSkillStager
 
             stager = PredictiveSkillStager(
-                client,
+                client, deleted_sessions=deleted_sessions,
                 enabled=staging_allowed,
                 send_descriptions=(two_stage_config.hosted_detail != "names"),
                 hybrid_shortlist=setting_bool("predictive_skill_staging_hybrid_shortlist", False),
@@ -2558,12 +2580,14 @@ def register(ctx):
         excerpt_loader=_load_skill_excerpt,
         predictive_stager=stager,
         min_catalog_size=ctx_get_config(ctx, "automatic_skill_min_catalog_size", default=40),
+        deleted_sessions=deleted_sessions,
     )
     if stager is not None and automatic_hook is None:
         stager.close()
         stager = None
         staging_status["reason"] = "automatic_routing_disabled"
     if stager is not None:
+        session_disposers.append(stager.dispose_sessions)
         ctx.register_hook("post_tool_call", stager.post_tool_call)
         ctx.register_hook("post_llm_call", stager.post_llm_call)
         with contextlib.suppress(Exception):  # older hosts reject unknown hook names
@@ -2585,6 +2609,8 @@ def register(ctx):
         automatic_skill_jev_mode=ctx_get_config(ctx, "automatic_skill_jev_mode", default="always"),
     )
     if automatic_hook is not None and hasattr(ctx, "register_hook"):
+        if callable(getattr(automatic_hook, "dispose_sessions", None)):
+            session_disposers.append(automatic_hook.dispose_sessions)
         ctx.register_hook("pre_llm_call", notices.wrap_skill(automatic_hook) if notices else automatic_hook)
         # Observe the model's own skill_view loads for the turn's receipt.
         skill_view_observer = getattr(automatic_hook, "post_tool_call", None)
@@ -2617,8 +2643,11 @@ def register(ctx):
         register_desktop_model_route_apply(
             ctx,
             enabled=setting_bool("approved_model_desktop_apply", False),
+            deleted_sessions=deleted_sessions,
         )
     )
+    if desktop_model_offers is not None:
+        session_disposers.append(desktop_model_offers.dispose_sessions)
 
     # Hermes 0.21 exposes llm_request middleware + reasoning_effort. Adaptive
     # effort is the apply-able win; model route stays advisory (applied: false).
@@ -2655,6 +2684,8 @@ def register(ctx):
         receipt_mode=ctx_get_config(ctx, "adaptive_reasoning_effort_receipt_mode", default=None),
         receipt_line=ctx_get_config(ctx, "adaptive_reasoning_effort_receipt_line", default=None),
         register_llm_request=(not defer_schemas_enabled),
+        on_controller=lambda controller: session_disposers.append(controller.dispose_sessions),
+        deleted_sessions=deleted_sessions,
     )
 
     if (
@@ -2948,9 +2979,25 @@ def register(ctx):
             and isinstance(finder_root, str) and finder_root and Path(finder_root).is_absolute()
             and callable(getattr(ctx, "register_hook", None)) and decision_tools_available()):
         from .source_prefetch import build_hook as build_source_prefetch_hook
-        ctx.register_hook("pre_llm_call", build_source_prefetch_hook(
+        source_prefetch_hook = build_source_prefetch_hook(
             enabled=True, root=finder_root, standing_ack=True, client_factory=client,
-        ))
+            deleted_sessions=deleted_sessions,
+        )
+        if callable(getattr(source_prefetch_hook, "dispose_sessions", None)):
+            session_disposers.append(source_prefetch_hook.dispose_sessions)
+        ctx.register_hook("pre_llm_call", source_prefetch_hook)
+    if session_disposers and callable(getattr(ctx, "register_hook", None)):
+        from .host_compat import active_profile_name
+
+        with contextlib.suppress(Exception):  # older hosts reject unknown hook names
+            ctx.register_hook(
+                "on_session_delete",
+                build_session_delete_hook(
+                    session_disposers,
+                    registered_profile=active_profile_name(),
+                    deleted_sessions=deleted_sessions,
+                ),
+            )
     register_tool("jev_assess", schemas.ASSESS, assess_handler, decision_tools_available)
     register_tool("jev_computer_use", schemas.COMPUTER_USE, computer_handler, computer_route_available)
     register_tool("jev_skill_select", schemas.SKILL_SELECT, skill_handler, decision_tools_available)

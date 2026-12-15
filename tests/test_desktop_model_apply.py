@@ -89,6 +89,7 @@ class _FakeDesktopContext:
         self.tools: dict[str, object] = {}
         self.schemas: dict[str, dict] = {}
         self.hooks: list[str] = []
+        self.hook_callbacks: dict[str, object] = {}
         self.middleware: list[str] = []
         self.unload_callbacks: list[object] = []
         if with_emit:
@@ -124,8 +125,9 @@ class _FakeDesktopContext:
     def on_unload(self, callback):
         self.unload_callbacks.append(callback)
 
-    def register_hook(self, name, _callback):
+    def register_hook(self, name, callback):
         self.hooks.append(name)
+        self.hook_callbacks[name] = callback
 
     def register_middleware(self, name, _callback, **_kwargs):
         self.middleware.append(name)
@@ -147,6 +149,7 @@ class DesktopModelApplyBackendTests(unittest.TestCase):
         self.now = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
         self.valid_until = "2099-01-01T00:00:00+00:00"
         self.base_config = {
+            "activity_notice_enabled": False,
             "approved_model_desktop_apply": True,
             "approved_model_registry": _sample_registry(),
             "approved_model_registry_version": "2026-12",
@@ -230,10 +233,11 @@ class DesktopModelApplyBackendTests(unittest.TestCase):
         ctx = _FakeDesktopContext(self.base_config)
         with patch("hermes_switchyard._secret", return_value="test-key"), patch(
             "hermes_switchyard.DecisionClient", return_value=_FakeJevClient()
-        ), patch("hermes_switchyard.desktop_model_apply.redact_for_jev", side_effect=lambda s: (s, None)):
+        ), patch("hermes_switchyard.desktop_model_apply.redact_for_jev", side_effect=lambda s: (s, None)), patch(
+            "hermes_switchyard.host_compat.active_profile_name", return_value="default"
+        ):
             hermes_switchyard.register(ctx)
-            # Zero extra hooks or middleware even when enabled.
-            self.assertEqual(ctx.hooks, [])
+            self.assertEqual(ctx.hooks, ["on_session_delete"])
             self.assertEqual(ctx.middleware, [])
             self.assertEqual(set(ctx.rpcs), {RPC_AUTHORIZE_APPLY, RPC_DISMISS})
 
@@ -289,6 +293,17 @@ class DesktopModelApplyBackendTests(unittest.TestCase):
         self.assertTrue(auth["authorized"])
         self.assertEqual(auth["scope"], "session")
         self.assertEqual(auth["config_set_value"], "gpt-5.6-luna-900k --provider openai-codex --session")
+        # The physical session can retire the pending offer bound to its compression root.
+        ctx.hook_callbacks["on_session_delete"](session_id="sess-1", reason="delete", profile="default")
+        self.assertEqual(ctx.emitted[1:], [("conv-1", DESKTOP_MODEL_ROUTE_EVENT, {
+            "action": "clear", "session_id": "conv-1", "profile": "default",
+            "offer_id": payload["offer_id"], "reason": "session_deleted",
+        })])
+        retired = ctx.rpcs[RPC_AUTHORIZE_APPLY](payload, session_id="conv-1")
+        self.assertFalse(retired["authorized"])
+        self.assertEqual(retired["reason"], "offer_retired")
+        manager = ctx.rpcs[RPC_AUTHORIZE_APPLY].__self__
+        self.assertFalse(manager.publish_recommendation(parsed, session_id="sess-1", conversation_id="conv-1"))
 
     def test_unsupported_host_without_emit_or_rpc_fails_closed(self):
         for flags in ({"with_emit": False, "with_register_rpc": True}, {"with_emit": True, "with_register_rpc": False}):
