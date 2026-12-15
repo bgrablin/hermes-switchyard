@@ -149,7 +149,7 @@ class ReceiptHistoryPathParityTests(unittest.TestCase):
         self.assertFalse(absent.parent.exists())
 
         # Default data_dir=None lookup must not invoke creating _plugin_data_dir()
-        # or create <HERMES_HOME>/plugin-data on a fresh profile.
+        # or create <HERMES_HOME>/plugin-data on a fresh profile or when _hermes_home() is None.
         with mock.patch.object(
             receipt_state,
             "_plugin_data_dir",
@@ -160,6 +160,10 @@ class ReceiptHistoryPathParityTests(unittest.TestCase):
             self.assertEqual(rh.last_receipts(5), [])
             self.assertEqual(rh.routing_stats()["turns"], 0)
             self.assertFalse(rh.update_turn_receipt(_receipt(), session_id="s1", turn_id="t1"))
+            with mock.patch.object(receipt_state, "_hermes_home", return_value=None):
+                self.assertEqual(rh.read_history(), [])
+                self.assertEqual(rh.routing_stats()["turns"], 0)
+                self.assertFalse(rh.update_turn_receipt(_receipt(), session_id="s1", turn_id="t1"))
         self.assertFalse((self.home / "plugin-data").exists())
 
     def test_file_as_parent_directory_is_refused(self) -> None:
@@ -219,7 +223,16 @@ class ReceiptHistoryPathParityTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX file mode bits")
     def test_permissive_file_blocked_on_fast_append_and_repaired_on_compaction(self) -> None:
         history = self._seed(self.data, turn_id="t1")
-        os.chmod(history, 0o644)
+        original = history.read_bytes()
+        # Recreate under a group-readable umask (0640) so non-owner bits are set
+        # without using world-readable permissions.
+        old_umask = os.umask(0o027)
+        try:
+            history.unlink()
+            history.write_bytes(original)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(stat.S_IMODE(history.stat().st_mode), 0o640)
         before = history.lstat()
         self.assertFalse(rh._append_line(history, "{}", before))
 

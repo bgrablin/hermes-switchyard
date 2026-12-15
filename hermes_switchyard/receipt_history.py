@@ -280,12 +280,12 @@ def _existing_history_path(data_dir: Path | str | None = None) -> Path | None:
     if data_dir is not None:
         return history_path(data_dir)
     home = receipt_state._hermes_home()
-    if home is not None:
-        candidate = home / "plugin-data" / receipt_state.PLUGIN_NAME
-        if not _is_safe_directory(candidate):
-            return None
-        return candidate / HISTORY_FILE_NAME
-    return history_path(None)
+    if home is None:
+        return None
+    candidate = home / "plugin-data" / receipt_state.PLUGIN_NAME
+    if not _is_safe_directory(candidate):
+        return None
+    return candidate / HISTORY_FILE_NAME
 
 
 class _HistoryLock:
