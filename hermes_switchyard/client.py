@@ -22,7 +22,7 @@ from collections.abc import Callable
 from types import MappingProxyType
 from typing import Any, cast
 
-from . import receipt_state
+from . import jev_proxy, receipt_state
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +297,8 @@ def hosted_error_detail(exc: BaseException | None) -> str:
             continue
         if isinstance(exc, JevRequestError):
             return exc.detail
+        if isinstance(exc, (jev_proxy.ProxyConfigError, jev_proxy.ProxyTransportError)):
+            return exc.detail
         if isinstance(exc, HostCancelled):
             return "host_cancelled"
         if isinstance(exc, LateResultDiscarded):
@@ -518,6 +520,7 @@ def request_budget_scope(
     return scoped_operation()
 
 
+_PROXY_FROM_SCOPE = object()
 _SSL_LOCK = threading.Lock()
 _SSL_CONTEXT: tuple[tuple[Any, ...], ssl.SSLContext] | None = None
 _SSL_CONTEXT_TYPES = (
@@ -795,6 +798,7 @@ class DecisionClient:
         timeout: float = 25,
         transport: Callable[[dict], dict] | None = None,
         max_connection_idle_seconds: float = MAX_CONNECTION_IDLE_SECONDS,
+        proxy: jev_proxy.ProxySettings | None | object = _PROXY_FROM_SCOPE,
     ):
         if type(api_key) is not str or not api_key.strip():
             raise ValueError("Jev API key is required")
@@ -822,6 +826,21 @@ class DecisionClient:
         self.max_connection_idle_seconds = float(max_connection_idle_seconds)
         self.transport = transport
         self._url = urllib.parse.urlsplit(endpoint)
+        # Proxy use is the operator's opt-in, read from the active profile scope here
+        # and never from a caller or tool argument. ``proxy=None`` forces a direct
+        # connection; an injected transport makes no network connection at all.
+        self._proxy: jev_proxy.ProxySettings | None = None
+        if transport is None:
+            if proxy is _PROXY_FROM_SCOPE:
+                proxy = jev_proxy.proxy_from_scope(self._url.hostname or "", self._url.port or 443)
+            if proxy is not None and not isinstance(proxy, jev_proxy.ProxySettings):
+                raise jev_proxy.ProxyConfigError()
+            self._proxy = cast("jev_proxy.ProxySettings | None", proxy)
+        proxy_slot = None
+        if self._proxy is not None and self._proxy.authorization is not None:
+            proxy_slot = _credential_slot("jev-proxy\0" + self._proxy.authorization)
+            if proxy_slot is None:
+                proxy_slot = id(self)
         # Instances of one route share idle keep-alive sockets via a bounded process-local
         # slot index so raw credentials are never stored in the shared pool dict.
         credential_slot = _credential_slot(api_key)
@@ -829,6 +848,9 @@ class DecisionClient:
             self._url.hostname,
             self._url.port,
             credential_slot if credential_slot is not None else id(self),
+            # Direct and proxied sockets, and sockets of different proxies or proxy
+            # credentials, are never exchanged through the pool.
+            jev_proxy.pool_route(self._proxy, proxy_slot),
         )
         # The connection in use by the current request; idle ones live in the pool.
         self._connection: http.client.HTTPSConnection | None = None
@@ -947,17 +969,30 @@ class DecisionClient:
                 host = self._url.hostname
                 if not host:
                     raise JevRequestError("Jev endpoint has no host", detail="transport_failed")
-                self._connection = http.client.HTTPSConnection(
-                    host,
-                    self._url.port,
-                    timeout=timeout,
-                    context=ssl_ctx,
-                )
+                if self._proxy is not None:
+                    self._connection = jev_proxy.ProxiedHTTPSConnection(
+                        host,
+                        self._url.port,
+                        proxy=self._proxy,
+                        timeout=timeout,
+                        context=ssl_ctx,
+                    )
+                else:
+                    self._connection = http.client.HTTPSConnection(
+                        host,
+                        self._url.port,
+                        timeout=timeout,
+                        context=ssl_ctx,
+                    )
             elif getattr(self._connection, "sock", None) is not None:
                 self._connection.sock.settimeout(timeout)
             try:
                 self._connection.request("POST", path, body=body, headers=headers)
                 return self._connection.getresponse(), stale_retried
+            except jev_proxy.ProxyTransportError as exc:
+                # Never retried and never replaced by a direct connection.
+                self._close_connection()
+                raise JevRequestError(str(exc), detail=exc.detail) from None
             except _STALE_CONNECTION_ERRORS as exc:
                 self._close_connection()
                 if stale_retried:

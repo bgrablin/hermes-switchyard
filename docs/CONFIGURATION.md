@@ -48,6 +48,26 @@ An empty string (`""`) or empty list (`[]`) means "nothing configured." The defa
 
 API keys are **not** stored in `config.yaml`. Save `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` to your profile `.env` with `hermes switchyard setup --provider typesafe` (or `openrouter`), or on Hermes 0.21.6+ via `hermes plugins config hermes-switchyard` (`typesafe_api_key` / `openrouter_api_key`) or Desktop **Settings → Plugins** (all use masked inputs). When you save a key via `hermes plugins config` or Desktop instead of `setup`, also run `hermes switchyard ensure-toolsets` and start a fresh session (and restart any running gateway).
 
+## Corporate proxy for Jev calls (opt-in)
+
+Off by default: Switchyard dials the fixed Jev host directly, and an ambient `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` or `NO_PROXY` in the environment is **ignored**. To route Jev calls through an HTTP CONNECT proxy, set these in your profile `.env` (read through the profile's secret scope, so each profile has its own), then start a fresh session:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `SWITCHYARD_JEV_HTTPS_PROXY` (`jev_https_proxy` in `hermes plugins config`, masked) | unset | `http://` or `https://` proxy URL, optionally `user:password@` (percent-encode special characters). No path, query or fragment; other schemes such as `socks5://` are refused. A missing port means 80 for `http://` and 443 for `https://`. |
+| `SWITCHYARD_JEV_NO_PROXY` | unset | Comma-separated hosts that skip the proxy and connect directly: `host`, `.suffix`, `*.suffix`, optional `:port`, or `*`. The Jev destination is always one of two fixed hosts (`api.typesafe.ai`, `openrouter.ai`), so IP and CIDR entries never match. |
+
+How it behaves:
+
+- The client sends `CONNECT <jev host>:443` to the proxy, then completes TLS to the pinned Jev host through the tunnel. The Jev certificate chain and hostname are verified exactly as on a direct connection. Only the Jev destination is fixed: the proxy you configure is also contacted, sees the destination host and traffic volume, and is trusted by you to relay.
+- **Non-inspecting relay or TLS-inspecting proxy?** A plain forwarding relay cannot read the inner request, so your Jev API key and payload stay inside the TLS session. A TLS-inspecting proxy only works if its CA is already trusted by the store Hermes uses (`SSL_CERT_FILE`); it then ends the TLS session itself and can read every Jev request header, including the API key, and the full payload and response. Use one only if you trust its operator with that data. Switchyard does not detect inspection, and this setting does not weaken or replace certificate validation.
+- With an `https://` proxy URL, TLS to the proxy is verified (chain and hostname) with the same trust store before `CONNECT`, and the target TLS then runs inside it. Switchyard never downgrades an `https://` proxy to plaintext.
+- Proxy credentials are sent only to the proxy, as `Proxy-Authorization: Basic`. Over an `http://` proxy that hop is unencrypted, so use an `https://` proxy when the path to it is not trusted. NTLM, Kerberos and other proxy authentication schemes are not supported.
+- An invalid value, an unreadable scope, an unreachable proxy, a refused `CONNECT` (including 407) or a TLS failure fails the Jev call with a closed-set code in receipts and logs (`proxy_config_invalid`, `proxy_connect_failed`, `proxy_tls_failed`, `proxy_auth_required`, `proxy_refused`, `proxy_target_tls_failed`). A proxy setup failure is never retried and never becomes a direct connection, and a request not covered by `SWITCHYARD_JEV_NO_PROXY` never bypasses the proxy. The existing bounded retries (one stale-connection replay, and capped 429/529 retries) are unchanged and always go through the same proxy.
+- Redirects stay rejected, existing timeouts bound proxy setup too, and idle keep-alive sockets are never shared between direct and proxied use, between different proxies or proxy credentials, or between profiles.
+- It applies to Jev calls only. Browser, Hermes and any other network traffic follow their own proxy settings, and the proxy cannot be set from a tool argument.
+- Not covered: SOCKS, PAC files, system proxy discovery, proxy-side failover, and a live check against a real enterprise proxy. Verification so far is synthetic loopback doubles only.
+
 ## Local activity notice
 
 Set `activity_notice_enabled` to `true` to show local notifications for verified Switchyard activity on a local CLI, TUI, or Desktop/Web turn. The default is `false`. Because Switchyard checks this flag at plugin registration time (adding zero hooks when off), run `hermes gateway restart` for gateway-backed Ink TUI / Desktop / Web sessions and start a fresh session after changing it. Quiet turns produce no notification.
