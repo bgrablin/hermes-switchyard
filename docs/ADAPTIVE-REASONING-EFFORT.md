@@ -273,7 +273,7 @@ Settings are read when the plugin loads. Start a new session, and restart the ga
 
 ## Records and statistics
 
-Every decision appends one record to `effort-history.jsonl` in the plugin data folder (O(1) append with periodic compaction after 250 slack records or approaching the 2 MiB byte cap, trimming back to the last 2,000 records). Each record holds:
+Every decision appends one record to `effort-history.jsonl` in the plugin data folder (`O(1)` append through 2,250 rows—2,000 retained plus 250 slack—while within 2 MiB and the 4,096-character line cap; compaction rewrites to at most 2,000 valid records and `7/8` of 2 MiB (`1.75 MiB`), dropping malformed or oversized lines while preserving valid legacy `v0.5.4` and current schema-1 rows). Each record holds:
 
 - session and turn ID, model, and mode
 - requested level, sent level, and cap
