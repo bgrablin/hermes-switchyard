@@ -22,14 +22,9 @@ from hermes_switchyard import speculative_verification as spec
 from hermes_switchyard.predictive_projection import ANNOTATION, PredictiveProjector, schema_for_tool
 
 try:
-    from test_support import HermesHomeTestCase
+    from test_support import HermesHomeTestCase, load_yaml
 except ImportError:  # run as ``python -m unittest tests/test_phase5_ab.py``
-    from tests.test_support import HermesHomeTestCase
-
-try:
-    import yaml
-except ImportError:  # pragma: no cover - PyYAML ships with Hermes
-    yaml = None
+    from tests.test_support import HermesHomeTestCase, load_yaml
 
 
 def run_dry(*extra: str, runner=None) -> tuple[int, dict | None, str]:
@@ -41,7 +36,7 @@ def run_dry(*extra: str, runner=None) -> tuple[int, dict | None, str]:
 
 
 def config(arm, ws: Path, **kw) -> dict:
-    return yaml.safe_load(p5.render_config(arm, workspace=ws, provider="nous", model="m", max_turns=6, **kw))
+    return load_yaml(p5.render_config(arm, workspace=ws, provider="nous", model="m", max_turns=6, **kw))
 
 
 class DryRunReportTests(unittest.TestCase):
@@ -364,8 +359,6 @@ class ConfigAndRegistrationTests(HermesHomeTestCase):
         super().setUp()
         plugin.reset_runtime_status()
         self.addCleanup(plugin.reset_runtime_status)
-        if yaml is None:
-            self.skipTest("PyYAML unavailable")
         self.ws = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
     def register(self, settings):

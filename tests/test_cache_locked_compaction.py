@@ -425,11 +425,19 @@ class CompressTests(unittest.TestCase):
 
     def test_extractive_tombstones_keep_pairing_and_skip_the_llm(self):
         before = copy.deepcopy(self.messages)
+        # Production enqueues history writes. Time the foreground pass, then
+        # run the queued write and check its contents outside the 50 ms budget.
+        history = self.engine._shared.history_service
+        history.hold = True
         started = time.perf_counter()
         out = self.engine.compress(self.messages, current_tokens=76_000)
         elapsed = time.perf_counter() - started
 
         self.assertLess(elapsed, 0.05)
+        self.assertEqual(len(history.held), 1)
+        history.held.pop()()
+        records = clc.read_compaction_history(self.engine._shared.history_path)
+        self.assertEqual([(r["event"], r["tombstones_written"]) for r in records], [("extractive_compaction", 3)])
         self.assertEqual(self.fallback_calls, [])
         self.assertEqual(self.messages, before)  # caller's list and dicts untouched
         self.assertEqual(len(out), len(self.messages))
