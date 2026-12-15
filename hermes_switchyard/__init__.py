@@ -2182,7 +2182,11 @@ def register(ctx):
         projector = None
         if standing_ack and setting_bool("predictive_field_projection", True):
             from .predictive_projection import PredictiveProjector
-            projector = PredictiveProjector(client, enabled=lambda: setting_bool("predictive_field_projection", True) and setting_bool("public_or_sanitized_data_ack", True))
+            projector = PredictiveProjector(
+                client,
+                enabled=lambda: setting_bool("predictive_field_projection", True) and setting_bool("public_or_sanitized_data_ack", True),
+                extended_doc_chrome=lambda: setting_bool("predictive_field_projection_doc_chrome", False),
+            )
             ctx.register_hook("pre_llm_call", projector.capture_intent)
             ctx.register_hook("on_tool_start", projector.on_tool_start)
             on_unload = getattr(ctx, "on_unload", None)

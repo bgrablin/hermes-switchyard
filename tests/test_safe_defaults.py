@@ -335,6 +335,7 @@ class DefaultValueTests(unittest.TestCase):
             "computer_use_enabled": "false",
             "defer_switchyard_tool_schemas": "false",
             "predictive_field_projection": "true",
+            "predictive_field_projection_doc_chrome": "false",
             "cohort_delegation_routing": "false",
             "speculative_verification": "false",
         }
