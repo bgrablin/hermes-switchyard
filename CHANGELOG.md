@@ -22,6 +22,7 @@
 - **Operations skill and install guide accuracy (#317, #313).** Updated `after-install.md` to the 4,000-character scrubbed projection prompt limit, and aligned opt-in `hermes-switchyard-operations` (`expose_operations_skill`, default `false`) with consent switches, projection coverage, `verified` (`false`) computer-use limits, and out-of-band notices.
 - Warn when a local `./hermes-switchyard` folder redirects Plugin Doctor, show installed vs. local versions when safely available, and explain how to check the installed plugin; `cleanup` reports the shadow without modifying external checkouts.
 - Clear the Desktop/Web inline activity notice when the next user message is submitted in that conversation and keep dismissed or expired turns from returning on navigation or event replay, while preserving same-turn updates, fresh turns, and other sessions' notices. (#329)
+- Clarify local history retention bounds across `THREAT-MODEL.md` and operator docs so `/switchyard wow` and `stats` readers can see why append-slack histories may temporarily show more than 500 entries before compaction, and why `partial` signals a retained history at or near its retention boundary, containing skipped malformed rows, or changing during a read (no runtime, policy, or schema changes). (#332)
 
 ## 0.7.0 (2026-12-10)
 

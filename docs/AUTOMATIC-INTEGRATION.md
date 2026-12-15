@@ -234,8 +234,8 @@ Every automatic recommendation ends with one typed receipt. Its terminal state i
 Every finished turn also appends one record to `receipt-history.jsonl`, next to the latest-receipt file in the profile's plugin-data folder.
 
 - **Contents:** the receipt plus `session_id`, `turn_id`, `platform`, and a UTC `recorded_at` timestamp. Task text, history, skill descriptions, and provider text are never stored.
-- **Size:** at most 500 valid records and 1 MiB.
-- **Writes:** ordinary turns append one line under a short-wait lock, without `fsync` on the hot path. Duplicates, a corrupt tail, or crossing a limit trigger an atomic compaction with private file permissions.
+- **Size:** at most 500 valid records and 1 MiB (16 KiB per record; unlike the other local histories, there is no row append slack and no `7/8` rewrite target leaving `1/8` free).
+- **Writes:** ordinary turns append one line under a short-wait lock, without `fsync` on the hot path. A repeated non-null `(session_id, turn_id)` append replaces the earlier row at the tail (while `update_turn_receipt` updates a retained turn in place without creating a new row); duplicates, any malformed line, a corrupt tail, non-private POSIX mode, or crossing 500 valid records or 1 MiB triggers an atomic compaction with private file permissions.
 - **Downgrade compatibility:** plugin versions `0.6.0` and earlier reject records carrying `0.6.1` optional fields or consumer statuses (`hosted_gate`, `offered_names`, `model_skill_views`, `skill_refetched`, `load_deferred`, `already_loaded`), so downgrading drops those records on the next history write or compaction.
 
 History is best-effort diagnostic data, not a durable audit log.
