@@ -403,13 +403,30 @@ More diagnostics (including `--browser` startup probes and Windows PowerShell qu
 
 ## What's in this release & measured benchmarks
 
-**v0.7.1** shows a local notice when Switchyard does work. Use `/switchyard wow` to see which skills loaded and how much context was trimmed. Set `activity_notice_enabled: false` for a quieter session.
+**v0.7.1** shows a local notice when Switchyard does work. Use `/switchyard wow` to see how many turns had a verified skill preload and how much context was trimmed. Set `activity_notice_enabled: false` for a quieter session.
 
 Two opt-in features help you decide when to switch models. With matching usage and pricing data, `cache_cost_protection` estimates the cost of losing a warm cache. With an approved registry and `approved_model_desktop_apply`, you can accept a recommendation in Desktop for the current session. Your default model stays the same. [All changes](CHANGELOG.md#071)
 
 ### How to read the benchmarks
 
-The last live scorecard was collected for **v0.7.0**. It was not re-collected for **v0.7.1**. The recorded Switchyard commits were `b97c4617d4114a8e3aff5f22e265273dc672e28d` (Phase 3 and the text tools), `3605e3967034b6e12ee7d2e4ec05f26f32ce7b1d` (initial Phase 4 runs), and `fcb514520ebd3df9bf8183cb951db23c03b96cc9` (follow-up measurements). The Phase 4 and 5 tables also identify runs by source hash. The historical browser result dates to v0.5.0 at `a8dae196b0b9892eeb627829d97363ec3d4bb9c9`. [Measurement details](docs/BENCHMARKS.md)
+The last live scorecard was collected for **v0.7.0**. It was not re-collected for **v0.7.1**. See the [measurement details](docs/BENCHMARKS.md) for workloads and limits.
+
+<details>
+<summary>Which Switchyard versions were measured?</summary>
+
+| Measurement | Plugin source hash | Matching Switchyard revision |
+| --- | --- | --- |
+| Phase 3 and text tools | `569b2ee6a8e5…` (Phase 3), `a0cfc63dd0b4…` (text tools) | [`b97c461`](https://github.com/bgrablin/hermes-switchyard/commit/b97c4617d4114a8e3aff5f22e265273dc672e28d) |
+| Phase 4 initial runs | `4afb64ac88c3…` | [`3605e39`](https://github.com/bgrablin/hermes-switchyard/commit/3605e3967034b6e12ee7d2e4ec05f26f32ce7b1d) |
+| Phase 4 speculative verification with a 4 s deadline | `b021e90d9bd7…` | [`62b9915`](https://github.com/bgrablin/hermes-switchyard/commit/62b99155b0cf37894426ca8ee848bf91e412ff69) |
+| Follow-up skill and Phase 4 runs | `4bbb1a1d147c…` | [`fcb5145`](https://github.com/bgrablin/hermes-switchyard/commit/fcb514520ebd3df9bf8183cb951db23c03b96cc9) |
+| Skill staging and projection run 1 | `5dafc4b8e1c1…` | [`56daa66`](https://github.com/bgrablin/hermes-switchyard/commit/56daa662d216f3d8912f3c3a3679aec57bf03d00) |
+| Cache compaction | `e3e56a876307…` | [`12af66e`](https://github.com/bgrablin/hermes-switchyard/commit/12af66e394efcbcff44cc6f2032b57793934afbc) with `hermes_switchyard/host_compat.py` from [`56daa66`](https://github.com/bgrablin/hermes-switchyard/commit/56daa662d216f3d8912f3c3a3679aec57bf03d00) |
+| Projection run 2 and speculative verification v4a | `9abb1dc6f7b1…` | [`12af66e`](https://github.com/bgrablin/hermes-switchyard/commit/12af66e394efcbcff44cc6f2032b57793934afbc) |
+
+The historical browser result dates to v0.5.0 at [`a8dae19`](https://github.com/bgrablin/hermes-switchyard/commit/a8dae196b0b9892eeb627829d97363ec3d4bb9c9). See [Phase 5 provenance](docs/BENCHMARKS.md#phase-5-provenance-and-reproduction) for the cache-compaction snapshot.
+
+</details>
 
 **Excluded after failing evaluation:** Research Navigator (F1, [PR #132](https://github.com/bgrablin/hermes-switchyard/pull/132)) and DOM Progress & Recovery (F2, [PR #135](https://github.com/bgrablin/hermes-switchyard/pull/135)), as well as combined initial turn triage (PR #188), remain **Not included** after failing their frozen end-to-end admission gates. Do not install those closed PRs or copy their settings (see [Issue #139](https://github.com/bgrablin/hermes-switchyard/issues/139)).
 

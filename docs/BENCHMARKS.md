@@ -1,6 +1,18 @@
 # Hermes Switchyard benchmark results
 
-The last live scorecard was collected for **v0.7.0**. It was not re-collected for **v0.7.1**. The recorded Switchyard commits were `b97c4617d4114a8e3aff5f22e265273dc672e28d` (Phase 3 and the text tools), `3605e3967034b6e12ee7d2e4ec05f26f32ce7b1d` (initial Phase 4 runs), and `fcb514520ebd3df9bf8183cb951db23c03b96cc9` (follow-up measurements). The Phase 4 and 5 tables also identify runs by source hash. The historical browser result dates to v0.5.0 at `a8dae196b0b9892eeb627829d97363ec3d4bb9c9`.
+The last live scorecard was collected for **v0.7.0**. It was not re-collected for **v0.7.1**. The table links each recorded plugin hash to matching source files. The [Phase 5 notes](#phase-5-provenance-and-reproduction) also identify the benchmark harness for each run.
+
+| Measurement | Plugin source hash | Matching Switchyard revision |
+| --- | --- | --- |
+| Phase 3 and text tools | `569b2ee6a8e5…` (Phase 3), `a0cfc63dd0b4…` (text tools) | [`b97c461`](https://github.com/bgrablin/hermes-switchyard/commit/b97c4617d4114a8e3aff5f22e265273dc672e28d) |
+| Phase 4 initial runs | `4afb64ac88c3…` | [`3605e39`](https://github.com/bgrablin/hermes-switchyard/commit/3605e3967034b6e12ee7d2e4ec05f26f32ce7b1d) |
+| Phase 4 speculative verification with a 4 s deadline | `b021e90d9bd7…` | [`62b9915`](https://github.com/bgrablin/hermes-switchyard/commit/62b99155b0cf37894426ca8ee848bf91e412ff69) |
+| Follow-up skill and Phase 4 runs | `4bbb1a1d147c…` | [`fcb5145`](https://github.com/bgrablin/hermes-switchyard/commit/fcb514520ebd3df9bf8183cb951db23c03b96cc9) |
+| Skill staging and projection run 1 | `5dafc4b8e1c1…` | [`56daa66`](https://github.com/bgrablin/hermes-switchyard/commit/56daa662d216f3d8912f3c3a3679aec57bf03d00) |
+| Cache compaction | `e3e56a876307…` | [`12af66e`](https://github.com/bgrablin/hermes-switchyard/commit/12af66e394efcbcff44cc6f2032b57793934afbc) with `hermes_switchyard/host_compat.py` from [`56daa66`](https://github.com/bgrablin/hermes-switchyard/commit/56daa662d216f3d8912f3c3a3679aec57bf03d00) |
+| Projection run 2 and speculative verification v4a | `9abb1dc6f7b1…` | [`12af66e`](https://github.com/bgrablin/hermes-switchyard/commit/12af66e394efcbcff44cc6f2032b57793934afbc) |
+
+The historical browser result dates to v0.5.0 at [`a8dae19`](https://github.com/bgrablin/hermes-switchyard/commit/a8dae196b0b9892eeb627829d97363ec3d4bb9c9).
 
 ## Proven vs. Stock Hermes v1.0.0? (live whole-turn A/B)
 
@@ -183,7 +195,7 @@ Four 4-turn sessions ran in balanced `A-B-B-A` order after loading a ~73 KB (~18
 
 | Field | Value |
 | --- | --- |
-| Plugin source hash | `4afb64ac88c3…` (`3605e39`, used for `effort-warm`, `projection`, `cohort`, initial `speculative`); `b021e90d9bd7…` (`4.0 s` speculative background deadline fix) |
+| Plugin source hash | `4afb64ac88c3…` (`3605e39`, used for `effort-warm`, `projection`, `cohort`, initial `speculative`); `b021e90d9bd7…` ([`62b9915`](https://github.com/bgrablin/hermes-switchyard/commit/62b99155b0cf37894426ca8ee848bf91e412ff69), `4.0 s` speculative background deadline fix) |
 | Harness SHA-256 (`phase4_ab.py`) | `4ea5f874196b…` (`effort-warm`, `projection`); `717d01c77121…` (`cohort`, `speculative` after inline-join & Responses-API `tool_messages` fixes) |
 | Host & models | Hermes Agent `v1.0.0`, Python `3.14.9`, provider `nous` (`openai/gpt-6.2-sol`, `reasoning_effort: high`), Jev via OpenRouter (`typesafe/jev-1.13`) |
 | Boundaries | Public synthetic fixtures only; single-model main agent (`openai/gpt-6.2-sol`); small sample sizes (`n = 3–4` tasks per suite); `cohort` tested same-model effort tiers rather than heterogeneous models; `speculative` used a synthetic `2.5 s` test sleep. |
@@ -261,10 +273,19 @@ Three isolated 2-turn sessions per arm fixed `calc.py` with V4A `patch`, also ed
 
 ### Phase 5 provenance and reproduction
 
+| Runs | Plugin source hash | Matching source | `phase5_ab.py` SHA-256 |
+| --- | --- | --- | --- |
+| `scaled-247`, `large-72`, heterogeneous 4B and hardened 4A/4C | `4bbb1a1d147c…` | [`fcb5145`](https://github.com/bgrablin/hermes-switchyard/commit/fcb514520ebd3df9bf8183cb951db23c03b96cc9) | Used `native_ab.py` and `phase4_ab.py` |
+| `skill-staging`, `projection-real` run 1 | `5dafc4b8e1c1…` | [`56daa66`](https://github.com/bgrablin/hermes-switchyard/commit/56daa662d216f3d8912f3c3a3679aec57bf03d00) | `f3037178d577…` (skill staging) |
+| `cache-compaction` | `e3e56a876307…` | [`12af66e`](https://github.com/bgrablin/hermes-switchyard/commit/12af66e394efcbcff44cc6f2032b57793934afbc) with `hermes_switchyard/host_compat.py` from [`56daa66`](https://github.com/bgrablin/hermes-switchyard/commit/56daa662d216f3d8912f3c3a3679aec57bf03d00) | `0ed59e0cdec2…` |
+| `projection-real` run 2, `speculative-v4a` | `9abb1dc6f7b1…` | [`12af66e`](https://github.com/bgrablin/hermes-switchyard/commit/12af66e394efcbcff44cc6f2032b57793934afbc) | `dda3581d3524…` |
+
+**Reconstructing the cache-compaction run.** The recorded hashes match an intermediate snapshot. Start with the files at [`12af66e`](https://github.com/bgrablin/hermes-switchyard/commit/12af66e394efcbcff44cc6f2032b57793934afbc) and substitute `hermes_switchyard/host_compat.py` from [`56daa66`](https://github.com/bgrablin/hermes-switchyard/commit/56daa662d216f3d8912f3c3a3679aec57bf03d00). The historical `native_ab.plugin_source_hash` then returns `e3e56a876307a34183c59be246bed41a5d85b34a2c0068527d9af09d35257d0c`.
+
+The harness is hashed separately. In `evaluation/benchmark/phase5_ab.py` at `12af66e`, use the `LiveRunner.open_arm`, `close_arm`, `_verify_projection_hooks` and `suite_speculative_v4a` definitions from `56daa66`. With the original LF line endings, the resulting file has SHA-256 `0ed59e0cdec27bba97736873d3f3f696bd83bb24a5e3f1812ab2c0504c5f7c6f`.
+
 | Field | Value |
 | --- | --- |
-| Plugin source hashes | `4bbb1a1d147c…` (`fcb5145`: `scaled-247`, `large-72`, `4B` hetero, hardened `4A`/`4C`); `5dafc4b8e1c1…` (`skill-staging`, `projection-real` Run 1); `e3e56a876307…` (`cache-compaction`); `9abb1dc6f7b1…` (`projection-real` Run 2, `speculative-v4a`) |
-| Harness SHA-256 (`phase5_ab.py`) | `f3037178d577…` (`skill-staging`); `0ed59e0cdec2…` (`cache-compaction`); `dda3581d3524…` (`projection-real` Run 2, `speculative-v4a`) |
 | Host & models | Hermes Agent `v1.0.0`, Python `3.14.9`, provider `nous` (`openai/gpt-6.2-sol`, `reasoning_effort: high`; plus `anthropic/claude-haiku-5.5` on `4B` hetero), Jev via OpenRouter (`typesafe/jev-1.13`) |
 | Boundaries | Public synthetic fixtures only; single main model (`openai/gpt-6.2-sol`); `cache-compaction` measured warm-cache deferral (`compression_count: 0` vs. `2`) and did not exercise cold-phase extractive compaction live; `speculative-v4a` used a `2.5 s` synthetic test sleep; `skill-staging` inserted a `6.0 s` inter-turn idle window outside `wall_ms`. |
 
