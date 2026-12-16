@@ -36,6 +36,8 @@ _PROXY_PASSWORD = "fixture-key-value"
 _TARGET_HOST = module.urllib.parse.urlsplit(module.DEFAULT_ENDPOINT).hostname
 _OK_BODY = b'{"model":"typesafe/jev-1.13","answers":{"answer":{"noul":0.9}},"usage":{}}'
 _QUESTIONS = {"answer": {"type": "noul", "instructions": "Is it true?"}}
+_SERVER_IO_TIMEOUT = 3.0
+_STOP_CHECK_INTERVAL = 0.1
 
 
 def _openssl(*args: str, cwd: Path) -> None:
@@ -128,7 +130,8 @@ class _Server(threading.Thread):
         self.listener.listen(16)
         self.port = self.listener.getsockname()[1]
         self.accepted = 0
-        self._connections: list[socket.socket] = []
+        self._workers: list[threading.Thread] = []
+        self._stopping = threading.Event()
         # Bounded, sanitized record of exceptions a double swallowed: where it
         # happened and the exception type only, never a message or any data.
         self.faults: list[str] = []
@@ -151,31 +154,36 @@ class _Server(threading.Thread):
             except OSError:
                 return
             self.accepted += 1
-            self._connections.append(connection)
-            threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
+            worker = threading.Thread(target=self._serve, args=(connection,), daemon=True)
+            self._workers.append(worker)
+            worker.start()
 
     def _serve(self, connection: socket.socket) -> None:
         try:
-            self.handle(connection)
+            # The worker owns its stream through close. Bound handshake and
+            # setup I/O within the join deadline even if the peer stalls.
+            with connection:
+                connection.settimeout(_SERVER_IO_TIMEOUT)
+                self.handle(connection)
         except Exception as exc:  # a double never fails the test by raising
             self.record_fault(exc)
-        finally:
-            with contextlib.suppress(OSError):
-                connection.close()
 
     def handle(self, connection: socket.socket) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
 
     def stop(self) -> None:
+        self._stopping.set()
         # close() alone can leave a Linux accept() blocked in the listener thread.
         with contextlib.suppress(OSError):
             self.listener.shutdown(socket.SHUT_RDWR)
         with contextlib.suppress(OSError):
             self.listener.close()
-        self.join(1)
-        for connection in self._connections:
-            with contextlib.suppress(OSError):
-                connection.close()
+        self.join(5)
+        for worker in self._workers:
+            worker.join(5)
+        active = sum(worker.is_alive() for worker in self._workers)
+        if self.is_alive() or active:
+            raise AssertionError(f"{type(self).__name__} did not stop (listener={self.is_alive()}, workers={active})")
 
 
 def _read_head(connection: Any) -> bytes | None:
@@ -196,15 +204,38 @@ class _Target(_Server):
         self.status = status
         self.body = body
         self.requests: list[dict[str, str]] = []
+        self._disconnect = threading.Event()
         super().__init__()
 
+    def shutdown_connections(self) -> None:
+        # End existing keep-alives for the stale tunnel test. The next
+        # connection must still be able to serve the replay.
+        previous = self._disconnect
+        self._disconnect = threading.Event()
+        previous.set()
+
     def handle(self, connection: socket.socket) -> None:
-        tls = self.context.wrap_socket(connection, server_side=True)
-        self._connections.append(tls)
+        with self.context.wrap_socket(connection, server_side=True) as tls:
+            self._respond(tls)
+
+    def _respond(self, tls: ssl.SSLSocket) -> None:
+        disconnect = self._disconnect
+
+        def read() -> bytes:
+            # Shutting down a duplicate socket need not wake a Windows TLS
+            # read. Check cancellation between bounded reads instead.
+            while not self._stopping.is_set() and not disconnect.is_set():
+                try:
+                    return tls.recv(4096)
+                except TimeoutError:
+                    continue
+            return b""
+
         buffered = b""
         while True:
+            tls.settimeout(_STOP_CHECK_INTERVAL)
             while b"\r\n\r\n" not in buffered:
-                chunk = tls.recv(4096)
+                chunk = read()
                 if not chunk:
                     return
                 buffered += chunk
@@ -213,11 +244,15 @@ class _Target(_Server):
             headers = {line.split(":", 1)[0].lower(): line.split(":", 1)[1].strip() for line in lines[1:]}
             length = int(headers.get("content-length", "0"))
             while len(rest) < length:
-                rest += tls.recv(4096)
+                chunk = read()
+                if not chunk:
+                    return
+                rest += chunk
             buffered = rest[length:]
             self.requests.append({"request_line": lines[0], **headers})
             reason = {200: "OK", 302: "Found"}.get(self.status, "Status")
             extra = "Location: https://elsewhere.invalid/\r\n" if self.status == 302 else ""
+            tls.settimeout(_SERVER_IO_TIMEOUT)
             tls.sendall(
                 f"HTTP/1.1 {self.status} {reason}\r\nContent-Type: application/json\r\n{extra}"
                 f"Content-Length: {len(self.body)}\r\n\r\n".encode() + self.body
@@ -248,9 +283,13 @@ class _Proxy(_Server):
 
     def handle(self, connection: Any) -> None:
         if self.tls is not None:
-            connection = self.tls.wrap_socket(connection, server_side=True)
+            with self.tls.wrap_socket(connection, server_side=True) as tls:
+                self._connect(tls)
+        else:
+            self._connect(connection)
+
+    def _connect(self, connection: Any) -> None:
         if self.mode == "plain_http_only":
-            connection.settimeout(5)
             # Capture both bytes used by the assertion before the HTTP reply
             # lets a TLS client reset the connection and discard unread bytes.
             prefix = bytearray()
@@ -287,19 +326,19 @@ class _Proxy(_Server):
             connection.sendall(b"not http at all\r\n\r\n")
         elif mode == "oversize":
             connection.sendall(b"HTTP/1.1 200 OK\r\n" + b"X-Pad: " + b"a" * 20000)
-            threading.Event().wait(0.2)
+            self._stopping.wait(0.2)
         elif mode == "extra_bytes":
             connection.sendall(b"HTTP/1.1 200 OK\r\n\r\nINJECTED")
-            threading.Event().wait(0.2)
+            self._stopping.wait(0.2)
         elif mode == "close":
             return
         elif mode == "hang":
-            threading.Event().wait(3)
+            self._stopping.wait(3)
         elif mode == "ok":
             assert self.target is not None
-            upstream = socket.create_connection(("127.0.0.1", self.target.port))
-            connection.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            self._relay(connection, upstream)
+            with socket.create_connection(("127.0.0.1", self.target.port), timeout=_SERVER_IO_TIMEOUT) as upstream:
+                connection.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                self._relay(connection, upstream)
 
     @staticmethod
     def _ready(readable, writable, timeout):
@@ -331,11 +370,11 @@ class _Proxy(_Server):
         try:
             for end in sockets:
                 end.setblocking(False)
-            while not done:
+            while not done and not self._stopping.is_set():
                 readable = [end for end in sockets if len(outbox[upstream if end is client_side else client_side]) < 65536]
                 writable = [end for end in sockets if outbox[end]]
                 buffered = [end for end in readable if getattr(end, "pending", lambda: 0)()]
-                ready_read, ready_write = self._ready(readable, writable, 0 if buffered else 0.5)
+                ready_read, ready_write = self._ready(readable, writable, 0 if buffered else _STOP_CHECK_INTERVAL)
                 for end in dict.fromkeys(buffered + ready_read):
                     try:
                         data = end.recv(16384)
@@ -356,7 +395,7 @@ class _Proxy(_Server):
                 if done:
                     # Flush what was read before the other side ended, then stop.
                     for end in sockets:
-                        while outbox[end]:
+                        while outbox[end] and not self._stopping.is_set():
                             _, ready_write = self._ready([], [end], 1.0)
                             if not ready_write:
                                 break
@@ -928,9 +967,7 @@ class ProxyPoolIsolationTests(_ProxyTestCase):
         client = DecisionClient(api_key=_API_KEY, proxy=self.settings(proxy), timeout=5)
         self.addCleanup(client.close)
         self.decide(client)
-        for connection in target._connections:
-            with contextlib.suppress(OSError):
-                connection.shutdown(socket.SHUT_RDWR)
+        target.shutdown_connections()
         # The target has ended the session. Wait until the proxy double has shut both
         # tunnel ends down, so the pooled client socket is genuinely stale (the peer's
         # end of stream has been sent) and the replay below does not depend on timing.
@@ -947,6 +984,34 @@ class ProxyDoubleRelayTests(_ProxyTestCase):
         proxy = self.proxy(target=None)
         proxy.stop()
         self.assertFalse(proxy.is_alive())
+
+    def test_stop_checks_preserve_a_fragmented_request(self):
+        target = self.target()
+        stream = mock.Mock()
+        stream.recv.side_effect = [
+            b"POST / HTTP/1.1\r\nContent-Len", TimeoutError(),
+            b"gth: 2\r\n\r\na", TimeoutError(), b"b", b"",
+        ]
+        target._respond(stream)
+        self.assertEqual(target.requests, [{"request_line": "POST / HTTP/1.1", "content-length": "2"}])
+        stream.sendall.assert_called_once()
+
+    def test_stop_finishes_a_tls_reader_before_the_next_test(self):
+        workers = []
+
+        class ObservedTarget(_Target):
+            def handle(self, connection):
+                workers.append(threading.current_thread())
+                super().handle(connection)
+
+        server = self.serve(ObservedTarget(self.pki.server_context(self.pki.target)))
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5) as raw:
+            with self.client_ctx.wrap_socket(raw, server_hostname=_TARGET_HOST) as client:
+                client.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                self.assertIn(b"HTTP/1.1 200 OK", _read_head(client) or b"")
+                # Keep the peer open while the worker waits for another request.
+                server.stop()
+                self.assertFalse(workers[0].is_alive())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux select descriptor limit")
     def test_relay_flushes_to_a_socket_above_the_select_limit(self):
@@ -985,13 +1050,28 @@ class ProxyDoubleRelayTests(_ProxyTestCase):
     def relay_pair(self):
         client_user, client_proxy = socket.socketpair()
         upstream_proxy, upstream_target = socket.socketpair()
-        for end in (client_user, client_proxy, upstream_proxy, upstream_target):
-            self.addCleanup(end.close)
         proxy = self.proxy(target=None)
         runner = threading.Thread(target=proxy._relay, args=(client_proxy, upstream_proxy), daemon=True)
         runner.start()
-        self.addCleanup(runner.join, 5)
+
+        def stop_relay():
+            client_user.close()
+            upstream_target.close()
+            runner.join(5)
+            self.assertFalse(runner.is_alive())
+
+        self.addCleanup(stop_relay)
         return proxy, runner, client_user, upstream_target
+
+    def test_stopping_an_idle_relay_does_not_require_peer_traffic(self):
+        proxy, runner, client, target = self.relay_pair()
+        target.settimeout(5)
+        client.sendall(b"!")
+        self.assertEqual(target.recv(1), b"!")
+        proxy.stop()
+        self.assertTrue(proxy.relays_closed.wait(5), "idle relay ignored server stop")
+        runner.join(5)
+        self.assertFalse(runner.is_alive())
 
     def test_upstream_end_of_stream_reaches_a_client_reader_that_is_blocked(self):
         proxy, runner, client_user, upstream_target = self.relay_pair()

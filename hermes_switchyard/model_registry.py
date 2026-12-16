@@ -11,8 +11,10 @@ candidate list at the routing point rather than inferring policy from prose.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Sequence
 
+from .cache_cost_advice import DEFAULT_MIN_INCREMENTAL_COST
 from .client import DEFAULT_OPERATION_DEADLINE_SECONDS
 from .routing import DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD, route_model
 
@@ -32,6 +34,10 @@ def route_model_from_registry(
     public_or_sanitized_data_ack: bool = True,
     deadline_seconds: float = DEFAULT_OPERATION_DEADLINE_SECONDS,
     registry: Sequence[dict[str, Any]] | None = None,
+    cache_cost_protection: bool = False,
+    cache_context: Mapping[str, Any] | None = None,
+    trusted_cache_context: bool = False,
+    min_incremental_cost: float = DEFAULT_MIN_INCREMENTAL_COST,
 ) -> dict[str, Any]:
     """Recommend a model from a code-owned registry without changing runtime state."""
     candidates = list(APPROVED_MODEL_REGISTRY if registry is None else registry)
@@ -64,4 +70,8 @@ def route_model_from_registry(
         capability_fit_threshold=capability_fit_threshold,
         public_or_sanitized_data_ack=public_or_sanitized_data_ack,
         deadline_seconds=deadline_seconds,
+        cache_cost_protection=cache_cost_protection,
+        cache_context=cache_context,
+        trusted_cache_context=trusted_cache_context,
+        min_incremental_cost=min_incremental_cost,
     )

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping, MutableMapping, Sequence
 
+from .cache_cost_advice import DEFAULT_MIN_INCREMENTAL_COST
 from .client import DEFAULT_OPERATION_DEADLINE_SECONDS
 from .model_policy import recommend_approved_model
 from .model_registry import route_model_from_registry
@@ -153,6 +154,10 @@ def recommend_model_route(
     deadline_seconds: float = DEFAULT_OPERATION_DEADLINE_SECONDS,
     registry: Sequence[dict[str, Any]] | None = None,
     seam: Mapping[str, Any] | None = None,
+    cache_cost_protection: bool = False,
+    cache_context: Mapping[str, Any] | None = None,
+    trusted_cache_context: bool = False,
+    min_incremental_cost: float = DEFAULT_MIN_INCREMENTAL_COST,
 ) -> dict[str, Any]:
     """First-class approved-registry recommendation with an auditable receipt.
 
@@ -168,6 +173,10 @@ def recommend_model_route(
         public_or_sanitized_data_ack=public_or_sanitized_data_ack,
         deadline_seconds=deadline_seconds,
         registry=registry,
+        cache_cost_protection=cache_cost_protection,
+        cache_context=cache_context,
+        trusted_cache_context=trusted_cache_context,
+        min_incremental_cost=min_incremental_cost,
     )
     return _as_receipt(routed, source="code_owned_registry", seam=seam)
 
@@ -185,6 +194,10 @@ def recommend_model_route_from_profile(
     capability_fit_threshold: float = DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD,
     now: Any = None,
     seam: Mapping[str, Any] | None = None,
+    cache_cost_protection: bool = False,
+    cache_context: Mapping[str, Any] | None = None,
+    trusted_cache_context: bool = False,
+    min_incremental_cost: float = DEFAULT_MIN_INCREMENTAL_COST,
 ) -> dict[str, Any]:
     """Profile-owned approved-registry recommendation with an auditable receipt."""
     kwargs: dict[str, Any] = {
@@ -197,7 +210,12 @@ def recommend_model_route_from_profile(
         "deadline_seconds": deadline_seconds,
         "public_or_sanitized_data_ack": public_or_sanitized_data_ack,
         "capability_fit_threshold": capability_fit_threshold,
+        "cache_cost_protection": cache_cost_protection,
+        "trusted_cache_context": trusted_cache_context,
+        "min_incremental_cost": min_incremental_cost,
     }
+    if cache_context is not None:
+        kwargs["cache_context"] = cache_context
     if now is not None:
         kwargs["now"] = now
     routed = recommend_approved_model(**kwargs)

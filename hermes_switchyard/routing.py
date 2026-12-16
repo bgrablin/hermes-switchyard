@@ -8,9 +8,17 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from typing import Any
 
 from . import receipt_state
+from .cache_cost_advice import (
+    DEFAULT_MIN_INCREMENTAL_COST,
+    CacheEvidence,
+    evaluate_model_route_cache_advice,
+    parse_cache_context,
+    parse_model_pricing,
+)
 from .client import (
     DEFAULT_OPERATION_DEADLINE_SECONDS,
     EXPECTED_MODEL,
@@ -847,7 +855,13 @@ def _model_requirements(requirements: dict) -> dict[str, Any]:
     return parsed
 
 
-def _model_candidates(candidates: list[dict]) -> list[dict[str, Any]]:
+def _optional_candidate_str(value: Any, name: str) -> str:
+    if type(value) is not str or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value.strip()
+
+
+def _model_candidates(candidates: list[dict], *, include_cache_metadata: bool) -> list[dict[str, Any]]:
     if not isinstance(candidates, list) or not candidates:
         raise ValueError("candidates must contain at least 1 entry")
     # Validate exact identifiers and common descriptions first.
@@ -878,7 +892,7 @@ def _model_candidates(candidates: list[dict]) -> list[dict[str, Any]]:
             registry_generation = _positive_integer(
                 item["registry_generation"], f"candidate {identifier!r}.registry_generation"
             )
-        records.append({
+        record = {
             "id": identifier,
             "description": description,
             "approved": approved,
@@ -888,7 +902,19 @@ def _model_candidates(candidates: list[dict]) -> list[dict[str, Any]]:
             "cost": cost,
             "registry_generation": registry_generation,
             "position": position,
-        })
+        }
+        if include_cache_metadata:
+            for name in ("provider", "model"):
+                if item.get(name) is not None:
+                    record[name] = _optional_candidate_str(item[name], f"candidate {identifier!r}.{name}")
+            if item.get("base_url") is not None:
+                if type(item["base_url"]) is not str:
+                    raise ValueError(f"candidate {identifier!r}.base_url must be a string")
+                record["base_url"] = item["base_url"].strip()
+            if "pricing" in item:
+                price = item["pricing"]
+                record["pricing"] = parse_model_pricing(price) if price is not None else None
+        records.append(record)
     return records
 
 
@@ -1036,16 +1062,27 @@ def _route_model_impl(
     client: Any,
     capability_fit_threshold: float = DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD,
     public_or_sanitized_data_ack: bool = True,
+    cache_cost_protection: bool = False,
+    cache_context: CacheEvidence | Mapping[str, Any] | None = None,
+    trusted_cache_context: bool = False,
+    min_incremental_cost: float = DEFAULT_MIN_INCREMENTAL_COST,
 ) -> dict:
     """Filter model candidates locally, ask Jev for fit scores, then pick cheapest.
 
     Policy metadata is never inferred from descriptions. No runtime model is
     changed and no automatic fallback is attempted when the route abstains.
+    An opted-in estimate may change the recommendation only when a trusted
+    integration attests the supplied cache evidence.
     """
     _require_public_data_ack(public_or_sanitized_data_ack)
     fit_threshold = _bounded_number(capability_fit_threshold, "capability_fit_threshold")
+    evidence = None
+    if cache_cost_protection:
+        min_incremental_cost = _nonnegative_number(min_incremental_cost, "min_incremental_cost")
+        if cache_context is not None:
+            evidence = cache_context if isinstance(cache_context, CacheEvidence) else parse_cache_context(cache_context)
     parsed_requirements = _model_requirements(requirements)
-    records = _model_candidates(candidates)
+    records = _model_candidates(candidates, include_cache_metadata=cache_cost_protection)
     eligible, excluded = _eligible_model_candidates(records, parsed_requirements)
     base = {
         "status": "abstained",
@@ -1060,6 +1097,8 @@ def _route_model_impl(
         "latency_ms": None,
         "usage": {},
     }
+    if cache_cost_protection:
+        base["applied"] = False
     if not eligible:
         # Local policy excluded every candidate before any Jev request.
         base["request_count"] = 0
@@ -1123,22 +1162,53 @@ def _route_model_impl(
     if not qualified:
         base["abstention_reason"] = "no_candidate_met_capability_fit_threshold"
         return base
-    selected = min(qualified, key=lambda candidate: (candidate["cost"], candidate["position"]))
-    base.update({"status": "selected", "selected": selected["id"], "abstention_reason": None})
+    cheapest = min(qualified, key=lambda candidate: (candidate["cost"], candidate["position"]))
+    selected = cheapest["id"]
+    if cache_cost_protection:
+        advice = evaluate_model_route_cache_advice(
+            evidence,
+            qualified=qualified,
+            alternative=cheapest,
+            trusted=trusted_cache_context is True,
+            minimum=min_incremental_cost,
+        )
+        base["cache_advice"] = advice
+        if advice["protected"]:
+            selected = advice["current_candidate_id"]
+            base["alternative_selected"] = cheapest["id"]
+            base["selection_policy"] = (
+                "warm-cache cost-protected qualified candidate; advisory only; runtime model is unchanged"
+            )
+    base.update({"status": "selected", "selected": selected, "abstention_reason": None})
     return base
 
 
 def route_model(
-    *, task: str, candidates: list[dict], requirements: dict, client: Any,
+    *,
+    task: str,
+    candidates: list[dict],
+    requirements: dict,
+    client: Any,
     capability_fit_threshold: float = DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD,
     public_or_sanitized_data_ack: bool = True,
     deadline_seconds: float = DEFAULT_OPERATION_DEADLINE_SECONDS,
+    cache_cost_protection: bool = False,
+    cache_context: CacheEvidence | Mapping[str, Any] | None = None,
+    trusted_cache_context: bool = False,
+    min_incremental_cost: float = DEFAULT_MIN_INCREMENTAL_COST,
 ) -> dict:
     with request_budget_scope(
         client, MAX_DECISION_REQUESTS, deadline_seconds=deadline_seconds
     ):
         return _route_model_impl(
-            task=task, candidates=candidates, requirements=requirements, client=client,
+            task=task,
+            candidates=candidates,
+            requirements=requirements,
+            client=client,
             capability_fit_threshold=capability_fit_threshold,
             public_or_sanitized_data_ack=public_or_sanitized_data_ack,
+            cache_cost_protection=cache_cost_protection,
+            cache_context=cache_context,
+            trusted_cache_context=trusted_cache_context,
+            min_incremental_cost=min_incremental_cost,
         )

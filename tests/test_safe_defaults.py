@@ -71,7 +71,7 @@ class _Context:
         self.middleware_callbacks[name] = _callback
 
     def register_tool(self, *, name, toolset, check_fn=None, **_kwargs):
-        self.tools[name] = {"toolset": toolset, "check_fn": check_fn}
+        self.tools[name] = {"toolset": toolset, "check_fn": check_fn, "schema": _kwargs.get("schema")}
 
     def register_system_prompt_section(self, name, _text, **_kwargs):
         self.prompt_sections.append(name)
@@ -149,6 +149,11 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["defer_tool_schemas"]["registered"], False)
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"]["enabled"], True)
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["predictive_skill_staging"]["enabled"], True)
+        self.assertEqual(hermes_switchyard._RUNTIME_STATUS["cache_cost_protection"], {
+            "enabled": False, "min_incremental_cost": 0.002,
+        })
+        for name in ("jev_model_route", "jev_model_route_approved"):
+            self.assertNotIn("cache_context", context.tools[name]["schema"]["parameters"]["properties"])
         self.assertEqual(hermes_switchyard._RUNTIME_STATUS["cache_locked_compaction"], {
             "enabled": False, "reason": "host_context_engine_unavailable",
         })
@@ -308,6 +313,18 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         self.assertIn("pre_llm_call", context.hooks)
         self.assertNotIn(PRELOADED_SKILLS_SECTION, context.prompt_sections)
 
+    def test_cache_cost_protection_alone_adds_no_hooks_or_middleware(self):
+        context = _register({**DEFAULT_ON_OFF, "cache_cost_protection": True})
+        self.assertEqual(context.hooks, [])
+        self.assertEqual(context.middleware, [])
+        self.assertEqual(hermes_switchyard._RUNTIME_STATUS["cache_cost_protection"], {
+            "enabled": True, "min_incremental_cost": 0.002,
+        })
+        for name in ("jev_model_route", "jev_model_route_approved"):
+            self.assertIn("cache_context", context.tools[name]["schema"]["parameters"]["properties"])
+        for callback in context.unload_callbacks:
+            callback()
+
 
 class DefaultValueTests(unittest.TestCase):
     def test_manifest_defaults(self):
@@ -341,6 +358,8 @@ class DefaultValueTests(unittest.TestCase):
             "predictive_field_projection_doc_chrome": "false",
             "cohort_delegation_routing": "false",
             "speculative_verification": "false",
+            "cache_cost_protection": "false",
+            "cache_cost_min_incremental": "0.002",
         }
         for key, value in expected.items():
             with self.subTest(setting=key):

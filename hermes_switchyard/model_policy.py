@@ -2,15 +2,23 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any
 
+from .cache_cost_advice import (
+    DEFAULT_MIN_INCREMENTAL_COST,
+    ModelPricing,
+    PricingLookup,
+    parse_cache_context,
+    parse_model_pricing,
+)
 from .client import DEFAULT_OPERATION_DEADLINE_SECONDS, MAX_OPERATION_DEADLINE_SECONDS, PartialAccountingError
 from .routing import DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD, route_model
 
 _ALLOWED_KEYS = frozenset({
     "id", "provider", "model", "account", "approved", "data_classes_allowed",
-    "tool_capabilities", "context_limit", "cost", "description",
+    "tool_capabilities", "context_limit", "cost", "description", "base_url", "pricing",
 })
 # Request, latency, and usage totals route_model reports. Every result built
 # from a routed answer carries them so explicit-tool history keeps the spend.
@@ -48,7 +56,9 @@ def _parse_deadline(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def _validate_registry(registry: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+def _validate_registry(
+    registry: Any, *, include_cache_metadata: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
     if not isinstance(registry, list) or not registry:
         raise ValueError("approved model registry must be a non-empty list")
     projected: list[dict[str, Any]] = []
@@ -82,6 +92,19 @@ def _validate_registry(registry: Any) -> tuple[list[dict[str, Any]], dict[str, d
             "approved": approved,
             "cost": float(cost),
         }
+        if include_cache_metadata:
+            candidate.update(provider=str(provider).strip(), model=str(model).strip())
+            base_url = item.get("base_url", "")
+            if type(base_url) is not str:
+                candidate["pricing"] = None
+            else:
+                candidate["base_url"] = base_url.strip()
+                if "pricing" in item:
+                    # An unusable explicit card cannot fall back to a public rate.
+                    try:
+                        candidate["pricing"] = parse_model_pricing(item["pricing"], source="approved_model_registry")
+                    except ValueError:
+                        candidate["pricing"] = None
         for key in ("data_classes_allowed", "tool_capabilities"):
             if key in item:
                 values = item[key]
@@ -108,6 +131,37 @@ def _validate_registry(registry: Any) -> tuple[list[dict[str, Any]], dict[str, d
     return projected, metadata
 
 
+def build_registry_pricing_lookup(
+    registry: Any, *, registry_version: Any, valid_until: Any,
+) -> PricingLookup | None:
+    """Use the current operator rate only when the active effort route matches one approved entry."""
+    deadline = _parse_deadline(valid_until)
+    if not isinstance(registry_version, str) or not registry_version.strip() or deadline is None:
+        return None
+    try:
+        candidates, _ = _validate_registry(registry, include_cache_metadata=True)
+    except (TypeError, ValueError):
+        return None
+
+    def lookup(provider: str, model: str, base_url: str) -> ModelPricing | None:
+        if datetime.now(timezone.utc) >= deadline:
+            return None
+        matches = [
+            row for row in candidates
+            if row["approved"] and row["provider"] == provider and row["model"] == model
+        ]
+        # Hermes' middleware gives no approved registry account. Even a second
+        # unpriced account for the same provider/model makes the rate ambiguous.
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        if row.get("base_url", "").rstrip("/") != base_url:
+            return None
+        return row.get("pricing")
+
+    return lookup
+
+
 def recommend_approved_model(
     *,
     task: str,
@@ -121,6 +175,10 @@ def recommend_approved_model(
     deadline_seconds: float = DEFAULT_OPERATION_DEADLINE_SECONDS,
     capability_fit_threshold: float = DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD,
     now: datetime | None = None,
+    cache_cost_protection: bool = False,
+    cache_context: Mapping[str, Any] | None = None,
+    trusted_cache_context: bool = False,
+    min_incremental_cost: float = DEFAULT_MIN_INCREMENTAL_COST,
 ) -> dict[str, Any]:
     """Return a typed recommendation without changing the active Hermes route.
 
@@ -140,9 +198,11 @@ def recommend_approved_model(
     if deadline <= current:
         return _base("stale_registry", version, "registry_expired")
     try:
-        candidates, metadata = _validate_registry(registry)
+        candidates, metadata = _validate_registry(registry, include_cache_metadata=cache_cost_protection)
     except (TypeError, ValueError):
         return _base("invalid_registry", version, "registry_validation_failed")
+    # Validate optional caller evidence before entering the provider error boundary.
+    evidence = parse_cache_context(cache_context) if cache_cost_protection and cache_context is not None else None
     owned_client = None
     if client is None and callable(client_factory):
         owned_client = client = client_factory()
@@ -155,6 +215,10 @@ def recommend_approved_model(
             deadline_seconds=deadline_seconds,
             capability_fit_threshold=capability_fit_threshold,
             public_or_sanitized_data_ack=public_or_sanitized_data_ack,
+            cache_cost_protection=cache_cost_protection,
+            cache_context=evidence,
+            trusted_cache_context=trusted_cache_context,
+            min_incremental_cost=min_incremental_cost,
         )
     except PartialAccountingError as exc:
         # A later Jev batch failed after earlier batches were billed. Keep that
@@ -215,4 +279,12 @@ def recommend_approved_model(
         "request_count": routed.get("request_count"),
         "abstention_reason": None,
     })
+    if "cache_advice" in routed:
+        result["cache_advice"] = routed["cache_advice"]
+    alt = routed.get("alternative_selected")
+    if isinstance(alt, str) and alt in metadata:
+        result["alternative_selected"] = alt
+        result["alternative_recommendation"] = {"id": alt, **metadata[alt]}
+    if routed.get("cache_advice", {}).get("protected") is True:
+        result["selection_policy"] = routed["selection_policy"]
     return result

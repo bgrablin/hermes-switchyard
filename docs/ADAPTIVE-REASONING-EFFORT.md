@@ -238,6 +238,22 @@ After a write tool, the next request goes back to your level with no Jev call (`
 
 **Monotonic warm-cache hold.** Only request-scoped effort (or OpenRouter Claude `verbosity`) fields change (aside from stripping legacy persisted Switchyard receipt lines from older histories when adaptive-effort middleware is active). Once a session has a warm cached prefix (`>= 16,000` cached tokens observed via `post_api_request`, or estimated from system prompt plus replayed history through the last assistant turn), Switchyard holds the wire effort monotonically for the 1-hour cache window (`warm_cache_latched`, no Jev calls): it never lowers back down, and only rises monotonically up to your cap on a failed tool call, local high-effort/high-stakes turn, or scan-blocked turn. The hold releases automatically after 1 hour idle, a `/reasoning` cap change, a model/route change, or `/switchyard effort pin|auto`.
 
+**Opt-in sub-16K cost-aware cache protection.** With adaptive effort already enabled, set `cache_cost_protection: true` to check proposed `high` to `low` changes on the Nous Chat Completions route for `openai/gpt-6.2-sol`. The [small-12 benchmark](BENCHMARKS.md#adaptive-reasoning-effort-abba-small-12-general-cwd-16-turns) observed reduced cache reads on that change. Switchyard requires a recent positive read from the immediately preceding request on the same route, a matching prefix, and applicable input and cache-read rates. The in-memory prefix fingerprint expires for this check after five minutes. To provide rates, use a current [approved registry](MODEL-ROUTING.md#optional-cost-aware-cache-protection-cache_cost_protection) with a unique approved entry for the route, an explicit `base_url` of `https://inference-api.nousresearch.com/v1`, and your applicable standard rate card. Hermes does not supply rates for this route at the pinned version.
+
+When the estimated cold-prefix premium reaches `cache_cost_min_incremental`, Switchyard retains `high` within your cap and reports `cache_cost_protected` in `/switchyard effort status`. The estimate covers prefix input alone. Ordinary effort rules apply with missing rates or evidence, on other effort or provider changes (including Anthropic adaptive thinking), or when tool schema deferral is enabled. The check has no new hosted calls and keeps the existing `/reasoning` cap, pin and failed-tool recovery rules.
+
+Offline replay for the sub-16K case in #217 used synthetic rates of 2.50 USD per million input tokens and 0.60 USD per million cache-read tokens. The ordinary decision for this follow-up was low effort.
+
+| Observed cache reads | Opt-in prefix premium | Normal effort | With protection |
+| ---: | ---: | --- | --- |
+| 0 | — | Low | Low |
+| 300 | 0.00057 USD | Low | Low |
+| 1,046 | 0.0019874 USD | Low | Low |
+| 3,502 | 0.0066538 USD | Low | High via cost protection |
+| 16,000 and 22,000 | — | High via the existing latch | High via the existing latch |
+
+The same-turn recovery replay also held effort after the first successful tool call without asking Jev again (#279).
+
 **Delegated tasks keep their own state.** A subagent or background fork that shares the session ID but runs under a different task ID gets its own level, model, mode, cached choice, and tool outcomes. It never changes the foreground cap or mode, and `/switchyard effort` neither reads nor changes it.
 
 **Compression rotation.** When compression moves the session to a new ID before the first request of a turn:
@@ -258,6 +274,8 @@ After a write tool, the next request goes back to your level with no Jev call (`
 | `adaptive_reasoning_effort_allow_raise` | `false` | Opt-in. When `true`, `auto` may go one level above your level after a failed tool call; once raised, the higher level holds for the rest of that turn and resets on the next turn. |
 | `adaptive_reasoning_effort_deadline_seconds` | `0.0` | How long to wait for Jev: `0.0` (default) uses the route default (`0.7 s` on OpenRouter, `0.4 s` on direct TypeSafe); explicit values from `0.1` to `1.5` s apply on every route. In `hermes switchyard status --json`, `settings.deadline_seconds` is `null` when using the route default (in-session `session_status()` shows the resolved float). On timeout, your level is sent unchanged. |
 | `adaptive_reasoning_effort_step_adaptation` | `false` | Opt-in. When `true`, allows bounded step-level asks after routine read-only rounds (at most one level below yours). `false` (default) makes one decision per turn. |
+| `cache_cost_protection` | `false` | Opt-in check for a supported sub-16K `high` to `low` change with a matched cached prefix and local rates. |
+| `cache_cost_min_incremental` | `0.002` | Minimum estimated input premium in the declared currency. |
 | `adaptive_reasoning_effort_receipt_mode` | `auto` | Retained for compatibility (`auto`, `always`, `off`). Switchyard no longer appends receipt lines to replies; inspect via `/switchyard effort status` or `summary`. |
 | `adaptive_reasoning_effort_receipt_line` | `true` | Legacy on/off (`true` → `auto`, `false` → `off`). Prefer `adaptive_reasoning_effort_receipt_mode`. |
 | `adaptive_reasoning_effort_default` | `medium` | Deprecated and unused since 0.5.4. |
@@ -306,7 +324,7 @@ Model routing (`jev_model_route`) stays advisory (`applied: false`). This featur
 
 | Group | Reason codes |
 | --- | --- |
-| Decided | `jev_selected`, `jev_step_selected`, `local_trivial` (`jev_called: false`), `warm_cache_latched` (`jev_called: false`), `cached`, `cached_unchanged` |
+| Decided | `jev_selected`, `jev_step_selected`, `local_trivial` (`jev_called: false`), `warm_cache_latched` (`jev_called: false`), `cache_cost_protected`, `cached`, `cached_unchanged` |
 | Passed through | `no_room`, `pinned`, `excluded_model`, `no_host_effort`, `reasoning_disabled`, `unsupported_route`, `disabled` |
 | Kept your level | `invalid_choice`, `kept_requested_local_high_effort` (`jev_called: false`), `kept_requested_on_jev_timeout`, `kept_requested_on_jev_failure`, `kept_requested_ack_required`, `kept_requested_no_task_text`, `kept_requested_restricted_text`, `kept_requested_high_stakes`, `kept_requested_after_tool_failure`, `kept_requested_after_write`, `kept_requested_low_confidence`, `kept_requested_metadata_change_request`, `kept_requested_metadata_high_stakes` |
 

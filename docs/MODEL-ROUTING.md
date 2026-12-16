@@ -58,11 +58,12 @@ An empty, malformed, wholly unapproved, or expired registry makes no provider ca
 
 ## Tool contract
 
-The caller supplies only:
+The caller supplies:
 
 - public or sanitized task text;
 - explicit requirements for data classes, tools, context, and budget;
 - an optional bounded capability-fit threshold;
+- optional `cache_context` when cost-aware cache advice is enabled;
 - `public_or_sanitized_data_ack: true`.
 
 Example model-facing call shape:
@@ -92,6 +93,27 @@ The typed response distinguishes:
 
 A selected response includes the exact registry ID and local provider/model/account projection. It always includes `applied: false` and the policy text `active Hermes route is unchanged`.
 
+### Optional cost-aware cache protection (`cache_cost_protection`)
+
+Set `cache_cost_protection: true` to compare the input cost of reusing a warm prefix with the cost of sending it cold to a different qualified model. The tools accept explicit `cache_context` because Hermes tool dispatch lacks verified evidence about the prefix the next request will use. Provide the current candidate's exact ID, the observed read count, and the age of the evidence. Supply `uncached_input_tokens: 0` only when there is no additional uncached input. Omit unknown fields.
+
+```json
+{
+  "current_candidate_id": "routine-worker",
+  "cache_phase": "warm",
+  "cached_tokens": 10000,
+  "uncached_input_tokens": 0,
+  "age_seconds": 3,
+  "ttl_seconds": 120
+}
+```
+
+The evidence expires after 300 seconds or at the supplied `ttl_seconds`, whichever comes first. A `pricing` card declares `unit` (`usd_per_token`, `usd_per_1k_tokens`, `usd_per_1m_tokens`, or the corresponding `credits_` unit), `input`, and `cache_read` rates as available. For a rate that changes above a whole-prompt `tier_threshold_tokens`, supply `input_above` or `cache_read_above`. Rates come from the approved registry, the generic tool caller's candidate cards, or Hermes' bundled first-party rate snapshot for matching routes. The existing ordinal `cost` still controls ranking and the routing budget. Subscription-included usage has no comparable token rate. Rate resolution is local.
+
+`cache_advice` labels the evidence and rate sources and reports `estimate_only: true`. It gives `warm_prefix_cost`, `cold_prefix_cost`, and `incremental_cold_input_cost` when the rates support them, and `net_input_cost_delta` when the uncached input is known and priced. Both models use the supplied token counts for the comparison. The estimates exclude output, cache writes, and decision costs. The tools keep their original recommendation and use caller claims only for estimates.
+
+A trusted Python integration may pass `trusted_cache_context=True` alongside the opt-in after verifying the context and rate assumptions. When both candidates qualify and the estimated net input increase reaches `cache_cost_min_incremental`, the advisory recommendation can retain the warm candidate. The lower ordinal-cost candidate appears as `alternative_selected` and, for the approved registry, `alternative_recommendation`. The result remains `applied: false`. Stale, incomplete, unpriced, or incompatible evidence leaves the ordinary recommendation in place.
+
 ## Applying a recommendation
 
 By default, Switchyard does not apply a recommendation. The operator or coordinator uses Hermes' normal explicit model-selection workflow and its account, quota, and data controls. A recommendation grants no new provider, model, account, credential, or paid-fallback authority.
@@ -100,7 +122,7 @@ By default, Switchyard does not apply a recommendation. The operator or coordina
 
 On **Hermes Agent v1.0.0+ Desktop and Web** (hosts that expose `ctx.emit_to_session`, `ctx.register_rpc`, `COMPOSER_AREAS.top`, `host.request`, and `surfaceModelSwitchConfirm` for guarded models), you can opt into a separate composer-top action banner by setting `approved_model_desktop_apply: true` in your profile's `plugins.entries.hermes-switchyard.settings` (restart the gateway and start a fresh session after changing):
 
-- **`jev_model_route_approved` only, unchanged tool contract:** Only selected results from `jev_model_route_approved` emit a recommendation offer (`plugin.hermes-switchyard.model_route_recommendation`). `jev_model_route_approved` still returns `applied: false` and never mutates the model when called; `jev_model_route`, assistant text, and transcript directives never render an apply action.
+- **`jev_model_route_approved` only, unchanged tool contract:** Only selected results from `jev_model_route_approved` emit a recommendation offer (`plugin.hermes-switchyard.model_route_recommendation`). `jev_model_route_approved` still returns `applied: false` and never mutates the model when called; `jev_model_route`, assistant text, and transcript directives never render an apply action. The offer target comes exclusively from the approved `recommendation`.
 - **Separate UI lifecycle:** The banner registers its own `COMPOSER_AREAS.top` contribution (`switchyard-model-route-recommendation`), separate from inline activity notices (`activity_notice_enabled`) and their next-message preload expiry logic. It honors explicit **Dismiss**, backend clear/supersede events, bounded offer expiry (capped at 15 minutes and `approved_model_registry_valid_until`), and `ctx.onDispose` cleanup.
 - **Deliberate click, session-only scope, native confirmation:** No implicit switch ever runs. Clicking **Switch for this session** first re-verifies the session-bound offer nonce, expiry, and current live profile approval constraints through `plugin.hermes-switchyard.model_route.authorize_apply` (`ctx.register_rpc`), then calls Hermes Desktop's `config.set` (`key: "model"`, `value: "<model> --provider <provider> --session"`) on the session's owning gateway (`host.request` for the active gateway, or `host.profileRoutes()` + `host.requestProfile()` for a uniquely matched secondary profile/connection; ambiguous or mismatched owners fail closed). This switches only the current session for subsequent turns (queued for the next turn when busy) and never silently edits global `config.yaml`. When Hermes returns `confirm_required: true` (expensive-model, data-policy, or large-context guard), the action routes through Hermes's native `surfaceModelSwitchConfirm` dialog and re-checks backend approval before resending `confirm_expensive_model: true`; builds without `surfaceModelSwitchConfirm` fail closed rather than bypassing confirmation.
 - **Unsupported or older hosts:** Hosts without `ctx.emit_to_session` / `ctx.register_rpc` record `host_desktop_rpc_seam_unavailable` and stay recommend-only; Desktop builds without `host.request` show a non-actionable notice instead of an apply button.

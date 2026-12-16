@@ -520,6 +520,9 @@ class ApprovalTests(unittest.TestCase):
                         "HERMES_HOME": hermes_home,
                         "HERMES_DISABLE_LAZY_INSTALLS": "1",
                         "HERMES_SKIP_UPDATE_CHECK": "1",
+                        # Hermes honors this marker to keep its background model catalog
+                        # fetch from writing reasoning_caps.json during profile cleanup.
+                        "PYTEST_CURRENT_TEST": self.id(),
                     },
                 ),
                 patch(

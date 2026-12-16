@@ -28,10 +28,20 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .cache_cost_advice import (
+    CACHE_EVIDENCE_MAX_AGE_SECONDS,
+    DEFAULT_MIN_INCREMENTAL_COST,
+    PricingLookup,
+    PromptPrefix,
+    effort_cache_route,
+    evaluate_effort_cache_advice,
+    prompt_prefix,
+)
 from .client import (
     DEFAULT_ENDPOINT,
     MAX_CONNECTION_IDLE_SECONDS,
@@ -71,6 +81,7 @@ _MAX_DECISION_THREADS = 8
 WARM_CACHE_LATCH_TOKENS = 16_000
 WARM_CACHE_TTL_SECONDS = 3600.0
 WARM_CACHE_LATCHED_REASON = "warm_cache_latched"
+CACHE_COST_PROTECTED_REASON = "cache_cost_protected"
 LOCAL_HIGH_EFFORT_REASON = "kept_requested_local_high_effort"
 
 
@@ -1508,6 +1519,7 @@ def _kept_label(receipt: Mapping[str, Any]) -> str:
         _LOW_CONFIDENCE_REASON: "low cloud confidence",
         LOCAL_HIGH_EFFORT_REASON: "high-effort request",
         WARM_CACHE_LATCHED_REASON: "warm prompt cache",
+        CACHE_COST_PROTECTED_REASON: "warm prompt cache",
         "kept_requested_on_jev_failure": "cloud unavailable",
         "invalid_choice": "invalid cloud answer",
     }
@@ -1528,6 +1540,7 @@ def _human_reason(reason_code: Any) -> str:
         LOCAL_TRIVIAL_REASON: "local decision",
         LOCAL_HIGH_EFFORT_REASON: "high-effort request (local)",
         WARM_CACHE_LATCHED_REASON: "held for warm prompt cache",
+        CACHE_COST_PROTECTED_REASON: "held for warm cache cost",
         "cached": "reused earlier decision",
         "cached_unchanged": "reused earlier decision",
         "pinned": "pinned (your level)",
@@ -1667,6 +1680,13 @@ class _JevClientPool:
         _close_quietly(stale)
 
 
+@dataclass(frozen=True)
+class _CacheCostObservation:
+    prefix: PromptPrefix
+    cached_tokens: int
+    requested_at: float
+
+
 class _SessionEffortState:
     """Effort state for one session or one delegated task. ``baseline`` is the user's level; the plugin never ratchets it."""
 
@@ -1719,6 +1739,8 @@ class _SessionEffortState:
         "warm_route",
         "warm_gen",
         "warm_holds",
+        "cache_cost_request_id",
+        "cache_cost_observation",
     )
 
     def __init__(self, mode: str) -> None:
@@ -1776,6 +1798,8 @@ class _SessionEffortState:
         self.warm_route: tuple[str, ...] | None = None
         self.warm_gen = 0
         self.warm_holds = 0
+        self.cache_cost_request_id: str | None = None
+        self.cache_cost_observation: _CacheCostObservation | None = None
         self.last_choice: dict[str, Any] = {
             "effort": None,
             "reason_code": "no_request_yet",
@@ -1862,6 +1886,10 @@ class ReasoningEffortController:
         capability_resolver: EffortCapabilitiesResolver | None = None,
         capability_lookup: EffortLookupPort | None = None,
         deleted_sessions: DeletedSessions | None = None,
+        cache_cost_protection: Any = False,
+        cache_cost_min_incremental: Any = DEFAULT_MIN_INCREMENTAL_COST,
+        pricing_lookup: PricingLookup | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.enabled = enabled is True
         # Deprecated: the fallback is always the request's own level.
@@ -1872,6 +1900,13 @@ class ReasoningEffortController:
         self.deadline_setting = normalize_deadline_seconds(deadline_seconds)
         # Live route identity (no raw credential); a change replaces the pooled Jev clients.
         self.client_identity = client_identity
+        self._clock = clock or time.monotonic
+        self.cache_cost_protection = parse_bool_setting(cache_cost_protection)
+        min_inc = _finite_nonneg_number(cache_cost_min_incremental)
+        self.cache_cost_min_incremental = (
+            min(max(min_inc, 0.0), 100.0) if min_inc is not None else DEFAULT_MIN_INCREMENTAL_COST
+        )
+        self._pricing_lookup = pricing_lookup
         self._capabilities = (
             capability_resolver
             if capability_resolver is not None
@@ -2298,6 +2333,8 @@ class ReasoningEffortController:
         """
         state.warm_effort = None
         state.last_sent = None
+        state.cache_cost_request_id = None
+        state.cache_cost_observation = None
         if clear_turn_raise:
             state.turn_raise = None
         if cache_expired:
@@ -2338,11 +2375,27 @@ class ReasoningEffortController:
             if kind == "write":
                 state.turn_wrote = True
 
-    def _publish(self, receipt: Mapping[str, Any], state: _SessionEffortState) -> dict[str, Any]:
+    def _publish(
+        self,
+        receipt: Mapping[str, Any],
+        state: _SessionEffortState,
+        *,
+        sent_request: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         global _LAST_RECEIPT, _LAST_RECEIPT_OWNER
         payload = dict(receipt)
-        # Host request identity for post_api_request usage; kept out of receipts and records.
+        # Host request/route metadata for post_api_request usage; kept out of receipts and records.
         api_request_id = payload.pop("_api_request_id", None)
+        cost_route = payload.pop("_cache_cost_route", None)
+        payload.pop("_previous_cache_observation", None)
+        # A failed decision can still be followed by a successful model request.
+        # Fingerprint only the high payload actually sent, including unchanged retries.
+        cache_cost_request = None
+        if cost_route is not None and sent_request is not None and payload.get("effort") == "high":
+            prefix = prompt_prefix(sent_request)
+            if prefix is not None:
+                cache_cost_request = (cost_route, prefix, self._clock())
+                state.cache_cost_request_id = _identifier(api_request_id)
         with _LAST_RECEIPT_LOCK:
             if payload.get("session_id") not in self._retired_sessions:
                 _LAST_RECEIPT = dict(payload)
@@ -2364,7 +2417,12 @@ class ReasoningEffortController:
         deferred = False
         if not state.delegated:
             self._note_turn_receipt(payload, latency)
-            deferred = self._note_request_usage(payload, api_request_id, warm_gen=state.warm_gen)
+            deferred = self._note_request_usage(
+                payload,
+                api_request_id,
+                warm_gen=state.warm_gen,
+                cache_cost_request=cache_cost_request,
+            )
         if not deferred:
             self._write_record(payload)
         return payload
@@ -2458,7 +2516,12 @@ class ReasoningEffortController:
                 entry["jev_ms"] += latency
             if receipt.get("status") == "cached":
                 entry["cached"] += 1
-            if receipt.get("reason_code") in (LOCAL_TRIVIAL_REASON, LOCAL_HIGH_EFFORT_REASON, WARM_CACHE_LATCHED_REASON):
+            if receipt.get("reason_code") in (
+                LOCAL_TRIVIAL_REASON,
+                LOCAL_HIGH_EFFORT_REASON,
+                WARM_CACHE_LATCHED_REASON,
+                CACHE_COST_PROTECTED_REASON,
+            ):
                 entry["local"] += 1
             if receipt.get("scan_reason") == METADATA_ONLY_REASON:
                 entry["metadata_only"] = True
@@ -2552,7 +2615,12 @@ class ReasoningEffortController:
     # -- measured usage (post_api_request) --------------------------------------
 
     def _note_request_usage(
-        self, receipt: Mapping[str, Any], api_request_id: Any, *, warm_gen: int | None = None
+        self,
+        receipt: Mapping[str, Any],
+        api_request_id: Any,
+        *,
+        warm_gen: int | None = None,
+        cache_cost_request: tuple[tuple[str, str, str, str], PromptPrefix, float] | None = None,
     ) -> bool:
         """Remember the effort sent for one foreground request until its usage arrives.
 
@@ -2596,6 +2664,7 @@ class ReasoningEffortController:
                 "requested": requested,
                 "sent": sent,
                 "warm_gen": warm_gen,
+                **({"cache_cost_request": cache_cost_request} if cache_cost_request is not None else {}),
                 **({"record": record_copy} if record_copy is not None else {}),
             }
             self._request_usage.move_to_end(request_id)
@@ -2633,7 +2702,7 @@ class ReasoningEffortController:
         for context, records in deleted:
             context.run(self._write_records, records)
 
-    def record_request_usage(self, api_request_id: Any, usage: Any) -> None:
+    def record_request_usage(self, api_request_id: Any, usage: Any, **context: Any) -> None:
         """Apply measured token usage for one request that this plugin saw.
 
         A request sent at the user's level adds one baseline sample for (model, level). A
@@ -2666,6 +2735,21 @@ class ReasoningEffortController:
             with state.lock:
                 if pending.get("warm_gen") in (None, state.warm_gen):
                     state.warm_prefix = True
+        cache_request = pending.get("cache_cost_request")
+        cached_read = cache_tokens.get("cache_read_input_tokens", 0)
+        if state is not None and cache_request is not None and 0 < cached_read < WARM_CACHE_LATCH_TOKENS:
+            route, prefix, requested_at = cache_request
+            hook_route = (
+                context.get("provider"), context.get("model"), context.get("api_mode"),
+                str(context.get("base_url") or "").rstrip("/"),
+            )
+            with state.lock:
+                if (
+                    request_id == state.cache_cost_request_id
+                    and context.get("session_id") == pending["session"]
+                    and hook_route == route
+                ):
+                    state.cache_cost_observation = _CacheCostObservation(prefix, cached_read, requested_at)
         reasoning = _token_count(usage.get("reasoning_tokens"))
         output = _token_count(usage.get("output_tokens"))
         if reasoning is None and output is None:
@@ -2706,11 +2790,11 @@ class ReasoningEffortController:
                 entry["saved"] += delta
 
     def build_post_api_request_hook(self) -> Callable[..., None]:
-        """Return a ``post_api_request`` hook that reads only the ``usage`` token counts."""
+        """Read request identity, route, and token counts from ``post_api_request``."""
 
-        def on_post_api_request(api_request_id: Any = None, usage: Any = None, **_kwargs: Any) -> None:
+        def on_post_api_request(api_request_id: Any = None, usage: Any = None, **kwargs: Any) -> None:
             try:
-                self.record_request_usage(api_request_id, usage)
+                self.record_request_usage(api_request_id, usage, **kwargs)
             except Exception:  # usage accounting never breaks a request
                 pass
             return None
@@ -2775,6 +2859,7 @@ class ReasoningEffortController:
             "default_mode": self.mode,
             "exclude_models": list(self.exclude_models),
             "allow_raise": self.allow_raise,
+            "cache_cost_protection": self.cache_cost_protection,
             "deadline_seconds": self.deadline_seconds,
             "step_adaptation": self.step_adaptation,
             "receipt_mode": self.receipt_mode,
@@ -2787,7 +2872,7 @@ class ReasoningEffortController:
             last = state.last_choice
             warm_hold = (
                 None
-                if state.warm_at is not None and time.monotonic() - state.warm_at > WARM_CACHE_TTL_SECONDS
+                if state.warm_at is not None and self._clock() - state.warm_at > WARM_CACHE_TTL_SECONDS
                 else state.warm_effort
             )
             return {
@@ -2799,6 +2884,7 @@ class ReasoningEffortController:
                 "model": state.model,
                 "last_sent": last.get("effort"),
                 "last_reason": last.get("reason_code"),
+                **({"cache_advice": dict(last["cache_advice"])} if "cache_advice" in last else {}),
                 "jev_calls": state.jev_calls,
                 "requests": state.requests,
                 "warm_cache_hold": warm_hold,
@@ -3029,6 +3115,10 @@ class ReasoningEffortController:
             )
             lines.append(f"  model: {status.get('model')}")
             lines.append(f"  warm-cache hold: {status.get('warm_cache_hold') or 'none'}")
+            advice = status.get("cache_advice", {})
+            if advice.get("status") == "evaluated":
+                delta = advice["incremental_cold_input_cost"]
+                lines.append(f"  estimated cold input premium: {delta:.6g} {advice['currency']}")
             lines.append(f"  requests: {status.get('requests')}, cloud decisions: {status.get('jev_calls')}")
             recent = list(status.get("recent") or [])
             if recent:
@@ -3047,6 +3137,8 @@ class ReasoningEffortController:
         lines.append(f"  excluded models: {excluded}")
         lines.append(f"  allow raise: {'yes' if status.get('allow_raise') else 'no'}")
         lines.append(f"  step adaptation: {'on' if status.get('step_adaptation') else 'off'}")
+        if status.get("cache_cost_protection"):
+            lines.append("  cache-cost protection: on")
         mode = status.get("receipt_mode") or ("auto" if status.get("receipt_line") else "off")
         lines.append(f"  receipt mode: {mode}")
         lines.append(f"  deadline: {status.get('deadline_seconds')} seconds")
@@ -3062,6 +3154,7 @@ class ReasoningEffortController:
         requested: str | None,
         base: Mapping[str, Any],
         extra: Mapping[str, Any] | None = None,
+        sent_request: Mapping[str, Any] | None = None,
     ) -> None:
         receipt = {
             **base,
@@ -3074,7 +3167,7 @@ class ReasoningEffortController:
         }
         if extra:
             receipt.update(extra)
-        self._publish(receipt, state)
+        self._publish(receipt, state, sent_request=sent_request)
         return None
 
     def on_llm_request(
@@ -3126,6 +3219,9 @@ class ReasoningEffortController:
             base["_api_request_id"] = context.get("api_request_id")
 
         with state.lock:
+            previous_cache = state.cache_cost_observation
+            state.cache_cost_observation = None
+            state.cache_cost_request_id = None
             state.requests += 1
             capture = self._captured_task(session_id=session_id, task_id=task_id, turn_id=turn_id)
             if not self.enabled:
@@ -3179,13 +3275,15 @@ class ReasoningEffortController:
                 state.model = model_key
                 state.dirty = True
                 self._release_latches(state, clear_turn_raise=cap_changed)
+                previous_cache = None
             # The provider's prompt cache belongs to one route and expires after an idle hour.
-            now = time.monotonic()
+            now = self._clock()
             route = tuple(str(item or "").strip().lower() for item in (provider, model, api_mode, base_url))
             if route != state.warm_route or (
                 state.warm_at is not None and now - state.warm_at > WARM_CACHE_TTL_SECONDS
             ):
                 self._release_latches(state, cache_expired=True)
+                previous_cache = None
             state.warm_route = route
             state.warm_at = now
             base["mode"] = state.mode
@@ -3232,6 +3330,8 @@ class ReasoningEffortController:
             if requested_wire not in ladder:
                 # Host sent a level outside the route ladder after clamp — preserve.
                 return self._unchanged(state, reason="no_room", requested=requested, base=base)
+            if self.cache_cost_protection and not state.delegated and _identifier(base.get("_api_request_id")) is not None:
+                base["_cache_cost_route"] = effort_cache_route(provider, model, api_mode, base_url, raw_request)
             cap_index = ladder.index(requested_wire)
             if self.allow_raise and state.turn_raise in ladder and ladder.index(state.turn_raise) > cap_index:
                 # A raise after a failed tool holds for the rest of the turn: no mid-turn drop.
@@ -3317,6 +3417,8 @@ class ReasoningEffortController:
             if warm_held and state.warm_effort in candidates:
                 # Never offer levels below the held warm effort while checking a failed-tool raise.
                 candidates = candidates[candidates.index(state.warm_effort) :]
+            if not warm_held and previous_cache is not None:
+                base["_previous_cache_observation"] = previous_cache
             stale_choice = state.choice_effort is not None and state.choice_effort not in candidates
             # A local choice holds only until a tool runs: then the turn is no longer trivial.
             local_expired = state.choice_local and closed is not None
@@ -3390,12 +3492,15 @@ class ReasoningEffortController:
                         requested=requested,
                         base=base,
                         extra=extra,
+                        sent_request=raw_request,
                     )
                 effort = str(choice.get("effort"))
                 if effort not in candidates:
                     state.choice_effort = None
                     state.turn_stakes = None
-                    return self._unchanged(state, reason="invalid_choice", requested=requested, base=base)
+                    return self._unchanged(
+                        state, reason="invalid_choice", requested=requested, base=base, sent_request=raw_request
+                    )
                 state.choice_effort = effort
                 state.turn_stakes = _finite_or_none(choice.get("stakes"))
                 state.turn_decisions.append(effort)
@@ -3450,7 +3555,9 @@ class ReasoningEffortController:
                     effort = state.step_choice
                     receipt = {**base, "status": "cached", "reason_code": "cached"}
                 elif state.choice_effort is None:
-                    return self._unchanged(state, reason="cached_unchanged", requested=requested, base=base)
+                    return self._unchanged(
+                        state, reason="cached_unchanged", requested=requested, base=base, sent_request=raw_request
+                    )
                 else:
                     effort = state.choice_effort
                     reason = (
@@ -3484,6 +3591,26 @@ class ReasoningEffortController:
         capabilities: RouteEffortCapabilities | None = None,
     ) -> dict[str, Any] | None:
         """Apply *effort* to the request and publish the receipt; the caller holds ``state.lock``."""
+        previous_cache = receipt.pop("_previous_cache_observation", None)
+        cost_route = receipt.get("_cache_cost_route")
+        if (
+            cost_route is not None and requested == receipt.get("cap") == "high"
+            and effort == "low" and previous_cache is not None
+            and 0 <= self._clock() - previous_cache.requested_at < CACHE_EVIDENCE_MAX_AGE_SECONDS
+            and prompt_prefix(raw_request, previous_cache.prefix.message_count) == previous_cache.prefix
+        ):
+            advice = evaluate_effort_cache_advice(
+                route=cost_route,
+                cached=previous_cache.cached_tokens,
+                prior_effort="high",
+                candidate_effort=effort,
+                minimum=self.cache_cost_min_incremental,
+                pricing_lookup=self._pricing_lookup,
+            )
+            receipt["cache_advice"] = advice
+            if advice["protected"]:
+                effort = "high"
+                receipt["reason_code"] = CACHE_COST_PROTECTED_REASON
         receipt.update(
             {
                 "effort": effort,
@@ -3526,7 +3653,7 @@ class ReasoningEffortController:
         # usage accounting can observe it. Publication cannot undo the decision.
         if receipt.get("session_id") in self._retired_sessions:
             return self._unchanged(state, reason="session_deleted", requested=requested, base=receipt)
-        self._publish(receipt, state)
+        self._publish(receipt, state, sent_request=modified)
         return result
 
     # -- step-level adaptation ------------------------------------------------
@@ -4425,6 +4552,9 @@ def register_reasoning_effort_adapter(
     register_llm_request: bool = True,
     on_controller: Callable[[ReasoningEffortController], None] | None = None,
     deleted_sessions: DeletedSessions | None = None,
+    cache_cost_protection: Any = False,
+    cache_cost_min_incremental: Any = DEFAULT_MIN_INCREMENTAL_COST,
+    pricing_lookup: PricingLookup | None = None,
 ) -> dict[str, Any]:
     """Register llm_request middleware, turn and tool hooks, and ``/switchyard``.
 
@@ -4441,10 +4571,17 @@ def register_reasoning_effort_adapter(
         DEFAULT_RECEIPT_MODE if receipt_mode is None and receipt_line is None
         else receipt_mode if receipt_mode is not None else receipt_line
     )
+    resolved_min_inc = _finite_nonneg_number(cache_cost_min_incremental)
     settings = {
         "mode": normalize_mode(mode),
         "exclude_models": list(_resolve_exclude_models(exclude_models)),
         "allow_raise": parse_bool_setting(allow_raise),
+        "cache_cost_protection": parse_bool_setting(cache_cost_protection),
+        "cache_cost_min_incremental": (
+            min(max(resolved_min_inc, 0.0), 100.0)
+            if resolved_min_inc is not None
+            else DEFAULT_MIN_INCREMENTAL_COST
+        ),
         "deadline_seconds": normalize_deadline_seconds(deadline_seconds),
         "step_adaptation": step_adaptation is True or (
             not isinstance(step_adaptation, bool) and parse_bool_setting(step_adaptation)
@@ -4496,6 +4633,9 @@ def register_reasoning_effort_adapter(
         receipt_mode=settings["receipt_mode"],
         client_identity=client_identity,
         deleted_sessions=deleted_sessions,
+        cache_cost_protection=settings["cache_cost_protection"],
+        cache_cost_min_incremental=settings["cache_cost_min_incremental"],
+        pricing_lookup=pricing_lookup,
     )
     _ACTIVE_LLM_REQUEST_CALLBACK = controller.on_llm_request
     register_middleware = getattr(ctx, "register_middleware", None)
