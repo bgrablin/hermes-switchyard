@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import re
 import unicodedata
 from collections import Counter
@@ -38,14 +40,79 @@ MAX_DESCRIPTION_CHARS = 4096
 MAX_TOKENS = 128
 MAX_RESPONSE_CHARS = 8 * 1024 * 1024
 MAX_PAIRS = 4096
+_HEADER_BYTES = 8192
 
 
 class CatalogError(ValueError):
     """Only closed-set catalog reasons may cross the CLI boundary."""
 
 
-def _tokens(description: str) -> frozenset[str]:
-    return frozenset(re.findall(r"[a-z0-9]+", description.casefold())) - _STOPWORDS
+def _comparison_tokens(description: str) -> tuple[frozenset[str], bool]:
+    """Keep uncased letter runs intact alongside a meaningful ASCII description."""
+    folded = description.casefold()
+    words = frozenset(re.findall(r"[a-z0-9]+", folded)) - _STOPWORDS
+    if description.isascii():
+        return words, True
+    mixed = False
+    for char in description:
+        if char.isascii():
+            continue
+        category = unicodedata.category(char)
+        if category == "Lo":
+            mixed = True
+        elif char.isalnum() or category.startswith("M"):
+            return words, False
+    if mixed:
+        # No segmentation assumptions for unspaced scripts. Keep each span
+        # as one exact token, so differing qualifiers affect the denominator.
+        if len(words - _GENERIC) < 2:
+            return words, False
+        words = words.union(re.findall(r"[^\W_a-z0-9]+", folded))
+    return words, True
+
+
+def _registered_description(name: str) -> str | None:
+    """Read only a bounded header from the active profile's registered plugin skill."""
+    from .host_compat import host_attr
+    from .receipt_history import _open_safe_regular_read
+
+    owner, _, bare = name.partition(":")
+    if not bare or ":" in bare:
+        return None
+    try:
+        get_manager = host_attr("hermes_cli.plugins", "get_plugin_manager")
+        get_home = host_attr("hermes_constants", "get_hermes_home")
+        parse = host_attr("agent.skill_utils", "parse_frontmatter")
+        if not (callable(get_manager) and callable(get_home) and callable(parse)):
+            return None
+        manager = get_manager()
+        home = Path(get_home())
+        path = home / "plugins" / owner / "skills" / bare / "SKILL.md"
+        if not home.is_absolute() or manager.find_plugin_skill(name) != path:
+            return None
+        opened = _open_safe_regular_read(path, stop_roots=frozenset({home.parent}))
+        if opened is None:
+            return None
+        with os.fdopen(opened[0], "rb", buffering=0) as stream:
+            header = bytearray()
+            while True:
+                line = stream.readline(_HEADER_BYTES - len(header) + 1)
+                if not line or len(header) + len(line) > _HEADER_BYTES:
+                    return None
+                fence = line.rstrip(b"\r\n")
+                if not header and fence.removeprefix(b"\xef\xbb\xbf") != b"---":
+                    return None
+                closing = bool(header) and fence == b"---"
+                header.extend(line)
+                if closing:
+                    break
+        fields, _ = parse(header.decode("utf-8-sig").replace("\r\n", "\n") + "\n")
+        value = fields.get("description")
+        if fields.get("name") == bare and type(value) is str and value.strip() and len(value) <= MAX_DESCRIPTION_CHARS:
+            return value
+    except Exception:  # Optional host APIs and unreadable headers leave the registry finding intact.
+        return None
+    return None
 
 
 def _diagnostic(code: str, names: list[str], **evidence: Any) -> dict[str, Any]:
@@ -56,6 +123,10 @@ def _diagnostic(code: str, names: list[str], **evidence: Any) -> dict[str, Any]:
 
 def lint_catalog(rows: Any, *, include_style: bool = False) -> dict[str, Any]:
     """Produce name-only findings from the registry's name and description fields."""
+    return _lint_catalog(rows, include_style=include_style, recover_headers=False)
+
+
+def _lint_catalog(rows: Any, *, include_style: bool, recover_headers: bool) -> dict[str, Any]:
     if not isinstance(rows, list):
         raise CatalogError("invalid_catalog")
     if len(rows) > MAX_SKILLS:
@@ -66,6 +137,7 @@ def lint_catalog(rows: Any, *, include_style: bool = False) -> dict[str, Any]:
     diagnostics: list[dict[str, Any]] = []
     invalid_reasons: Counter[str] = Counter()
     comparison_omitted = 0
+    recovered = 0
     name_counts: dict[str, int] = {}
     for row in rows:
         if isinstance(row, Mapping):
@@ -90,17 +162,16 @@ def lint_catalog(rows: Any, *, include_style: bool = False) -> dict[str, Any]:
             invalid_reasons[reason] += 1
             continue
         name, description = cast(str, name), cast(str, description)
-        words = _tokens(description)
+        if recover_headers and not description.strip() and row.get("category") == "plugin":
+            fallback = _registered_description(name)
+            if fallback:
+                description = fallback
+                recovered += 1
+        words, comparable = _comparison_tokens(description)
         if len(words) > MAX_TOKENS:
             invalid_reasons["too_many_tokens"] += 1
             continue
         normalized[name] = " ".join(description.casefold().split())
-        # Do not imply full-text comparison for descriptions the ASCII tokenizer
-        # cannot represent. Still permit opt-in length/wording inspection.
-        comparable = not any(
-            not c.isascii() and (c.isalnum() or unicodedata.category(c).startswith("M"))
-            for c in description
-        )
         if not comparable:
             comparison_omitted += 1
         issues = []
@@ -135,7 +206,8 @@ def lint_catalog(rows: Any, *, include_style: bool = False) -> dict[str, Any]:
                 continue
             if len(pairs) >= MAX_PAIRS:
                 raise CatalogError("catalog_too_confusable")
-            evidence = {"method": "ascii_token_jaccard", "similarity": round(score, 6),
+            method = "ascii_token_jaccard" if all(token.isascii() for token in union) else "mixed_token_jaccard"
+            evidence = {"method": method, "similarity": round(score, 6),
                         "shared_tokens": shared, "union_tokens": len(union),
                         "left_only_tokens": len(words - peer_words),
                         "right_only_tokens": len(peer_words - words),
@@ -177,6 +249,7 @@ def lint_catalog(rows: Any, *, include_style: bool = False) -> dict[str, Any]:
     counts = {
         "input_rows": len(rows), "skills": len(findings), "invalid_rows": invalid, "pairs": len(pairs),
         "compared_skills": len(candidates), "comparison_omitted": comparison_omitted,
+        "plugin_descriptions_recovered": recovered,
         "empty_description": sum("empty_description" in entry["issues"] for entry in ordered_findings),
         "low_information_description": sum("low_information_description" in entry["issues"] for entry in ordered_findings),
         "near_duplicate": sum(pair["kind"] == "near_duplicate" for pair in pairs),
@@ -205,7 +278,7 @@ def discover_report(*, include_style: bool = False) -> dict[str, Any]:
     payload = json.loads(raw) if isinstance(raw, str) else raw
     if not isinstance(payload, Mapping) or payload.get("success") is not True:
         raise CatalogError("catalog_unavailable")
-    return lint_catalog(payload["skills"], include_style=include_style)
+    return _lint_catalog(payload["skills"], include_style=include_style, recover_headers=True)
 
 
 def format_report(report: dict[str, Any], *, limit: int | None = 20) -> str:
@@ -222,6 +295,9 @@ def format_report(report: dict[str, Any], *, limit: int | None = 20) -> str:
         lines.append("No actionable findings from these checks; this is not a routing-quality certificate.")
     if report["invalid_reasons"]:
         lines.append("Incomplete coverage: " + ", ".join(f"{k}={v}" for k, v in report["invalid_reasons"].items()))
+    if counts.get("plugin_descriptions_recovered"):
+        lines.append(f"Used registered plugin headers for {counts['plugin_descriptions_recovered']} "
+                     "blank registry descriptions. Routing metadata is unchanged.")
     if counts["comparison_omitted"]:
         lines.append(f"ASCII comparison omitted {counts['comparison_omitted']} non-ASCII descriptions; "
                      "no collision claim is made for them.")

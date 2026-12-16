@@ -5,13 +5,15 @@ import argparse
 import contextlib
 import io
 import json
+from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
 
 import hermes_switchyard as plugin
-from hermes_switchyard import skill_lint
+from hermes_switchyard import host_compat, skill_lint
 
 
 class ActionableSkillLintTests(unittest.TestCase):
@@ -146,6 +148,85 @@ class ActionableSkillLintTests(unittest.TestCase):
         values = [ranks[d["severity"]] for d in first["diagnostics"]]
         self.assertEqual(values, sorted(values))
         self.assertEqual(sum(first["severity_counts"].values()), len(first["diagnostics"]))
+
+    def test_mixed_script_comparison_keeps_distinguishing_letter_runs(self):
+        prefix = "Inspect renewal certificates "
+        rows = [{"name": name, "description": prefix + suffix}
+                for name, suffix in (("one", "\u68c0\u67e5"), ("two", "\u66f4\u65b0"),
+                                     ("three", "\u68c0\u67e5"))]
+        report = skill_lint.lint_catalog(rows)
+        self.assertEqual(report["counts"]["compared_skills"], 3)
+        self.assertTrue(report["comparison_complete"])
+        self.assertEqual(report["counts"]["near_duplicate"], 1)
+        self.assertEqual(report["counts"]["confusable"], 2)
+        evidence = next(pair["evidence"] for pair in report["pairs"] if pair["names"] == ["one", "two"])
+        self.assertEqual(evidence["method"], "mixed_token_jaccard")
+        self.assertEqual(evidence["similarity"], 0.6)
+        self.assertNotIn("\u68c0\u67e5", json.dumps(report, ensure_ascii=False))
+
+    def test_plugin_blank_uses_only_registered_header_and_retains_source_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill = root / "plugins" / "demo" / "skills" / "audit" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            header = "---\r\nname: audit\r\ndescription: Inspect synthetic manifests\r\n---\r\n"
+            skill.write_bytes(header.encode() + b"BODY_SENTINEL\xff")
+            rows = [
+                {"name": "demo:audit", "category": "plugin", "description": " "},
+                {"name": "demo:other", "category": "plugin", "description": "Generate daily reports"},
+                {"name": "local", "description": ""},
+            ]
+            manager = mock.Mock()
+            manager.find_plugin_skill.return_value = skill
+            parse = host_compat.require_host_attr("agent.skill_utils", "parse_frontmatter")
+            parser = mock.Mock(wraps=parse)
+            with mock.patch.object(host_compat, "host_attr", side_effect=lambda module, key: {
+                "get_plugin_manager": lambda: manager, "get_hermes_home": lambda: root, "parse_frontmatter": parser,
+            }[key]):
+                code, text = self.cli(rows, "--json")
+                self.assertEqual(code, 0)
+                report = json.loads(text)
+                self.assertEqual(report["counts"]["empty_description"], 1)
+                self.assertEqual(report["counts"]["plugin_descriptions_recovered"], 1)
+                self.assertEqual(report["counts"]["compared_skills"], 2)
+                manager.find_plugin_skill.assert_called_once_with("demo:audit")
+                self.assertEqual(parser.call_count, 1)
+                self.assertNotIn("BODY_SENTINEL", parser.call_args.args[0])
+                self.assertNotIn("synthetic manifests", text)
+                self.assertIn("1 blank registry", skill_lint.format_report(report))
+                for bad in (header.replace("audit", "other"), header[:-5],
+                            header.replace("synthetic", "x" * 9000), "---\nname: audit\n---\n"):
+                    skill.write_bytes(bad.encode())
+                    _, output = self.cli(rows, "--json")
+                    self.assertEqual(json.loads(output)["counts"]["empty_description"], 2)
+                skill.write_bytes(header.encode())
+                manager.find_plugin_skill.return_value = root / "SKILL.md"
+                (root / "SKILL.md").write_bytes(header.encode())
+                _, output = self.cli(rows, "--json")
+                self.assertEqual(json.loads(output)["counts"]["empty_description"], 2)
+
+    def test_plugin_lookup_rejects_linked_files_and_missing_host_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill = root / "plugins" / "demo" / "skills" / "audit" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            other = root / "unregistered.md"
+            other.write_bytes(b"---\nname: audit\ndescription: Inspect synthetic manifests\n---\n")
+            rows = [{"name": "demo:audit", "category": "plugin", "description": ""}]
+            with mock.patch.object(host_compat, "host_attr", return_value=None):
+                _, output = self.cli(rows, "--json")
+                self.assertEqual(json.loads(output)["counts"]["empty_description"], 1)
+            skill.hardlink_to(other)
+            manager = mock.Mock()
+            manager.find_plugin_skill.return_value = skill
+            parser = mock.Mock()
+            with mock.patch.object(host_compat, "host_attr", side_effect=lambda module, key: {
+                "get_plugin_manager": lambda: manager, "get_hermes_home": lambda: root, "parse_frontmatter": parser,
+            }[key]):
+                _, output = self.cli(rows, "--json")
+                manager.find_plugin_skill.assert_called_once_with("demo:audit")
+                parser.assert_not_called()
+                self.assertEqual(json.loads(output)["counts"]["empty_description"], 1)
 
     def test_non_ascii_text_is_not_mislabeled_empty_or_weak(self):
         rows = [{"name": "unicode", "description": "检查证书链并验证续期。"}]
