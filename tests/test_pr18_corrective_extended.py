@@ -387,7 +387,6 @@ class F1SchemaTests(unittest.TestCase):
 
     def test_malformed_consumer_status_rejected(self):
         """Bad consumer_status value rejected by normalization."""
-        bad = dict(receipt_state.plugin_identity.__self__ if False else {})  # noqa - placeholder
         base = {
             "terminal_state": "local_selection",
             "source": "local",

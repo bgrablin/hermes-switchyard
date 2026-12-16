@@ -223,7 +223,7 @@ def check_destination(
         lookup = resolver if resolver is not None else default_resolver
         try:
             addresses = list(lookup(host))
-        except Exception:  # noqa: BLE001 -- unavailable evidence is a refusal
+        except Exception:  # unavailable evidence is a refusal
             return _refuse("resolution_failed", scheme, host[:253])
         parsed = [_parse_address(str(address)) for address in addresses]
         if not parsed or any(item is None for item in parsed):
@@ -448,7 +448,7 @@ class ValidatingProxy:
         if self._on_refusal is not None:
             try:
                 self._on_refusal(code, host)
-            except Exception:  # noqa: BLE001 -- evidence reporting must not open the tunnel
+            except Exception:  # evidence reporting must not open the tunnel
                 pass
         self._reply(conn, status)
 
@@ -547,7 +547,7 @@ class ValidatingProxy:
         lookup = self._resolver if self._resolver is not None else default_resolver
         try:
             answers = list(lookup(host))
-        except Exception:  # noqa: BLE001 -- unavailable evidence is a refusal
+        except Exception:  # unavailable evidence is a refusal
             return "resolution_failed"
         parsed = [_parse_address(str(item)) for item in answers]
         if not parsed or any(item is None for item in parsed):
@@ -660,7 +660,7 @@ class DestinationGuard:
             self._inflight += 1
         try:
             self._executor.submit(self._run_counted, message)
-        except Exception:  # noqa: BLE001 -- a pool that cannot accept work must not pass requests
+        except Exception:  # a pool that cannot accept work must not pass requests
             with self._lock:
                 self._inflight -= 1
                 self._idle.notify_all()
@@ -707,7 +707,7 @@ class DestinationGuard:
                 self._on_response(params, session_id)
             elif method == "Network.webSocketCreated":
                 self._on_websocket(params, session_id)
-        except Exception:  # noqa: BLE001 -- a handler that cannot decide leaves interception unproven
+        except Exception:  # a handler that cannot decide leaves interception unproven
             self._fail_integrity("handler_error")
 
     # -- decisions -----------------------------------------------------------
@@ -778,7 +778,7 @@ class DestinationGuard:
                 upgraded_url or url, resource_type=resource_type, resolve=True, resolver=self._lookup
             )
             code = None if decision.allowed else decision.code
-        except Exception:  # noqa: BLE001 -- no decision is a refusal
+        except Exception:  # no decision is a refusal
             code = "policy_error"
         if code is None and hop > self._max_redirects:
             code = "redirect_limit"
@@ -831,7 +831,7 @@ class DestinationGuard:
     def _answer(self, method: str, params: dict[str, Any], session_id: str | None) -> None:
         try:
             self._send(method, params, session_id)
-        except Exception:  # noqa: BLE001 -- an unanswered request means interception is not proven
+        except Exception:  # an unanswered request means interception is not proven
             self._fail_integrity("send_failed")
 
     def _on_attached(self, params: dict[str, Any]) -> None:
@@ -879,7 +879,7 @@ class DestinationGuard:
                     waiting_flag = None
             if waiting_flag is not None:
                 self._resume_child(session_id, waiting_flag)
-        except Exception:  # noqa: BLE001 -- a child that cannot be intercepted is not covered
+        except Exception:  # a child that cannot be intercepted is not covered
             with self._lock:
                 self._setup_expecting = None
                 self._child_pending.pop(session_id, None)
@@ -896,7 +896,7 @@ class DestinationGuard:
             return
         try:
             self._send("Runtime.runIfWaitingForDebugger", {}, session_id)
-        except Exception:  # noqa: BLE001 -- a child that cannot be resumed is not covered
+        except Exception:  # a child that cannot be resumed is not covered
             self._fail_integrity("child_setup_failed")
 
     def _consume_setup_ack(self, message: dict[str, Any], owner: str) -> None:

@@ -197,7 +197,7 @@ def _plan_config(home: Path) -> list[_Item]:
         return [_Item(KIND_CONFIG, target, "remove_entries", STATUS_REFUSED, reason, path=path)]
     try:
         raw = _config_helpers().read_user_config_raw(path)
-    except Exception:  # noqa: BLE001 -- unreadable or unparseable config fails closed
+    except Exception:  # unreadable or unparseable config fails closed
         return [_Item(KIND_CONFIG, target, "remove_entries", STATUS_REFUSED, "config_unreadable", path=path)]
     matches = _matching_entries(raw)
     if not matches:
@@ -496,7 +496,7 @@ def _apply_move(home: Path, item: _Item, archive: Path) -> None:
     if os.name == "nt":
         try:
             _protect_moved_windows(destination)
-        except Exception:  # noqa: BLE001 -- never mark an unprotected move as applied
+        except Exception:  # never mark an unprotected move as applied
             try:
                 os.rename(destination, path)
             except OSError:
@@ -570,7 +570,7 @@ def _create_archive(home: Path, now: float) -> Path:
             from . import _win_acl
 
             _win_acl.set_private_dacl(archive, inherit_to_children=True)
-        except Exception as exc:  # noqa: BLE001 -- never archive into an unprotected directory
+        except Exception as exc:  # never archive into an unprotected directory
             try:
                 archive.rmdir()
             except OSError:
@@ -859,11 +859,11 @@ def cleanup_legacy_artifacts(
             item.status, item.reason = STATUS_REFUSED, exc.reason
         except _Failure as exc:
             item.status, item.reason = STATUS_FAILED, exc.reason
-        except Exception:  # noqa: BLE001 -- config writer and filesystem faults fail closed
+        except Exception:  # config writer and filesystem faults fail closed
             item.status, item.reason = STATUS_FAILED, "apply_failed"
     try:
         _write_manifest(home, archive, items, now)
-    except Exception:  # noqa: BLE001 -- report completed moves even if the manifest write fails
+    except Exception:  # report completed moves even if the manifest write fails
         result["manifest_status"] = "failed"
         result["status"] = "failed"
     else:

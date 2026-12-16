@@ -184,7 +184,7 @@ def _effective_hermes_home() -> Path | None:
     if callable(get_hermes_home):
         try:
             resolved = get_hermes_home()
-        except Exception:  # noqa: BLE001 -- host seam drift: fall back safely
+        except Exception:  # host seam drift: fall back safely
             resolved = None
         if resolved is not None:
             try:
@@ -560,7 +560,7 @@ def _write_lines(
         os.replace(temporary, path)
         temporary = None
         return True
-    except Exception:  # noqa: BLE001 -- history is diagnostic; never break a turn
+    except Exception:  # history is diagnostic; never break a turn
         return False
     finally:
         if descriptor is not None:
@@ -730,7 +730,7 @@ def append_receipt_history(
             lines = [_encode(item) for item in existing]
             lines.append(encoded)
             return _write_lines(path, _trim(lines, max_records, max_bytes), _stop_roots=stop_roots)
-    except Exception:  # noqa: BLE001 -- history is diagnostic; never break a turn
+    except Exception:  # history is diagnostic; never break a turn
         return False
 
 
@@ -803,7 +803,7 @@ def update_turn_receipt(
             if any(len(line) > MAX_RECORD_BYTES for line in lines):
                 return False
             return _write_lines(path, _trim(lines, len(lines), max_bytes), _stop_roots=stop_roots)
-    except Exception:  # noqa: BLE001 -- history is diagnostic; never break a turn
+    except Exception:  # history is diagnostic; never break a turn
         return False
 
 

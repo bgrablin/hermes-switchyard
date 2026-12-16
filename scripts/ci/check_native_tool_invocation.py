@@ -416,7 +416,7 @@ def run_invocation_checks(plugin_root: Path) -> dict[str, Any]:
             entry = entries[case["tool"]]
             try:
                 raw = entry.handler(dict(case["arguments"]))
-            except Exception as exc:  # noqa: BLE001 -- surfaced as a case failure, not a crash
+            except Exception as exc:  # surfaced as a case failure, not a crash
                 failures.append(f"{case['tool']} handler raised {type(exc).__name__} on a valid call")
                 continue
             if not isinstance(raw, str):

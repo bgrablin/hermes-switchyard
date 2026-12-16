@@ -1049,7 +1049,7 @@ def main(argv: list[str] | None = None) -> int:
             proof["run_index"] = index
             runs.append(proof)
         total_elapsed = round(time.perf_counter() - total_started, 4)
-    except Exception as exc:  # noqa: BLE001 -- top-level CLI error reporting
+    except Exception as exc:  # top-level CLI error reporting
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
 

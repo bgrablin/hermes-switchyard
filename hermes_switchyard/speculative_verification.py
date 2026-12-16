@@ -546,7 +546,7 @@ class SpeculativeVerifier:
                 gen = self._edit_gen
             self._count("edits_seen")
             self._service.submit(tuple(edited), lambda: self._verify(edited, gen))
-        except Exception:  # noqa: BLE001 -- observing an edit cannot affect its result
+        except Exception:  # observing an edit cannot affect its result
             return
 
     def _superseded(self, gen: int | None) -> bool:
@@ -587,7 +587,7 @@ class SpeculativeVerifier:
                         raise ValueError("invalid recipe ranking")
                 if affected >= 0.5:
                     ranked.append((0.6 * affected + 0.4 * score / 3.0, recipe))
-        except Exception:  # noqa: BLE001 -- an invalid decision cannot schedule a recipe
+        except Exception:  # an invalid decision cannot schedule a recipe
             self._count("jev_errors")
             return
         for _, recipe in sorted(ranked, key=lambda item: item[0], reverse=True)[:MAX_RUNS_PER_EDIT]:
@@ -622,7 +622,7 @@ class SpeculativeVerifier:
                         if len(self._cache) > MAX_ENTRIES:
                             self._cache.popitem(last=False)
                         self._counts["runs_completed"] += 1
-        except Exception:  # noqa: BLE001 -- failed speculation leaves normal tool dispatch intact
+        except Exception:  # failed speculation leaves normal tool dispatch intact
             self._count("runs_failed")
 
     def _record_unknown_command(self, session: str, command: str) -> None:
@@ -646,7 +646,7 @@ class SpeculativeVerifier:
                     if self.enabled() and isinstance(args, Mapping):
                         if (result := self._serve(args, command, session, kwargs)) is not None:
                             return result
-                except Exception:  # noqa: BLE001 -- fail open without catching downstream exceptions
+                except Exception:  # fail open without catching downstream exceptions
                     pass
         return next_call(args)
 

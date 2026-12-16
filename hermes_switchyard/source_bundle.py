@@ -134,7 +134,7 @@ def locate_many(*, root, sources, query, client_factory,
         out["reason"] = str(exc)
     except (ValueError, TypeError, KeyError):
         out["reason"] = "invalid_response"
-    except Exception:  # noqa: BLE001 -- provider exception text may contain source or credentials
+    except Exception:  # provider exception text may contain source or credentials
         out["reason"] = "provider_unavailable"
     finally:
         if client is not None:

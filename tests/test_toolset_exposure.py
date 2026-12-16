@@ -99,7 +99,7 @@ class _StandInHermes:
             return True
         try:
             return bool(entry.check_fn())
-        except Exception:  # noqa: BLE001 -- mirrors Hermes: a raising check means unavailable
+        except Exception:  # mirrors Hermes: a raising check means unavailable
             return False
 
     def seams(self):

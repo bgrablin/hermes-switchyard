@@ -640,7 +640,7 @@ def _write_canonical_receipt(path: Path, canonical: dict[str, Any], *, no_clobbe
         if temporary is not None:
             try:
                 temporary.unlink()
-            except Exception:  # noqa: BLE001 -- cleanup is best-effort
+            except Exception:  # cleanup is best-effort
                 pass
 
 
@@ -648,12 +648,12 @@ def _close_quietly(handle: Any, descriptor: int | None) -> None:
     if handle is not None:
         try:
             handle.close()
-        except Exception:  # noqa: BLE001 -- cleanup is best-effort
+        except Exception:  # cleanup is best-effort
             pass
     elif descriptor is not None:
         try:
             os.close(descriptor)
-        except Exception:  # noqa: BLE001 -- cleanup is best-effort
+        except Exception:  # cleanup is best-effort
             pass
 
 
@@ -700,7 +700,7 @@ def _sweep_stale_temporaries(directory: Path | None) -> None:
         cutoff = time.time() - STALE_TEMPORARY_SECONDS
         with os.scandir(directory) as entries:
             candidates = list(entries)
-    except Exception:  # noqa: BLE001 -- cleanup must never break routing
+    except Exception:  # cleanup must never break routing
         return
     for entry in candidates:
         try:
@@ -713,7 +713,7 @@ def _sweep_stale_temporaries(directory: Path | None) -> None:
                 getattr(current, "st_file_attributes", 0) & _WINDOWS_REPARSE_POINT
             ):
                 os.unlink(entry.path)
-        except Exception:  # noqa: BLE001 -- cleanup must never break routing
+        except Exception:  # cleanup must never break routing
             continue
 
 
@@ -740,7 +740,7 @@ def store_latest_receipt(receipt: dict[str, Any]) -> bool:
         stored = False
     try:
         _sweep_stale_temporaries(path.parent if path is not None else None)
-    except Exception:  # noqa: BLE001 -- cleanup must never change the result
+    except Exception:  # cleanup must never change the result
         pass
     return stored
 
@@ -799,7 +799,7 @@ def read_latest_receipt() -> dict[str, Any] | None:
     if path is not None:
         try:
             _sweep_stale_temporaries(path.parent)
-        except Exception:  # noqa: BLE001 -- cleanup must never break readback
+        except Exception:  # cleanup must never break readback
             pass
         try:
             record = _read_json_receipt(path)

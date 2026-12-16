@@ -541,7 +541,7 @@ def main(argv: list[str] | None = None) -> int:
                 for future in as_completed(futures):
                     try:
                         outcome = future.result()
-                    except Exception as exc:  # noqa: BLE001 -- report as a failed shard, keep the summary
+                    except Exception as exc:  # report as a failed shard, keep the summary
                         outcome = Outcome(futures[future], None, "", f"[runner] {type(exc).__name__}: {exc}\n", 0.0)
                         outcome.problems.append(f"runner error: {type(exc).__name__}: {exc}")
                     outcomes.append(outcome)

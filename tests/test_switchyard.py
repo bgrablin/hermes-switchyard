@@ -1623,7 +1623,7 @@ class PluginEntryPointTests(unittest.TestCase):
     def test_cli_setup_uses_masked_prompt_and_profile_secret_writer(self):
         import hermes_switchyard
         try:
-            import hermes_cli.config  # noqa: F401
+            import hermes_cli.config
             import hermes_cli.secret_prompt  # noqa: F401
         except ModuleNotFoundError as exc:
             if exc.name not in {"hermes_cli", "hermes_cli.config", "hermes_cli.secret_prompt"}:

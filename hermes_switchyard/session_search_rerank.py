@@ -423,7 +423,7 @@ def _pick_match_message_id(
             answers.get("match_message"), criteria, "match_message"
         )
         return choice
-    except Exception:  # noqa: BLE001 -- optional second pick must not break discovery
+    except Exception:  # optional second pick must not break discovery
         return anchors[0]["message_id"]
 
 
@@ -560,7 +560,7 @@ def _rerank_session_search(
                 pick_match_message=pick_match_message,
                 metadata=partial_meta,
             )
-        except Exception:  # noqa: BLE001 -- discovery must fail open
+        except Exception:  # discovery must fail open
             return fail_open_to_fts(
                 candidates=normalized,
                 query=query_text,

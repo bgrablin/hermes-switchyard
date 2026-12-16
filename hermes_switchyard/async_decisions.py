@@ -62,7 +62,7 @@ class AsyncDecisionService:
                     continue
                 try:
                     future.set_result(fn())
-                except BaseException as exc:  # noqa: BLE001 -- stored on Future, never leaked
+                except BaseException as exc:  # stored on Future, never leaked
                     future.set_exception(exc)
             finally:
                 # Drop strong references to the captured Context / secret scope

@@ -225,7 +225,7 @@ def locate(*, root: str | Path, source: str, query: str, client_factory: Any,
         result["reason"] = str(exc)
     except (ValueError, TypeError, KeyError, StopIteration):
         result["reason"] = "invalid_response"
-    except Exception:  # noqa: BLE001 -- provider details can contain credentials or source text
+    except Exception:  # provider details can contain credentials or source text
         result["reason"] = "provider_unavailable"
     finally:
         if client is not None:

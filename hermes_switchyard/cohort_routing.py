@@ -196,7 +196,7 @@ class CohortRouter:
     def status(self) -> dict[str, Any]:
         try:
             enabled = bool(self.enabled())
-        except Exception:  # noqa: BLE001 -- status never raises
+        except Exception:  # status never raises
             enabled = False
         with self._lock:
             return {"enabled": enabled, **self._counters, "routes_tracked": len(self._observed)}
@@ -261,7 +261,7 @@ class CohortRouter:
                 while len(self._pending) > 128:
                     self._pending.popitem(last=False)
             return dict(route)
-        except Exception:  # noqa: BLE001 -- fail open to the default route
+        except Exception:  # fail open to the default route
             return _default_route(config)
 
     def tool_execution(
@@ -282,7 +282,7 @@ class CohortRouter:
         )
         try:
             plan = self._plan(args)
-        except Exception:  # noqa: BLE001 -- planning never affects the tool
+        except Exception:  # planning never affects the tool
             plan = None
         if plan is None:
             self._count("bypassed")
@@ -405,13 +405,13 @@ class CohortRouter:
                     return None
                 signals.append(difficulty(kind, depth / 3.0, ambiguous))
             return signals
-        except Exception:  # noqa: BLE001 -- timeout, transport, or malformed answers fail open
+        except Exception:  # timeout, transport, or malformed answers fail open
             return None
         finally:
             if client is not None:
                 try:
                     client.close()
-                except Exception:  # noqa: BLE001 -- cleanup cannot change the route
+                except Exception:  # cleanup cannot change the route
                     pass
 
     def on_subagent_start(

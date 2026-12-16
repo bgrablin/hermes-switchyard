@@ -468,7 +468,7 @@ def operation_remaining_deadline() -> float | None:
     if callable(cancel_check):
         try:
             cancelled = bool(cancel_check())
-        except Exception:  # noqa: BLE001 -- cancel probes must not mask deadlines
+        except Exception:  # cancel probes must not mask deadlines
             cancelled = False
         if cancelled:
             raise HostCancelled("host cancelled the plugin callback")
@@ -588,7 +588,7 @@ def _ssl_context() -> ssl.SSLContext:
                 context = resolved
             elif isinstance(resolved, (str, os.PathLike)):
                 context = ssl.create_default_context(cafile=os.fspath(resolved))
-        except Exception:  # noqa: BLE001 -- fall back to the platform default
+        except Exception:  # fall back to the platform default
             context = None
         built = context or ssl.create_default_context()
         _SSL_CONTEXT = (env_key, built)
@@ -599,7 +599,7 @@ def _close_quietly(connections: list[Any]) -> None:
     for connection in connections:
         try:
             connection.close()
-        except Exception:  # noqa: BLE001 -- closing an idle socket never breaks a request
+        except Exception:  # closing an idle socket never breaks a request
             pass
 
 
@@ -1140,7 +1140,7 @@ class DecisionClient:
                 raise
             except TimeoutError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - never expose transport/payload details
+            except Exception as exc:  # never expose transport/payload details
                 raise JevRequestError(
                     f"Jev transport failed: {type(exc).__name__}", detail="transport_failed"
                 ) from None

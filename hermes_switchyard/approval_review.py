@@ -1780,7 +1780,7 @@ def _auto_endpoint():
     """TypeSafe when its key exists, else OpenRouter, as the main Jev route resolves."""
     try:
         return TYPESAFE_ENDPOINT if _secret(TYPESAFE_ENDPOINT) else DEFAULT_ENDPOINT
-    except Exception:  # noqa: BLE001 -- no secret store keeps the OpenRouter default
+    except Exception:  # no secret store keeps the OpenRouter default
         return DEFAULT_ENDPOINT
 
 
@@ -1820,7 +1820,7 @@ class ApprovalClient:
         try:
             own = _secret(endpoint)
             other = _secret(TYPESAFE_ENDPOINT if endpoint == DEFAULT_ENDPOINT else DEFAULT_ENDPOINT)
-        except Exception:  # noqa: BLE001 -- secret store unavailable
+        except Exception:  # secret store unavailable
             own = other = ""
         if not own and self.api_key and (
             self.api_key == other or self.base_url != endpoint

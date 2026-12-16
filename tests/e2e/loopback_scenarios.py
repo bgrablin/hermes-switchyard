@@ -1706,7 +1706,7 @@ def main(argv: list[str] | None = None) -> int:
             proof = run_once(python_executable=python_executable, timeout=args.timeout)
             proof["run_index"] = index
             runs.append(proof)
-    except Exception as exc:  # noqa: BLE001 -- top-level CLI error reporting
+    except Exception as exc:  # top-level CLI error reporting
         total_elapsed = round(time.perf_counter() - total_started, 4)
         report = build_closed_report(
             ok=False,

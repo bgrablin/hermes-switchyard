@@ -312,9 +312,9 @@ def compose_llm_request_middleware(*callbacks: Any):
                 # Some callbacks accept a positional request only.
                 try:
                     out = callback(current, **context)
-                except Exception:  # noqa: BLE001 -- never break the provider call
+                except Exception:  # never break the provider call
                     continue
-            except Exception:  # noqa: BLE001 -- never break the provider call
+            except Exception:  # never break the provider call
                 continue
             if not isinstance(out, Mapping):
                 continue
@@ -343,7 +343,7 @@ def build_defer_tool_schemas_middleware(*, enabled: bool):
             if not should_omit_switchyard_tool_schemas(enabled=True, request=raw):
                 return None
             updated = omit_switchyard_tools_from_request(raw)
-        except Exception:  # noqa: BLE001 -- never break the provider call
+        except Exception:  # never break the provider call
             return None
         if updated.get("tools") == raw.get("tools"):
             return None

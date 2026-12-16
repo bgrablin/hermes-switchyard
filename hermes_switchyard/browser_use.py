@@ -1150,7 +1150,7 @@ def run_browser_goal(
                     else:
                         manager = open_browser_session(start_url, browser_executable=browser_executable)
                     owned = manager.__enter__()
-                except Exception as exc:  # noqa: BLE001 -- startup diagnostics stay local and bounded
+                except Exception as exc:  # startup diagnostics stay local and bounded
                     refused = isinstance(exc, DestinationPolicyError)
                     if not refused:
                         diagnostic = getattr(exc, "diagnostic", None)
@@ -1196,7 +1196,7 @@ def run_browser_goal(
                 finally:
                     try:
                         manager.__exit__(None, None, None)
-                    except Exception:  # noqa: BLE001 -- cleanup must not mask the loop result
+                    except Exception:  # cleanup must not mask the loop result
                         pass
             _describe_backend(progress, session)
             return _run_browser_loop(
@@ -1232,7 +1232,7 @@ def run_browser_goal(
             reconcile_before_retry=bool(actions),
             text_inputs=caller_text_inputs,
         )
-    except Exception as exc: # noqa: BLE001 -- every terminal path must keep action evidence
+    except Exception as exc: # every terminal path must keep action evidence
         progress["last_state_hash"] = _observation_signature(page)
         return _browser_receipt(
             operation_id=operation_id,
@@ -1258,7 +1258,7 @@ def _describe_backend(progress: dict[str, Any], session: BrowserSession) -> None
         return
     try:
         info = describe()
-    except Exception:  # noqa: BLE001 -- identity reporting is diagnostic only
+    except Exception:  # identity reporting is diagnostic only
         return
     if not isinstance(info, dict):
         return
@@ -1285,7 +1285,7 @@ def _fatal_destination_violation(session: BrowserSession) -> dict[str, Any] | No
         return None
     try:
         items = read()
-    except Exception:  # noqa: BLE001 -- unavailable evidence fails closed
+    except Exception:  # unavailable evidence fails closed
         return {"code": "interception_unavailable", "fatal": True}
     for item in items if isinstance(items, list) else []:
         if isinstance(item, dict) and item.get("fatal") is True:
@@ -1300,7 +1300,7 @@ def _destination_report(session: BrowserSession) -> dict[str, Any]:
         return destination_policy.static_report("session_did_not_report")
     try:
         report = read()
-    except Exception:  # noqa: BLE001 -- a report that cannot be read is not a clean report
+    except Exception:  # a report that cannot be read is not a clean report
         return destination_policy.static_report("report_unavailable")
     return report if isinstance(report, dict) else destination_policy.static_report("report_unavailable")
 
@@ -1535,7 +1535,7 @@ def _run_browser_loop(
                 )
                 if isinstance(decision, dict):
                     decision = {**decision, "source": "provider"}
-        except Exception as exc:  # noqa: BLE001 -- a provider failure keeps partial evidence
+        except Exception as exc:  # a provider failure keeps partial evidence
             decisions.append(
                 {
                     "phase": "step",
@@ -1805,7 +1805,7 @@ def _run_browser_loop(
                 session.wait(0.2)
                 action_dispatched = True
             after = session.observe()
-        except Exception as exc:  # noqa: BLE001 -- partial progress is kept whatever failed
+        except Exception as exc:  # partial progress is kept whatever failed
             if isinstance(exc, DestinationPolicyError):
                 # The session raises this only after the click reached the page,
                 # so the action was dispatched even though its result was refused.
@@ -1899,7 +1899,7 @@ def _run_browser_loop(
                     and callable(retained)
                     and retained(target_id, typed_value, typed_document_id)
                 )
-            except Exception:  # noqa: BLE001 -- failed readback cannot confirm a field
+            except Exception:  # failed readback cannot confirm a field
                 text_accepted = False
             text_transition = text_transition and text_accepted
         # Page text does not prove that a value survived its event handlers.
@@ -2673,7 +2673,7 @@ class ChromiumSession:
         while True:
             try:
                 message = ws.recv_json()
-            except Exception:  # noqa: BLE001 -- any read failure ends interception evidence
+            except Exception:  # any read failure ends interception evidence
                 if not self._closing:
                     guard.mark_lost("reader_stopped")
                 with self._responses_ready:
@@ -3444,7 +3444,7 @@ def _launch_with_fallback(
             _stop_process(proc)
             _cleanup_profile(tmpdir)
             continue
-        except Exception as exc:  # noqa: BLE001 -- a slow start ends the plan with a bounded code
+        except Exception as exc:  # a slow start ends the plan with a bounded code
             reasons = _stderr_reasons(log_path)
             _stop_process(proc)
             attempts.append(

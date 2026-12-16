@@ -518,7 +518,7 @@ def _active_hermes_home() -> Path | None:
     if callable(get_hermes_home):
         try:
             resolved = get_hermes_home()
-        except Exception:  # noqa: BLE001 -- fingerprint must stay fail-open
+        except Exception:  # fingerprint must stay fail-open
             resolved = None
         if resolved is not None:
             try:
@@ -576,15 +576,15 @@ def _skills_registry_roots() -> tuple[Path, ...]:
                 for entry in getter() or ():
                     if isinstance(entry, (str, os.PathLike)):
                         _add(Path(entry))
-            except Exception:  # noqa: BLE001 -- fingerprint must stay cheap
+            except Exception:  # fingerprint must stay cheap
                 continue
         try:
             create_dir = get_skill_create_dir()
-        except Exception:  # noqa: BLE001
+        except Exception:
             create_dir = None
         if create_dir is not None:
             _add(Path(create_dir))
-    except Exception:  # noqa: BLE001 -- plugin stays usable without Hermes internals
+    except Exception:  # plugin stays usable without Hermes internals
         pass
     return tuple(roots)
 
@@ -608,7 +608,7 @@ def _discovery_policy_parts() -> list[str]:
         import sys as _sys
 
         parts.append(f"sys_platform:{getattr(_sys, 'platform', '')}")
-    except Exception:  # noqa: BLE001
+    except Exception:
         parts.append("sys_platform:unknown")
     # cwd identity: project skills vary by working directory.
     try:
@@ -620,7 +620,7 @@ def _discovery_policy_parts() -> list[str]:
         get_disabled_skill_names = require_host_attr("agent.skill_utils", "get_disabled_skill_names")
         disabled = sorted(str(name) for name in (get_disabled_skill_names() or set()) if name)
         parts.append("disabled:" + ",".join(disabled))
-    except Exception:  # noqa: BLE001
+    except Exception:
         parts.append("disabled:unavailable")
     # Plugin skills are merged by skills_list outside Hermes' filesystem cache.
     # Registration/removal need not touch any skill root or config file.
@@ -629,7 +629,7 @@ def _discovery_policy_parts() -> list[str]:
         metadata = get_plugin_manager().list_plugin_skill_metadata()
         encoded = json.dumps(metadata, sort_keys=True, default=str).encode("utf-8")
         parts.append("plugins:" + hashlib.sha256(encoded).hexdigest())
-    except Exception:  # noqa: BLE001 -- no plugin registry on standalone hosts
+    except Exception:  # no plugin registry on standalone hosts
         parts.append("plugins:unavailable")
     # Config mtime so disabled / external_dirs edits without skills-dir churn refresh.
     try:
@@ -641,7 +641,7 @@ def _discovery_policy_parts() -> list[str]:
                 parts.append(f"config:{st.st_mtime_ns}:{st.st_ino}:{st.st_size}")
             except OSError:
                 parts.append("config:missing")
-    except Exception:  # noqa: BLE001
+    except Exception:
         # Fall back to HERMES_HOME/config.yaml when the helper is unavailable.
         base = _active_hermes_home()
         if base is not None:
@@ -764,7 +764,7 @@ def discover_available_skill_candidates(
                 continue
             candidates.append(candidate)
         result = tuple(candidates)
-    except Exception as exc:  # noqa: BLE001 -- catalog discovery is fail-open
+    except Exception as exc:  # catalog discovery is fail-open
         logger.debug("skill registry discovery failed: %s", type(exc).__name__)
         return ()
     with _DISCOVERY_CACHE_LOCK:
@@ -1060,7 +1060,7 @@ class AutomaticSkillRecommender:
         if self.cache_identity is not None:
             try:
                 identity = self.cache_identity()
-            except Exception:  # noqa: BLE001 - identity failure must not block local routing
+            except Exception:  # identity failure must not block local routing
                 identity = {"unavailable": True}
         try:
             encoded = json.dumps(
@@ -1624,7 +1624,7 @@ class AutomaticSkillRecommender:
                 _copy_redacted_jev_metadata(result, _partial_accounting_metadata(exc.partial))
                 _warn_hosted_failure(result["hosted_error_detail"], hosted_error_reason(exc))
                 hosted = None
-            except Exception as exc:  # noqa: BLE001 -- automatic hook must fail open
+            except Exception as exc:  # automatic hook must fail open
                 logger.debug("automatic Jev skill recommendation unavailable: %s", type(exc).__name__)
                 result["hosted_error"] = _hosted_error_code(exc)
                 result["hosted_error_code"] = result["hosted_error"]
@@ -2487,7 +2487,7 @@ def hook_context_max_chars() -> int | None:
         limit = config.get("max_chars")
         if type(limit) is int and limit > 0:
             return limit
-    except Exception as exc:  # noqa: BLE001 -- assume Hermes' default limit
+    except Exception as exc:  # assume Hermes' default limit
         logger.debug(
             "Hermes hook context limit unavailable (%s); assuming %d characters.",
             type(exc).__name__,
@@ -2499,7 +2499,7 @@ def hook_context_max_chars() -> int | None:
 def _fits_hook_context(text: str, limit_source: Callable[[], int | None]) -> bool:
     try:
         limit = limit_source()
-    except Exception:  # noqa: BLE001 -- assume Hermes' default limit
+    except Exception:  # assume Hermes' default limit
         limit = DEFAULT_HOOK_CONTEXT_MAX_CHARS
     return limit is None or len(text) <= limit
 
@@ -2543,7 +2543,7 @@ def _looks_like_explicit_skill_request(task: Any) -> bool:
     """
     try:
         text = _coerce_bounded_text(task, MAX_TASK_CHARS)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return True
     if not text:
         return False
@@ -2664,7 +2664,7 @@ def _persist_receipt(receipt: dict[str, Any]) -> bool:
     """Save a receipt without ever breaking routing; return True when saved."""
     try:
         return receipt_state.store_latest_receipt(receipt) is True
-    except Exception as exc:  # noqa: BLE001 -- receipt I/O must never break routing
+    except Exception as exc:  # receipt I/O must never break routing
         logger.warning(
             "Switchyard routing receipt was not saved (%s); skill routing continues.",
             type(exc).__name__,
@@ -2967,7 +2967,7 @@ def build_pre_llm_call_hook(
                     # When the live context shows our earlier copy is gone, send it.
                     if prior is None or live_messages is None:
                         return "already_loaded", format_already_loaded_skill(name)
-                except Exception:  # noqa: BLE001 -- the record is optional
+                except Exception:  # the record is optional
                     logger.debug("skill_view record failed for %s", name, exc_info=True)
             if session_key is not None:
                 with preload_lock:
@@ -2991,7 +2991,7 @@ def build_pre_llm_call_hook(
                 task_text = _coerce_text(user_message)
                 if task_text:
                     early_reason = _hosted_skill_bypass_reason(task_text)
-            except Exception:  # noqa: BLE001 -- fail open to discover path
+            except Exception:  # fail open to discover path
                 early_reason = None
             if early_reason is not None and not _looks_like_explicit_skill_request(
                 user_message
@@ -3275,7 +3275,7 @@ def build_pre_llm_call_hook(
                             else 0
                         ),
                     })
-            except Exception:  # noqa: BLE001 -- staging never breaks routing
+            except Exception:  # staging never breaks routing
                 logger.debug("predictive skill stage was not read", exc_info=True)
                 stage_mode, stage_skill, stage_pool = "fallback", None, None
                 staging_receipt = {"mode": "fallback", "reason": "error", "narrowed_count": 0}
@@ -3426,7 +3426,7 @@ def build_pre_llm_call_hook(
                     remember_setup(session_key, selected)
                     status, loaded_context = "setup_needed", None
                     contract = build_consumption_contract(delivery_status="skipped", adoption_status="suppressed")
-                except Exception:  # noqa: BLE001 -- consumer fails closed to advisory context
+                except Exception:  # consumer fails closed to advisory context
                     logger.warning("automatic skill consumer rejected %s", selected, exc_info=True)
                     status, loaded_context = "load_failed", None
                     contract = build_consumption_contract(
@@ -3458,7 +3458,7 @@ def build_pre_llm_call_hook(
                         also_loaded.append({"name": extra, "status": extra_status})
                 except SkillSetupNeeded:
                     remember_setup(session_key, extra)
-                except Exception:  # noqa: BLE001 -- the extra skill is optional
+                except Exception:  # the extra skill is optional
                     logger.debug("extra skill was not pre-loaded: %s", extra, exc_info=True)
             loaded_once = status == "loaded"
             metadata["skill_recommendation"] = {
@@ -3568,7 +3568,7 @@ def build_pre_llm_call_hook(
                     turn_id=turn_id,
                 ):
                     views.append(name)
-        except Exception:  # noqa: BLE001 -- observation must never break a tool call
+        except Exception:  # observation must never break a tool call
             logger.debug("skill_view observation was not recorded", exc_info=True)
         return None
 

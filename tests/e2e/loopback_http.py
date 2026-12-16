@@ -151,7 +151,7 @@ class ScriptedChatCompletionsServer:
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 -- BaseHTTPRequestHandler API
+            def log_message(self, format: str, *args: Any) -> None:  # BaseHTTPRequestHandler API
                 return
 
             def handle_one_request(self) -> None:
@@ -169,7 +169,7 @@ class ScriptedChatCompletionsServer:
                     parent._record_rejection(getattr(self, "command", "UNKNOWN"), code, "http_error")
                 super().send_error(code, message, explain)
 
-            def do_GET(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler API
+            def do_GET(self) -> None:  # BaseHTTPRequestHandler API
                 normalized_path = self.path.split("?", 1)[0].rstrip("/")
                 if normalized_path == "/v1/models":
                     payload = json.dumps(
@@ -198,7 +198,7 @@ class ScriptedChatCompletionsServer:
                     return
                 self._reject(404, "not found", "unexpected_path")
 
-            def do_POST(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler API
+            def do_POST(self) -> None:  # BaseHTTPRequestHandler API
                 if self.path.rstrip("/") != "/v1/chat/completions":
                     self._reject(404, "unexpected path", "unexpected_path")
                     return

@@ -14,7 +14,7 @@ from unittest import mock
 # Loading its C extension for the first time inside that mock and then removing
 # it can leave a later Hermes manifest parse with an unusable CSafeLoader.
 try:
-    import yaml as _yaml  # noqa: F401
+    import yaml as _yaml
 except ImportError:  # PyYAML is optional in standalone benchmark tests.
     _yaml = None
 
