@@ -43,6 +43,7 @@ DEFAULT_HOOKS = [
     "pre_llm_call", "on_tool_start", "transform_tool_result",  # predictive field projection
     "post_tool_call", "post_llm_call", "on_skill_lifecycle",  # predictive skill staging
     "pre_llm_call", "post_tool_call",  # automatic skill routing
+    "on_session_delete",  # provider-agnostic in-memory session disposal
 ]
 
 
@@ -172,8 +173,8 @@ class CleanInstallRegistrationTests(unittest.TestCase):
         context = _register({"public_or_sanitized_data_ack": False}, context_type=_EngineContext)
         self.assertEqual(context.middleware, [])
         self.assertEqual(context.engines, [])
-        # Skill routing keeps its own hosted ack; only its two hooks remain.
-        self.assertEqual(context.hooks, ["pre_llm_call", "post_tool_call"])
+        # Skill routing keeps its own hosted ack; its two hooks and session disposal remain.
+        self.assertEqual(context.hooks, ["pre_llm_call", "post_tool_call", "on_session_delete"])
         self.assertEqual(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"], {"enabled": False})
         self.assertEqual(hermes_switchyard._RUNTIME_STATUS["predictive_skill_staging"], {
             "enabled": False, "reason": "automatic_routing_and_data_ack_required",
@@ -190,7 +191,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
             with self.subTest(setting=key):
                 self.assertEqual(hermes_switchyard._RUNTIME_STATUS[key], {"enabled": False})
         no_staging = _register({"predictive_skill_staging": False, "predictive_field_projection": False})
-        self.assertEqual(no_staging.hooks, ["pre_llm_call", "post_tool_call"])
+        self.assertEqual(no_staging.hooks, ["pre_llm_call", "post_tool_call", "on_session_delete"])
 
     def test_computer_use_opt_in_offers_the_tool_and_its_prompt_section(self):
         context = _register({**DEFAULT_ON_OFF, "computer_use_enabled": True})
@@ -223,7 +224,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
 
     def test_predictive_projection_opt_in_registers_its_hooks(self):
         context = _register({**DEFAULT_ON_OFF, "predictive_field_projection": True})
-        self.assertEqual(context.hooks, ["pre_llm_call", "on_tool_start", "transform_tool_result"])
+        self.assertEqual(context.hooks, ["pre_llm_call", "on_tool_start", "transform_tool_result", "on_session_delete"])
         self.assertEqual(context.middleware, [])
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"]["enabled"], True)
         refused = _register({**DEFAULT_ON_OFF, "predictive_field_projection": True,
@@ -240,7 +241,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
             self.assertEqual((refused.hooks, refused.middleware, refused.delegation_providers), ([], [], []))
             context = _register({**DEFAULT_ON_OFF, "cohort_delegation_routing": True})
         self.assertIsInstance(context.delegation_providers[0], DelegationProvider)
-        self.assertEqual(context.hooks, ["subagent_start", "subagent_stop"])
+        self.assertEqual(context.hooks, ["subagent_start", "subagent_stop", "on_session_delete"])
         self.assertEqual(context.middleware, ["tool_execution"])
         self.assertIs(hermes_switchyard._RUNTIME_STATUS["cohort_delegation_routing"]["enabled"], True)
         context.middleware_callbacks["tool_execution"]("delegate_task", {"tasks": [{"goal": "Single"}]}, lambda a: a)
@@ -278,7 +279,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
                     refused = _register({**config, key: value})
                     self.assertEqual((refused.hooks, refused.middleware), ([], []))
             ctx = _register(config)
-            self.assertEqual(ctx.hooks, ["post_tool_call"])
+            self.assertEqual(ctx.hooks, ["post_tool_call", "on_session_delete"])
             self.assertEqual(ctx.middleware, ["tool_execution"])
             callback = ctx.middleware_callbacks["tool_execution"]
             self.assertEqual(
@@ -295,7 +296,7 @@ class CleanInstallRegistrationTests(unittest.TestCase):
 
     def test_skill_routing_opt_in_registers_its_hooks(self):
         context = _register({**DEFAULT_ON_OFF, "automatic_skill_recommendation": True})
-        self.assertEqual(context.hooks, ["pre_llm_call", "post_tool_call"])
+        self.assertEqual(context.hooks, ["pre_llm_call", "post_tool_call", "on_session_delete"])
         self.assertEqual(context.middleware, [])
         self.assertIn(PRELOADED_SKILLS_SECTION, context.prompt_sections)
 
@@ -396,7 +397,7 @@ class DefaultValueTests(unittest.TestCase):
             os.environ, {"HERMES_HOME": home}
         ), mock.patch.object(hermes_switchyard, "_secret", return_value=""):
             register(context)
-            self.assertEqual(context.hooks, ["pre_llm_call", "post_tool_call"])
+            self.assertEqual(context.hooks, ["pre_llm_call", "post_tool_call", "on_session_delete"])
             hook = context.callbacks["pre_llm_call"][0]
             for size, skipped in ((39, True), (40, False)):
                 catalog = tuple(

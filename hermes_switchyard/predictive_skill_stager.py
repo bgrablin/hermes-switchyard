@@ -50,6 +50,7 @@ from .client import request_budget_scope
 from .egress import EGRESS_AUTHORITY_HOST_ENVELOPE
 from .egress_redaction import redact_for_jev
 from .reasoning_effort_adapter import _effort_scan_reason
+from .session_disposal import DeletedSessions
 from .trivial_turn import hosted_skill_bypass_reason
 
 FACETS: tuple[tuple[str, str, frozenset[str]], ...] = (
@@ -278,6 +279,7 @@ class PredictiveSkillStager:
         service: AsyncDecisionService | None = None,
         cache: SkillFacetCache | None = None,
         clock: Callable[[], float] = time.monotonic,
+        deleted_sessions: DeletedSessions | None = None,
     ) -> None:
         self.client_factory = client_factory
         self.enabled = enabled
@@ -300,9 +302,27 @@ class PredictiveSkillStager:
         self._catalogs: OrderedDict[str, tuple[tuple[str, str], ...]] = OrderedDict()
         self._last_resolutions: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._turn_resolutions: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._retired_sessions = deleted_sessions or DeletedSessions()
         self._fingerprinting: set[str] = set()
         self._invalidation_gen: int = 0
         self._counts = dict.fromkeys(_COUNTERS, 0)
+
+    def dispose_sessions(self, session_ids: frozenset[str]) -> None:
+        """Drop per-session staging state and cancel queued staging jobs for deleted sessions."""
+        with self._lock:
+            self._retired_sessions.update(session_ids)
+            for sid in session_ids:
+                self._signals.pop(sid, None)
+                self._stages.pop(sid, None)
+                self._turns.pop(sid, None)
+                self._turn_seq.pop(sid, None)
+                self._catalogs.pop(sid, None)
+                self._last_resolutions.pop(sid, None)
+            for key in [k for k in self._turn_resolutions if k[0] in session_ids]:
+                self._turn_resolutions.pop(key, None)
+        self.service.cancel_where(
+            lambda key: isinstance(key, tuple) and len(key) >= 2 and key[0] == "stage" and key[1] in session_ids
+        )
 
     def _record_resolution(
         self,
@@ -313,14 +333,18 @@ class PredictiveSkillStager:
         *,
         turn_id: Any = None,
         fallback_reason: str | None = None,
-    ) -> None:
+    ) -> bool:
         if session is None:
-            return
+            return False
         entry: dict[str, Any] = {"mode": mode, "reason": reason, "narrowed_count": max(0, int(narrowed_count))}
         if fallback_reason in receipt_state.STAGING_FALLBACK_REASONS:
             entry["fallback_reason"] = fallback_reason
         turn_key = turn_id.strip() if isinstance(turn_id, str) and turn_id.strip() else None
         with self._lock:
+            if session in self._retired_sessions:
+                return False
+            if mode in ("zero_rtt", "shortlist"):
+                self._counts[f"{mode}_hits"] += 1
             self._last_resolutions.pop(session, None)
             self._last_resolutions[session] = entry
             while len(self._last_resolutions) > MAX_SESSIONS:
@@ -331,6 +355,7 @@ class PredictiveSkillStager:
                 self._turn_resolutions[key] = entry
                 while len(self._turn_resolutions) > MAX_SESSIONS * 4:
                     self._turn_resolutions.popitem(last=False)
+            return True
 
     def last_resolution(self, session_id: Any, *, turn_id: Any = None) -> dict[str, Any] | None:
         """Return the closed-set staging outcome recorded for ``session_id`` (keyed by ``turn_id`` when given)."""
@@ -339,6 +364,8 @@ class PredictiveSkillStager:
             return None
         turn_key = turn_id.strip() if isinstance(turn_id, str) and turn_id.strip() else None
         with self._lock:
+            if session in self._retired_sessions:
+                return None
             if turn_key is not None:
                 entry = self._turn_resolutions.get((session, turn_key))
                 if entry is not None:
@@ -406,6 +433,8 @@ class PredictiveSkillStager:
             if not new:
                 return None
             with self._lock:
+                if session in self._retired_sessions:
+                    return None
                 kept = [item for item in self._signals.pop(session, []) if item not in new]
                 self._signals[session] = (kept + new)[-MAX_SIGNALS:]
                 while len(self._signals) > MAX_SESSIONS:
@@ -438,6 +467,8 @@ class PredictiveSkillStager:
                 self.clear_turn(session, drop_stage=True)
                 return None
             with self._lock:
+                if session in self._retired_sessions:
+                    return None
                 # Strictly single-use permit so omitted turn_id=None cannot stay sticky across turns.
                 noted = self._turns.pop(session, None)
             expected_tid = turn_id if isinstance(turn_id, str) else None
@@ -457,6 +488,8 @@ class PredictiveSkillStager:
             if summary is None:
                 return None
             with self._lock:
+                if session in self._retired_sessions:
+                    return None
                 signals = list(self._signals.get(session, ()))
                 catalog = self._catalogs.get(session, ())
             if not catalog:
@@ -465,7 +498,17 @@ class PredictiveSkillStager:
                 ("stage", session, source_seq),
                 functools.partial(self._stage, session, summary, signals, catalog, source_seq, expected_tid),
             ):
-                self._count("stage_jobs")
+                with self._lock:
+                    retired_now = session in self._retired_sessions
+                if retired_now:
+                    self.service.cancel_where(
+                        lambda key: isinstance(key, tuple)
+                        and len(key) >= 2
+                        and key[0] == "stage"
+                        and key[1] == session
+                    )
+                else:
+                    self._count("stage_jobs")
         except Exception:  # staging is best-effort
             pass
         return None
@@ -503,7 +546,7 @@ class PredictiveSkillStager:
         if not ranked or not self._is_enabled():
             return
         with self._lock:
-            if self._turn_seq.get(session) != source_seq:
+            if session in self._retired_sessions or self._turn_seq.get(session) != source_seq:
                 return
         options = ranked[:MAX_CHOICE_OPTIONS]
         criteria = {name: f"The next turn will need the {name} skill" for name, _ in options}
@@ -536,6 +579,8 @@ class PredictiveSkillStager:
             "workspace_signals": signals[:MAX_SIGNALS],
             "skills": skill_rows,
         }
+        if session in self._retired_sessions:
+            return
         answers = self._decide(state, questions, stage_turn=(session, source_seq))
         if answers is None:
             return
@@ -571,8 +616,8 @@ class PredictiveSkillStager:
         if not self._is_enabled():
             return
         with self._lock:
-            # Never publish a late stage after the next turn has already started.
-            if self._turn_seq.get(session) != source_seq:
+            # Never publish a late stage after the next turn has already started or session was deleted.
+            if session in self._retired_sessions or self._turn_seq.get(session) != source_seq:
                 return
             self._stages.pop(session, None)
             self._stages[session] = entry
@@ -597,7 +642,7 @@ class PredictiveSkillStager:
                     if stage_turn is not None:
                         session, source_seq = stage_turn
                         with self._lock:
-                            if self._turn_seq.get(session) != source_seq:
+                            if session in self._retired_sessions or self._turn_seq.get(session) != source_seq:
                                 return None
                     response = client.decide(state, questions, public_or_sanitized_data_ack=True)
             answers = response.get("answers") if isinstance(response, Mapping) else None
@@ -744,6 +789,8 @@ class PredictiveSkillStager:
         previous_seq = None
         if session is not None:
             with self._lock:
+                if session in self._retired_sessions:
+                    return fallback
                 previous_seq = self._turn_seq.pop(session, None)
                 self._next_turn_seq += 1
                 seq = self._next_turn_seq
@@ -768,6 +815,8 @@ class PredictiveSkillStager:
         stage_catalog = tuple(item for item in catalog if item[0] != "hermes-switchyard-operations")
         if session is not None:
             with self._lock:
+                if session in self._retired_sessions:
+                    return fallback
                 self._catalogs.pop(session, None)
                 self._catalogs[session] = stage_catalog
                 while len(self._catalogs) > MAX_SESSIONS:
@@ -816,15 +865,15 @@ class PredictiveSkillStager:
                     outside_ranked=outside_ranked,
                 )
                 if hybrid is not None:
-                    self._count("shortlist_hits")
-                    self._record_resolution(
+                    if not self._record_resolution(
                         session,
                         "shortlist",
                         "hybrid_shortlist_hit",
                         len(hybrid),
                         turn_id=turn_id,
                         fallback_reason="outside_outscored",
-                    )
+                    ):
+                        return fallback
                     return "shortlist", None, hybrid
             self._count("pivot_fallbacks")
             self._record_resolution(
@@ -841,16 +890,16 @@ class PredictiveSkillStager:
                 and sum(1 for score, _, _ in ranked if score == top_score) == 1
             )
             if sole_rank_one and len(tokens & (top_tokens | domain)) >= ZERO_RTT_MIN_SHARED_TOKENS:
-                self._count("zero_rtt_hits")
-                self._record_resolution(session, "zero_rtt", "zero_rtt_hit", 1, turn_id=turn_id)
+                if not self._record_resolution(session, "zero_rtt", "zero_rtt_hit", 1, turn_id=turn_id):
+                    return fallback
                 return "zero_rtt", top, None
         shortlist_tokens = set(domain)
         for name in shortlist:
             shortlist_tokens |= _tokens(f"{name} {by_name[name].get('description', '')}")
         if tokens & shortlist_tokens:
-            self._count("shortlist_hits")
             narrowed = tuple(by_name[name] for name in shortlist)
-            self._record_resolution(session, "shortlist", "shortlist_hit", len(narrowed), turn_id=turn_id)
+            if not self._record_resolution(session, "shortlist", "shortlist_hit", len(narrowed), turn_id=turn_id):
+                return fallback
             return "shortlist", None, narrowed
         self._count("pivot_fallbacks")
         self._record_resolution(

@@ -805,8 +805,14 @@ class LiveHermesContractTests(HermesHomeTestCase):
 
         engine = make_engine()
         self.assertIsInstance(engine, ContextCompressor)
-        for method in ("prune_tool_results_only", "on_session_end", "bind_session_state"):
+        for method in ("prune_tool_results_only", "on_session_end"):
             self.assertIs(getattr(clc.CacheLockedContextEngine, method), getattr(ContextCompressor, method))
+        # Both native cooldown lookup and Switchyard scoring must bind to the replacement.
+        db = SimpleNamespace(get_compression_failure_cooldown=mock.Mock(return_value=None))
+        engine.on_session_reset()
+        engine.bind_session_state(db, "fixture-reset", persistence=None)
+        db.get_compression_failure_cooldown.assert_called_once_with("fixture-reset")
+        self.assertEqual(engine._session_scope, "fixture-reset")
         clone = engine.clone_for_agent()
         clone.update_model("fixture/model", 200_000, provider="fixture")
         clone.on_session_start("fixture-session", session_db=None)

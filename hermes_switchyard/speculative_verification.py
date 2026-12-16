@@ -28,6 +28,7 @@ from .async_decisions import AsyncDecisionService
 from .client import request_budget_scope
 from .egress_redaction import redact_for_jev
 from .reasoning_effort_adapter import _effort_scan_reason
+from .session_disposal import DeletedSessions
 
 MAX_RECIPES = 24
 MAX_INPUT_FILES = 512
@@ -466,7 +467,8 @@ def _active_cwd(context: Mapping[str, Any]) -> str | None:
 
 class SpeculativeVerifier:
     def __init__(self, client_factory: Callable[[], Any], *, root: Path, recipes: tuple[Recipe, ...],
-                 enabled: Callable[[], bool], deadline_seconds: float = 4.0) -> None:
+                 enabled: Callable[[], bool], deadline_seconds: float = 4.0,
+                 deleted_sessions: DeletedSessions | None = None) -> None:
         self._client = client_factory
         self._enabled = enabled
         self._root = root
@@ -480,9 +482,10 @@ class SpeculativeVerifier:
         self._edit_gen = 0
         # Advanced by every non-recipe terminal call; a result is reusable only while unchanged.
         self._cmd_gen = 0
-        # (expires, cmd_gen, returncode, output) per (command, workspace identity).
-        self._cache: OrderedDict[tuple[str, str], tuple[float, int, int, str]] = OrderedDict()
+        # (expires, cmd_gen, returncode, output, producing session) per command and workspace.
+        self._cache: OrderedDict[tuple[str, str], tuple[float, int, int, str, str]] = OrderedDict()
         self._shell_tainted: OrderedDict[str, None] = OrderedDict()
+        self._retired_sessions = deleted_sessions or DeletedSessions()
         self._counts = dict.fromkeys((
             "edits_seen", "jev_calls", "jev_errors", "runs_completed", "runs_failed",
             "cache_hits", "cache_misses", "stale_misses", "policy_fallthroughs",
@@ -500,7 +503,26 @@ class SpeculativeVerifier:
         with self._lock:
             self._closed = True
             self._cache.clear()
+            self._shell_tainted.clear()
         self._service.shutdown()
+
+    def _is_retired(self, session: str) -> bool:
+        if not session:
+            return False
+        with self._lock:
+            return session in self._retired_sessions
+
+    def dispose_sessions(self, session_ids: frozenset[str]) -> None:
+        """Drop per-session verification state and cancel queued work for deleted sessions."""
+        with self._lock:
+            self._retired_sessions.update(session_ids)
+            for sid in session_ids:
+                self._shell_tainted.pop(sid, None)
+            for key in [key for key, entry in self._cache.items() if entry[4] in session_ids]:
+                del self._cache[key]
+        self._service.cancel_where(
+            lambda key: isinstance(key, tuple) and len(key) == 3 and key[0] == "verify" and key[1] in session_ids
+        )
 
     def _count(self, key: str) -> None:
         with self._lock:
@@ -541,11 +563,18 @@ class SpeculativeVerifier:
                 for recipe in self._recipes.values()
             ):
                 return
+            session = _session_key(_kwargs)
             with self._lock:
+                if session and session in self._retired_sessions:
+                    return
                 self._edit_gen += 1
                 gen = self._edit_gen
             self._count("edits_seen")
-            self._service.submit(tuple(edited), lambda: self._verify(edited, gen))
+            if self._service.submit(("verify", session, tuple(edited)), lambda: self._verify(edited, gen, session)):
+                if self._is_retired(session):
+                    self._service.cancel_where(
+                        lambda key: isinstance(key, tuple) and len(key) == 3 and key[0] == "verify" and key[1] == session
+                    )
         except Exception:  # observing an edit cannot affect its result
             return
 
@@ -553,8 +582,8 @@ class SpeculativeVerifier:
         """True when a newer edit has arrived since this run was submitted."""
         return gen is not None and self._edit_gen != gen
 
-    def _verify(self, edited_paths: str | list[str], gen: int | None = None) -> None:
-        if not self.enabled() or self._superseded(gen):
+    def _verify(self, edited_paths: str | list[str], gen: int | None = None, session: str = "") -> None:
+        if not self.enabled() or self._superseded(gen) or self._is_retired(session):
             return
         if isinstance(edited_paths, str):
             edited_paths = [edited_paths]
@@ -575,7 +604,7 @@ class SpeculativeVerifier:
             with closing(self._client()) as client, request_budget_scope(
                 client, max_requests=1, deadline_seconds=self._deadline,
             ):
-                if not self.enabled() or self._superseded(gen):
+                if not self.enabled() or self._superseded(gen) or self._is_retired(session):
                     return
                 self._count("jev_calls")
                 answers = client.decide(state, questions, public_or_sanitized_data_ack=True)["answers"]
@@ -591,10 +620,10 @@ class SpeculativeVerifier:
             self._count("jev_errors")
             return
         for _, recipe in sorted(ranked, key=lambda item: item[0], reverse=True)[:MAX_RUNS_PER_EDIT]:
-            if self.enabled() and not self._superseded(gen):
-                self._execute(recipe, gen)
+            if self.enabled() and not self._superseded(gen) and not self._is_retired(session):
+                self._execute(recipe, gen, session=session)
 
-    def _execute(self, recipe: Recipe, gen: int | None = None) -> None:
+    def _execute(self, recipe: Recipe, gen: int | None = None, session: str = "") -> None:
         with self._lock:
             cmd_gen = self._cmd_gen  # before the snapshot: any later unknown command invalidates it
         try:
@@ -607,7 +636,7 @@ class SpeculativeVerifier:
                 identity = _workspace_digest(self._root, recipe, env, env_digest, snapshot)
                 if identity is None:
                     raise ValueError("verification inputs unavailable")
-                if not self.enabled() or self._superseded(gen):
+                if not self.enabled() or self._superseded(gen) or self._is_retired(session):
                     return
                 outcome = _run_bounded(recipe.argv, cwd=snapshot, env=env, timeout=recipe.timeout_seconds)
                 if outcome is None:
@@ -615,20 +644,23 @@ class SpeculativeVerifier:
                 returncode, output = outcome
             if self.enabled():
                 with self._lock:
-                    if not self._closed and not self._superseded(gen):
-                        key = (recipe.command, identity)
-                        self._cache[key] = (time.monotonic() + TTL_SECONDS, cmd_gen, returncode, output)
-                        self._cache.move_to_end(key)
-                        if len(self._cache) > MAX_ENTRIES:
-                            self._cache.popitem(last=False)
-                        self._counts["runs_completed"] += 1
+                    if self._closed or self._superseded(gen):
+                        return
+                    self._counts["runs_completed"] += 1
+                    if session in self._retired_sessions:
+                        return
+                    key = (recipe.command, identity)
+                    self._cache[key] = (time.monotonic() + TTL_SECONDS, cmd_gen, returncode, output, session)
+                    self._cache.move_to_end(key)
+                    if len(self._cache) > MAX_ENTRIES:
+                        self._cache.popitem(last=False)
         except Exception:  # failed speculation leaves normal tool dispatch intact
             self._count("runs_failed")
 
     def _record_unknown_command(self, session: str, command: str) -> None:
         with self._lock:
             self._cmd_gen += 1
-            if _SHELL_STATE.search(command):
+            if _SHELL_STATE.search(command) and session not in self._retired_sessions:
                 self._shell_tainted[session] = None
                 self._shell_tainted.move_to_end(session)
                 while len(self._shell_tainted) > MAX_TAINTED_SESSIONS:
@@ -694,18 +726,18 @@ class SpeculativeVerifier:
         if recipe is None:
             return None
         with self._lock:
-            if session in self._shell_tainted:
+            if (session and session in self._retired_sessions) or session in self._shell_tainted:
                 return None
             # Fast path: skip walking/hashing workspace files unless an unexpired matching entry exists.
             now = time.monotonic()
             has_fresh = any(
                 cmd == recipe.command and expires > now and gen == self._cmd_gen
-                for (cmd, _), (expires, gen, _, _) in self._cache.items()
+                for (cmd, _), (expires, gen, *_rest) in self._cache.items()
             )
             if not has_fresh:
                 stale = any(
                     cmd == recipe.command and expires > now
-                    for (cmd, _), (expires, _, _, _) in self._cache.items()
+                    for (cmd, _), (expires, *_rest) in self._cache.items()
                 )
                 self._counts["stale_misses" if stale else "cache_misses"] += 1
                 return None
@@ -713,6 +745,8 @@ class SpeculativeVerifier:
         if not self.enabled():
             return None
         with self._lock:
+            if session in self._retired_sessions:
+                return None
             now = time.monotonic()
             entry = self._cache.get((recipe.command, identity))
             if entry is not None and entry[0] > now and entry[1] == self._cmd_gen:

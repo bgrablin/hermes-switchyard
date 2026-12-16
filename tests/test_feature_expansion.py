@@ -442,6 +442,24 @@ class StuckTests(unittest.TestCase):
             self.assertIsNone(self.invoke(detector, 3))
         self.assertEqual(len(client.calls), 1)
 
+    def test_stuck_advice_is_suppressed_on_deletion_during_decide_or_close(self):
+        for phase in ("decide", "close"):
+            with self.subTest(phase=phase), patch(
+                "hermes_switchyard.stuck_detection.redact_for_jev", lambda x: (x, None)
+            ):
+                client = Client()
+                detector = StuckDetector(lambda: client)
+                original = getattr(client, phase)
+
+                def retire(*args, **kwargs):
+                    detector.dispose_sessions(frozenset({"s"}))
+                    return original(*args, **kwargs)
+
+                setattr(client, phase, retire)
+                for i in range(3):
+                    self.assertIsNone(self.invoke(detector, i))
+                self.assertEqual(len(client.calls), 1)
+
     def test_missing_scope_and_success_never_trigger(self):
         client = Client()
         detector = StuckDetector(lambda: client)

@@ -38,6 +38,7 @@ from .client import request_budget_scope
 from .egress_redaction import redact_for_jev
 from .output_pruning import OutputCompactionGuard, _preserve_request, _unique_object
 from .reasoning_effort_adapter import _clean_user_text, _effort_scan_reason
+from .session_disposal import DeletedSessions, scope_matches_sessions
 
 MAX_INTENT_CHARS = 4_000
 MAX_SCANNED_CHARS = 16_000
@@ -1382,6 +1383,7 @@ class PredictiveProjector:
         min_bytes: int = 4096,
         deadline_seconds: float = 8.0,
         data_dir: Callable[[], Any] | None = None,
+        deleted_sessions: DeletedSessions | None = None,
     ) -> None:
         self.client_factory = client_factory
         self.enabled = enabled
@@ -1407,12 +1409,35 @@ class PredictiveProjector:
         # Failed decision keys so concurrent calls sharing one failed job all record miss_error.
         self._failed_decisions: OrderedDict[tuple[tuple[str, ...], str, str], None] = OrderedDict()
         self._decision_gen: OrderedDict[tuple[tuple[str, ...], str, str], int] = OrderedDict()
+        self._retired_sessions = deleted_sessions or DeletedSessions()
         self._next_decision_gen = 0
         self._last_error_warn_at = 0.0
         self._counts = dict.fromkeys((
             "eligible_calls", "hits", "misses", "saved_bytes", "jev_calls", "jev_errors", "archives_written",
             "skipped_long_prompt", "policy_retain", "skipped_small", "skipped_low_savings", "repeat_bypass",
         ), 0)
+
+    def _scope_retired_locked(self, *scopes: tuple[str, ...] | None) -> bool:
+        return any(
+            scope is not None and scope_matches_sessions(scope, self._retired_sessions)
+            for scope in scopes
+        )
+
+    def dispose_sessions(self, session_ids: frozenset[str]) -> None:
+        """Clear in-memory projection state and cancel queued work for deleted sessions."""
+        with self._lock:
+            self._retired_sessions.update(session_ids)
+            for mapping in (self._intents, self._intent_reasons, self._eligible_turns, self._projected):
+                for key in [k for k in mapping if scope_matches_sessions(k, session_ids)]:
+                    mapping.pop(key, None)
+            for key in [k for k in self._calls if scope_matches_sessions(k, session_ids)]:
+                self._calls.pop(key, None)
+            for mapping in (self._failed_decisions, self._decision_gen):
+                for key in [k for k in mapping if scope_matches_sessions(k[0], session_ids)]:
+                    mapping.pop(key, None)
+        self.service.cancel_where(
+            lambda key: isinstance(key, tuple) and len(key) == 3 and scope_matches_sessions(key[0], session_ids)
+        )
 
     def _count(self, key: str, delta: int = 1) -> None:
         with self._lock:
@@ -1491,6 +1516,8 @@ class PredictiveProjector:
             intent = None
             reject_reason = "skipped_ineligible_intent"
         with self._lock:
+            if self._scope_retired_locked(scope, session_scope):
+                return None
             self._intents[scope] = intent
             self._intents.move_to_end(scope)
             while len(self._intents) > 128:
@@ -1526,6 +1553,8 @@ class PredictiveProjector:
 
     def _record_failed_decision(self, key: tuple[tuple[str, ...], str, str], *, gen: int | None = None) -> None:
         with self._lock:
+            if self._scope_retired_locked(key[0]):
+                return
             if gen is not None and self._decision_gen.get(key) != gen:
                 return
             self._failed_decisions[key] = None
@@ -1550,6 +1579,8 @@ class PredictiveProjector:
         """Submit one Jev decision per (scope, intent, schema) unless one is pending or fresh."""
         key = (scope, intent[1], version)
         with self._lock:
+            if self._scope_retired_locked(scope):
+                return
             if self.service.active(key) or self.service.active((scope, intent[1], PREWARM)):
                 return
             self._failed_decisions.pop(key, None)
@@ -1591,6 +1622,8 @@ class PredictiveProjector:
             intent = self._intent(scope)
             turn_key = OutputCompactionGuard._identity(turn_id, max_length=256) or ""
             with self._lock:
+                if self._scope_retired_locked(scope, session_scope):
+                    return None
                 self._eligible_turns[session_scope] = PREWARM_TURNS
                 self._eligible_turns.move_to_end(session_scope)
                 while len(self._eligible_turns) > 128:
@@ -1616,6 +1649,9 @@ class PredictiveProjector:
         state: dict[str, Any],
         version: str,
     ) -> list[str] | dict[str, list[str]]:
+        with self._lock:
+            if self._scope_retired_locked(key[0]):
+                return {} if version == PREWARM else []
         try:
             return self._decide(state, version)
         except Exception:
@@ -1695,6 +1731,8 @@ class PredictiveProjector:
     def _seen(self, scope: tuple[str, ...], turn_key: str, call_hash: str, *, record: bool = False) -> bool:
         """Whether this exact call was projected this turn or the turn before; optionally record it."""
         with self._lock:
+            if self._scope_retired_locked(scope):
+                return False
             existing = self._projected.get(scope)
             if existing is None:
                 turn, current, previous = turn_key, {}, {}
@@ -1779,6 +1817,8 @@ class PredictiveProjector:
         size = len(result.encode("utf-8"))
         turn_key = OutputCompactionGuard._identity(turn_id, max_length=256) or ""
         with self._lock:
+            if self._scope_retired_locked(scope, session_scope):
+                return None
             call = self._calls.pop((*scope, turn_key, tool_call_id), None)
         if size < self.min_bytes:
             self._count("skipped_small")
@@ -1882,6 +1922,9 @@ class PredictiveProjector:
                 raw_bytes=size, session_id=session_id, turn_id=turn_id,
             )
             return None
+        with self._lock:
+            if self._scope_retired_locked(scope, session_scope):
+                return None
         artifact_id = secrets.token_hex(12)
         archive_path = self._prepare_archive_path(artifact_id)
         if archive_path is None:
@@ -1932,6 +1975,9 @@ class PredictiveProjector:
                 raw_bytes=size, session_id=session_id, turn_id=turn_id,
             )
             return None
+        with self._lock:
+            if self._scope_retired_locked(scope, session_scope):
+                return None
         if not self._archive(archive_path, result):
             self._record_event(
                 tool_name=tool_name, schema_version=version, outcome="archive_failed",
@@ -1940,6 +1986,8 @@ class PredictiveProjector:
             return None
         self._seen(session_scope, turn_key, call_hash, record=True)
         with self._lock:
+            if self._scope_retired_locked(scope, session_scope):
+                return None
             self._counts["hits"] += 1
             self._counts["saved_bytes"] += saved_bytes
             self._counts["archives_written"] += 1

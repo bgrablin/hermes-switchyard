@@ -17,6 +17,8 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
+from .session_disposal import DeletedSessions, scope_matches_sessions
+
 MARKER = "[Switchyard: preceding line repeated {count} additional times]"
 MAX_RESULT = 256_000
 _FULL_OUTPUT = re.compile(
@@ -70,9 +72,17 @@ class OutputCompactionGuard:
     text is retained, sent to a provider, or persisted by this observer.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, deleted_sessions: DeletedSessions | None = None) -> None:
         self._lock = threading.Lock()
         self._turns: OrderedDict[tuple[str, ...], tuple[str, bool, float]] = OrderedDict()
+        self._retired_sessions = deleted_sessions or DeletedSessions()
+
+    def dispose_sessions(self, session_ids: frozenset[str]) -> None:
+        """Clear captured turn preservation decisions for deleted sessions."""
+        with self._lock:
+            self._retired_sessions.update(session_ids)
+            for scope in [k for k in self._turns if scope_matches_sessions(k, session_ids)]:
+                self._turns.pop(scope, None)
 
     @staticmethod
     def _identity(value: Any, *, max_length: int = 128) -> str | None:
@@ -100,6 +110,8 @@ class OutputCompactionGuard:
             return
         preserve = _compaction_preserve_request(user_message)
         with self._lock:
+            if scope_matches_sessions(scope, self._retired_sessions):
+                return
             self._turns[scope] = (turn, preserve, time.monotonic())
             self._turns.move_to_end(scope)
             while len(self._turns) > 128:
@@ -123,7 +135,11 @@ class OutputCompactionGuard:
         captured_turn, preserve, captured_at = capture
         if preserve or captured_turn != turn_id or time.monotonic() - captured_at > 600:
             return None
-        return prune_terminal_result(**kwargs)
+        replacement = prune_terminal_result(**kwargs)
+        if replacement is None:
+            return None
+        with self._lock:
+            return None if scope_matches_sessions(scope, self._retired_sessions) else replacement
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

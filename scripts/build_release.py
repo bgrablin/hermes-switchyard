@@ -113,6 +113,7 @@ RELEASE_FILES = (
     "hermes_switchyard/reasoning_effort_adapter.py",
     "hermes_switchyard/routing.py",
     "hermes_switchyard/schemas.py",
+    "hermes_switchyard/session_disposal.py",
     "hermes_switchyard/session_search_rerank.py",
     "hermes_switchyard/skill_lint.py",
     "hermes_switchyard/trivial_turn.py",

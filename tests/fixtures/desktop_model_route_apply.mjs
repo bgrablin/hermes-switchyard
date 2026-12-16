@@ -732,6 +732,27 @@ function makeOfferEvent(overrides = {}) {
   }))
   assert.equal(host.routeBanner.render(), null)
 
+  // An old deletion event must never clear a newer offer on the same compression root.
+  const retired = 'retired_session_offer_1234'
+  const replacement = 'new_session_offer_12345678'
+  const clearDeleted = offer_id => host.emit(MODEL_ROUTE_EVENT, {
+    type: MODEL_ROUTE_EVENT, session_id: 'sess-s', profile: 'default', connectionId: 'local',
+    payload: { action: 'clear', session_id: 'sess-s', profile: 'default', reason: 'session_deleted', offer_id }
+  })
+  host.emit(MODEL_ROUTE_EVENT, makeOfferEvent({
+    session_id: 'sess-s', payload: { offer_id: replacement, session_id: 'sess-s' }
+  }))
+  assert.ok(host.routeBanner.render())
+  clearDeleted(retired)
+  clearDeleted('')
+  assert.ok(host.routeBanner.render())
+  clearDeleted(replacement)
+  assert.equal(host.routeBanner.render(), null)
+  host.emit(MODEL_ROUTE_EVENT, makeOfferEvent({
+    session_id: 'sess-s', payload: { offer_id: retired, session_id: 'sess-s' }
+  }))
+  assert.equal(host.routeBanner.render(), null)
+
   // Backend action: 'clear' clears active banner and retires its offer_id.
   host.emit(MODEL_ROUTE_EVENT, makeOfferEvent({
     session_id: 'sess-s',

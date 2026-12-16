@@ -1473,22 +1473,24 @@ class ExtendedDocChromeProjectionTests(unittest.TestCase):
         hermes_switchyard.reset_runtime_status()
         self.addCleanup(hermes_switchyard.reset_runtime_status)
         base_off = {
+            "activity_notice_enabled": False,
             "automatic_skill_recommendation": False,
             "predictive_skill_staging": False,
             "cache_locked_compaction": False,
         }
+        projection_hooks = ["pre_llm_call", "on_tool_start", "transform_tool_result", "on_session_delete"]
         with tempfile.TemporaryDirectory(prefix="switchyard-ext-reg-") as home, mock.patch.dict(
             os.environ, {"HERMES_HOME": home}
         ), mock.patch.object(hermes_switchyard, "_secret", return_value=""):
             default_ctx = _Ctx(base_off)
             hermes_switchyard.register(default_ctx)
-            self.assertEqual(default_ctx.hooks, ["pre_llm_call", "on_tool_start", "transform_tool_result"])
+            self.assertEqual(default_ctx.hooks, projection_hooks)
             self.assertEqual(default_ctx.middleware, [])
             self.assertIs(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"]["extended_doc_chrome"], False)
 
             optin_ctx = _Ctx({**base_off, "predictive_field_projection_doc_chrome": True})
             hermes_switchyard.register(optin_ctx)
-            self.assertEqual(optin_ctx.hooks, ["pre_llm_call", "on_tool_start", "transform_tool_result"])
+            self.assertEqual(optin_ctx.hooks, projection_hooks)
             self.assertEqual(optin_ctx.middleware, [])
             self.assertIs(hermes_switchyard._RUNTIME_STATUS["predictive_field_projection"]["extended_doc_chrome"], True)
 

@@ -14,6 +14,7 @@ from functools import wraps
 from .automatic import _catalog_scan_reason
 from .egress_redaction import redact_for_jev
 from .effort_capabilities import ALLOWED_EFFORTS
+from .session_disposal import DeletedSessions
 
 _DESKTOP_SURFACES = frozenset({"desktop", "gui", "webapp"})
 _DESKTOP_CLIENT_KINDS = frozenset({"desktop", "webapp"})
@@ -169,7 +170,8 @@ class _Turn:
 
 
 class ActivityNoticeTracker:
-    def __init__(self, ctx, *, style=DEFAULT_ACTIVITY_NOTICE_STYLE):
+    def __init__(self, ctx, *, style=DEFAULT_ACTIVITY_NOTICE_STYLE,
+                 deleted_sessions: DeletedSessions | None = None):
         self.ctx = ctx
         self.style = normalize_notice_style(style)
         self.lock = threading.Lock()
@@ -177,6 +179,7 @@ class ActivityNoticeTracker:
         self.session_handles = OrderedDict()
         self.pending = OrderedDict()
         self.efforts = OrderedDict()
+        self.retired = deleted_sessions or DeletedSessions()
         self.running = False
         self.closed = False
 
@@ -187,6 +190,21 @@ class ActivityNoticeTracker:
             self.turns.clear()
             self.session_handles.clear()
             self.efforts.clear()
+
+    def dispose_sessions(self, session_ids: frozenset[str]) -> None:
+        """Drop queued/cached notice state for deleted sessions without resurrecting them."""
+        with self.lock:
+            self.retired.update(session_ids)
+            for sid in session_ids:
+                self.session_handles.pop(sid, None)
+            for key in [k for k in self.pending if k[0] in session_ids]:
+                self.pending.pop(key, None)
+            for key in [k for k in self.efforts if k[0] in session_ids]:
+                self.efforts.pop(key, None)
+            for key in [k for k in self.turns if k[0] in session_ids]:
+                turn = self.turns.pop(key, None)
+                if turn is not None:
+                    turn.muted = True
 
     def wrap_skill(self, callback):
         @wraps(callback)
@@ -238,7 +256,7 @@ class ActivityNoticeTracker:
         effort = receipt.get("effort")
         if key and receipt.get("applied") is True and effort in ALLOWED_EFFORTS:
             with self.lock:
-                if not self.closed:
+                if not self.closed and key[0] not in self.retired:
                     self.efforts[key] = effort
                     self.efforts.move_to_end(key)
                     if len(self.efforts) > _LIMIT:
@@ -306,7 +324,7 @@ class ActivityNoticeTracker:
         else:
             return
         with self.lock:
-            if self.closed:
+            if self.closed or key[0] in self.retired:
                 return
             turn = self.turns.get(key)
             if turn is None:
@@ -357,6 +375,8 @@ class ActivityNoticeTracker:
                     self.running = False
                     return
                 key, updates = self.pending.popitem(last=False)
+                if key[0] in self.retired or key not in self.turns:
+                    continue
                 context, platform, line, event = updates.pop(0)
                 if updates:
                     self.pending[key] = updates
@@ -408,6 +428,9 @@ class ActivityNoticeTracker:
         return isinstance(platform, str) and platform.strip().lower() in _DESKTOP_SURFACES
 
     def _deliver(self, session_id, platform, line, event):
+        with self.lock:
+            if self.closed or session_id in self.retired:
+                return
         self._check_local_delivery()
         if self.style != "toast" and self._is_desktop_delivery(platform):
             emit = getattr(self.ctx, "emit_to_session", None)
@@ -425,6 +448,9 @@ class ActivityNoticeTracker:
         self._deliver_toast(session_id, line)
 
     def _post_fresh(self, session_id, line):
+        with self.lock:
+            if self.closed or session_id in self.retired:
+                return
         handle = self.ctx.post_message(line)
         if getattr(handle, "ok", False) is not True or not callable(getattr(handle, "edit", None)):
             raise ValueError("post refused")
@@ -432,7 +458,7 @@ class ActivityNoticeTracker:
         if isinstance(result, dict) and result.get("delivered") is False:
             raise ValueError("undelivered")
         with self.lock:
-            if not self.closed:
+            if not self.closed and session_id not in self.retired:
                 self.session_handles[session_id] = handle
                 self.session_handles.move_to_end(session_id)
                 if len(self.session_handles) > _LIMIT:
@@ -443,6 +469,8 @@ class ActivityNoticeTracker:
     def _deliver_toast(self, session_id, line):
         self._check_local_delivery()
         with self.lock:
+            if self.closed or session_id in self.retired:
+                return
             handle = self.session_handles.get(session_id)
             if handle is not None:
                 self.session_handles.move_to_end(session_id)

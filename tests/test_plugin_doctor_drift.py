@@ -704,7 +704,7 @@ class PinnedHermesPluginDoctorTests(unittest.TestCase):
         self.assertTrue(summary["hermes_source_sha_matches_pin"])
         self.assertTrue(summary["module_origin_verified"])
         self.assertEqual(summary["warning_count"], 4)
-        self.assertEqual(summary["registered_hook_count"], 8)
+        self.assertEqual(summary["registered_hook_count"], len(DEFAULT_HOOKS))
         for msg in check_plugin_doctor.expected_warning_messages():
             self.assertIn(f"WARN: {msg}", raw_text)
 

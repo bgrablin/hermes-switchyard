@@ -11,6 +11,7 @@ from typing import Any
 
 from .client import request_budget_scope
 from .egress_redaction import redact_for_jev
+from .session_disposal import DeletedSessions
 
 NOTICE = "\n[Switchyard: several different tools hit the same unresolved obstacle. Check the prerequisite or change approach before retrying.]"
 
@@ -31,11 +32,20 @@ def _probability(answer: Any) -> float | None:
 class StuckDetector:
     """At most one hosted check per turn, only after three cross-tool failures."""
 
-    def __init__(self, client_factory, *, deadline_seconds=0.8):
+    def __init__(self, client_factory, *, deadline_seconds=0.8,
+                 deleted_sessions: DeletedSessions | None = None):
         self.client_factory = client_factory
         self.deadline_seconds = deadline_seconds
         self.lock = threading.Lock()
         self.turns: OrderedDict[tuple, dict] = OrderedDict()
+        self.retired_sessions = deleted_sessions or DeletedSessions()
+
+    def dispose_sessions(self, session_ids: frozenset[str]) -> None:
+        """Clear per-turn failure buffers for deleted sessions."""
+        with self.lock:
+            self.retired_sessions.update(session_ids)
+            for key in [k for k in self.turns if k[0] in session_ids]:
+                self.turns.pop(key, None)
 
     def __call__(
         self,
@@ -54,6 +64,8 @@ class StuckDetector:
             return None
         key = ids[:3]
         with self.lock:
+            if session_id in self.retired_sessions:
+                return None
             now = time.monotonic()
             for stale in [k for k, v in self.turns.items() if now - v["at"] > 600]:
                 self.turns.pop(stale, None)
@@ -109,6 +121,17 @@ class StuckDetector:
                     },
                     public_or_sanitized_data_ack=True,
                 )
+        except Exception:
+            return None
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass  # Advisory cleanup cannot replace the original result.
+        if session_id in self.retired_sessions:
+            return None
+        try:
             probability = _probability(
                 (response.get("answers") or {}).get("same_obstacle")
             )
@@ -125,10 +148,4 @@ class StuckDetector:
                 return None
         except Exception:
             return None
-        finally:
-            if client is not None:
-                try:
-                    client.close()
-                except Exception:
-                    pass  # Advisory cleanup cannot replace the original result.
         return None

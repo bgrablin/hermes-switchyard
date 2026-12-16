@@ -983,7 +983,7 @@ const plugin = {
         }
       }
 
-      function clearOffersForOwnerSession(connectionId, profile, sid, extraAliases) {
+      function clearOffersForOwnerSession(connectionId, profile, sid, extraAliases, expectedId) {
         const cleanSid = sanitizeField(sid, MAX_SESSION_ID_LEN)
         if (!cleanSid || !profile) return
         const aliases = sessionAliases(cleanSid)
@@ -998,8 +998,9 @@ const plugin = {
         for (const alias of aliases) {
           const key = makeOfferKey(connectionId, profile, alias)
           if (!Object.hasOwn(current, key)) continue
-          clearOfferTimer(key)
           const existing = current[key]
+          if (expectedId && existing?.offerId !== expectedId) continue
+          clearOfferTimer(key)
           if (existing && existing.offerId) {
             markOfferRetired(existing.offerId)
             setOfferApplyState(existing.offerId, null)
@@ -1067,7 +1068,14 @@ const plugin = {
 
         const action = sanitizeField(payload.action, 32)
         if (action === 'clear') {
-          clearOffersForOwnerSession(ownerConnectionId, ownerProfile, sid, [eventSid, payloadSid])
+          let expectedId
+          if (payload.reason === 'session_deleted' || Object.hasOwn(payload, 'offer_id')) {
+            expectedId = payload.offer_id
+            if (typeof expectedId !== 'string' || !OFFER_ID_RE.test(expectedId)) return
+            // A delayed offer can arrive after its deletion. Never clear its replacement.
+            markOfferRetired(expectedId)
+          }
+          clearOffersForOwnerSession(ownerConnectionId, ownerProfile, sid, [eventSid, payloadSid], expectedId)
           return
         }
         if (action !== 'offer') return

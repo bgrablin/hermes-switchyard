@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import threading
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from hermes_switchyard.reasoning_effort_adapter import (
     DEFAULT_EXCLUDE_MODELS,
@@ -1026,6 +1028,128 @@ class SemanticCurrentTurnTests(unittest.TestCase):
         return final["output_config"]["effort"] if "output_config" in final else (
             final["reasoning"]["effort"] if "reasoning" in final else final.get("reasoning_effort"))
 
+    def test_deleted_session_keeps_its_cap_and_strips_legacy_receipts(self):
+        class RetiringClient(FakeClient):
+            def decide(self, *args, **kwargs):
+                reply = super().decide(*args, **kwargs)
+                controller.dispose_sessions(frozenset({"gone"}))
+                return reply
+
+        client = RetiringClient(choice="low")
+        controller, records, _ = self.make(client)
+        legacy = "Answer.\n\nswitchyard: effort high→low · local (no Jev call)"
+        for session, expected in (("gone", "high"), ("live", "low")):
+            with self.subTest(session=session):
+                capture_turn(controller, "status ping", session_id=session)
+                request = opus("high", messages=[{"role": "assistant", "content": legacy}])
+                result = controller.on_llm_request(request, session_id=session, turn_id="t1", **OPUS_ROUTE)
+                self.assertEqual(result["request"]["messages"][0]["content"], "Answer.")
+                self.assertEqual(result["request"]["output_config"]["effort"], expected)
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual([row["session_id"] for row in records if row["jev_called"]], ["gone", "live"])
+        self.assertEqual(records[0]["reason_code"], "session_deleted")
+        self.assertFalse(records[0]["applied"])
+        self.assertEqual(records[0]["effort"], "high")
+        self.assertNotIn("gone", controller._sessions)
+
+    def test_deletion_while_waiting_to_change_mode_does_not_pin_a_detached_state(self):
+        controller, _, _ = self.make(FakeClient())
+        state = controller._state_for(session_id="gone")
+        waiting = threading.Event()
+        lock = state.lock
+
+        class ObservedLock:
+            def __enter__(self):
+                waiting.set()
+                lock.acquire()
+
+            def __exit__(self, *_):
+                lock.release()
+
+        state.lock = ObservedLock()
+        replies = []
+        worker = threading.Thread(target=lambda: replies.append(controller.set_mode("pin", session_id="gone")))
+        with lock:
+            worker.start()
+            self.addCleanup(worker.join, 5)
+            self.assertTrue(waiting.wait(5))
+            controller.dispose_sessions(frozenset({"gone"}))
+        worker.join(5)
+        self.assertEqual(replies, [{"ok": False, "reason": "session_deleted", "mode": "pinned"}])
+        self.assertEqual(state.mode, "auto")
+        self.assertNotIn("gone", controller._sessions)
+        live = controller._state_for(session_id="live")
+        self.assertTrue(controller.set_mode("pin", session_id="live")["ok"])
+        self.assertEqual(live.mode, "pinned")
+
+    def test_deletion_during_rewrite_preparation_records_the_preserved_effort(self):
+        controller, records, _ = self.make(FakeClient(choice="low"))
+        changed = controller._effort_changed
+
+        def retire(*args):
+            controller.dispose_sessions(frozenset({"gone"}))
+            return changed(*args)
+
+        capture_turn(controller, "status ping", session_id="gone")
+        with mock.patch.object(controller, "_effort_changed", side_effect=retire) as check:
+            result = controller.on_llm_request(opus("high"), session_id="gone", turn_id="t1", **OPUS_ROUTE)
+        check.assert_called_once()
+        self.assertIsNone(result)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["jev_called"])
+        self.assertFalse(records[0]["applied"])
+        record = build_effort_record(records[0])
+        self.assertEqual(record["sent"], "high")
+        self.assertEqual(record["jev_cost_usd"], 0.0001)
+
+    def test_receipt_publication_cannot_reverse_a_committed_rewrite(self):
+        controller, records, _ = self.make(FakeClient(choice="low"))
+
+        def record(row):
+            records.append(build_effort_record(row))
+            controller.dispose_sessions(frozenset({"gone"}))
+
+        controller.record_decision = record
+        for session in ("gone", "live"):
+            capture_turn(controller, "status ping", session_id=session)
+            sent = self.send(controller, opus("high"), session=session)
+            self.assertEqual(records[-1]["sent"], sent)
+            self.assertEqual(sent, "low")
+        self.assertEqual(len(records), 2)
+        self.assertTrue(all(record["jev_called"] for record in records))
+        self.assertNotIn("gone", controller._sessions)
+
+    def test_deletion_flushing_a_deferred_receipt_keeps_the_committed_effort(self):
+        controller, records, _ = self.make(FakeClient(choice="low"))
+        controller.defer_records_for_usage = True
+        saved = threading.Event()
+
+        def record(row):
+            records.append(build_effort_record(row))
+            saved.set()
+
+        controller.record_decision = record
+        defer = controller._note_request_usage
+
+        def retire(*args, **kwargs):
+            deferred = defer(*args, **kwargs)
+            controller.dispose_sessions(frozenset({"gone"}))
+            return deferred
+
+        capture_turn(controller, "status ping", session_id="gone")
+        with mock.patch.object(controller, "_note_request_usage", side_effect=retire):
+            result = controller.on_llm_request(
+                opus("high"), session_id="gone", turn_id="t1", api_request_id="r1", **OPUS_ROUTE,
+            )
+        self.assertTrue(saved.wait(5))
+        self.assertNotIn("gone", controller._sessions)
+        controller.record_request_usage("r1", {"output_tokens": 5})
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["sent"], "low")
+        self.assertEqual(records[0]["jev_cost_usd"], 0.0001)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["request"]["output_config"]["effort"], records[0]["sent"])
+
     def test_choose_state_distinguishes_short_routine_from_short_consequential(self):
         states = []
         for text in ("status ping", "drop the prod users table"):
@@ -1129,6 +1253,22 @@ class SemanticCurrentTurnTests(unittest.TestCase):
         # A compression rotation changes the session ID mid-turn; task and turn still match.
         self.assertEqual(self.send(controller, opus("high"), session="rotated", task="task-a", turn="t1"), "low")
         self.assertEqual(len(client.calls), 1)
+        finish = controller.build_post_llm_call_hook()
+        for stale in ("s", "other"):
+            finish(session_id=stale, task_id="task-a", turn_id="t1")
+            self.assertIn("task-a", controller._turn_tasks)
+        finish(session_id="rotated", task_id="task-a", turn_id="t1")
+        self.assertNotIn("task-a", controller._turn_tasks)
+
+    def test_delete_rotated_owner_removes_matching_capture_only(self):
+        controller, _, _ = self.make(FakeClient(choice="low"))
+        for task in ("a", "b"):
+            capture_turn(controller, "status ping", session_id="s", task_id=task)
+        self.assertEqual(self.send(controller, opus("high"), session="rotated", task="a"), "low")
+        controller.dispose_sessions(frozenset({"rotated"}))
+        self.assertEqual(set(controller._turn_tasks), {"b"})
+        self.assertEqual(set(controller._turn_index), {"b"})
+        self.assertEqual(dict(controller._scope_sessions), {"b": "s"})
 
     def test_no_hosted_call_when_disabled_unacknowledged_pinned_or_capped(self):
         cases = {

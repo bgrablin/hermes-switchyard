@@ -47,6 +47,7 @@ from typing import Any
 
 from . import egress_redaction, receipt_history, receipt_state
 from .host_compat import host_attr, require_host_attr
+from .session_disposal import DeletedSessions
 from .client import (
     DEFAULT_AUTOMATIC_ROUTING_DEADLINE_SECONDS,
     DeadlineExceeded,
@@ -2708,6 +2709,7 @@ def build_pre_llm_call_hook(
     skill_view_recorder: Callable[..., Any] | None = None,
     predictive_stager: Any = None,
     min_catalog_size: Any = 40,
+    deleted_sessions: DeletedSessions | None = None,
 ) -> Callable[..., dict[str, Any] | None] | None:
     """Build a genuine Hermes ``pre_llm_call`` callback, or disable it.
 
@@ -2763,23 +2765,44 @@ def build_pre_llm_call_hook(
     configured = bool(recommender.configured_candidates)
     configured_names = _candidate_names(recommender.configured_candidates)
     consumed_turns: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
-    # Per-turn skill_view observation, keyed like consumed_turns. The lock also
-    # serializes history rewrites so a later view is never overwritten.
+    consumed_lock = threading.Lock()
+    # Per-turn skill_view observation, keyed like consumed_turns.
     observed_turns: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
     observed_lock = threading.Lock()
+    # Serialize history updates separately so deletion never waits on the filesystem.
+    observation_write_lock = threading.Lock()
     observed_limit = 256
     # session_id -> {skill name: sha256 of the pre-loaded body}, both bounded.
     preloaded: OrderedDict[str, OrderedDict[str, str]] = OrderedDict()
     preload_lock = threading.Lock()
+    retired_sessions = deleted_sessions or DeletedSessions()
     # Some hosts first report readiness at skill_view. Never probe the whole
     # registry for it or treat a generic loader error as missing setup.
     setup_blocks: OrderedDict[tuple[Path | None, str, str], float] = OrderedDict()
+
+    def is_retired(session: str | None) -> bool:
+        return isinstance(session, str) and session in retired_sessions
+
+    def publish(session_id: Any, turn_key: tuple[str, str] | None, response: dict[str, Any]) -> dict[str, Any] | None:
+        """Keep completed receipt accounting, but never deliver a result after retirement."""
+        if turn_key is None:
+            return None if is_retired(session_id) else response
+        with consumed_lock:
+            if is_retired(turn_key[0]):
+                return None
+            consumed_turns[turn_key] = dict(response)
+            consumed_turns.move_to_end(turn_key)
+            while len(consumed_turns) > DEFAULT_CACHE_SIZE:
+                consumed_turns.popitem(last=False)
+            return response
 
     def remember_setup(session: str | None, name: str) -> None:
         if session is None:
             return
         key = (_active_hermes_home(), session, name)
         with preload_lock:
+            if session in retired_sessions:
+                return
             setup_blocks[key] = time.monotonic() + _DISCOVERY_CACHE_MAX_AGE_SECONDS
             setup_blocks.move_to_end(key)
             while len(setup_blocks) > _PRELOAD_SESSION_LIMIT * _PRELOAD_SKILLS_PER_SESSION:
@@ -2819,6 +2842,8 @@ def build_pre_llm_call_hook(
         platform: Any = None,
         **_: Any,
     ) -> dict[str, Any] | None:
+        if is_retired(session_id):
+            return None
         turn_catalog: dict[str, frozenset[str]] = {"names": frozenset()}
 
         def record_history(receipt: dict[str, Any]) -> None:
@@ -2829,16 +2854,17 @@ def build_pre_llm_call_hook(
             so unobserved is never reported as zero.
             """
             if observable:
-                observed = _with_view_observation(receipt, [])
                 with observed_lock:
-                    observed_turns[turn_key] = {
-                        "receipt": dict(receipt),
-                        "catalog": turn_catalog["names"],
-                        "views": [],
-                    }
-                    while len(observed_turns) > observed_limit:
-                        observed_turns.popitem(last=False)
-                receipt = observed
+                    if not is_retired(turn_key[0]):
+                        observed = _with_view_observation(receipt, [])
+                        observed_turns[turn_key] = {
+                            "receipt": dict(receipt),
+                            "catalog": turn_catalog["names"],
+                            "views": [],
+                        }
+                        while len(observed_turns) > observed_limit:
+                            observed_turns.popitem(last=False)
+                        receipt = observed
             receipt_history.record_turn_receipt(
                 receipt, session_id=session_id, turn_id=turn_id, platform=platform
             )
@@ -2860,8 +2886,13 @@ def build_pre_llm_call_hook(
             else session_id if isinstance(session_id, str) and session_id
             else None
         )
-        if turn_key is not None and turn_key in consumed_turns:
-            return dict(consumed_turns[turn_key])
+        if turn_key is not None:
+            with consumed_lock:
+                if is_retired(turn_key[0]):
+                    return None
+                cached_response = consumed_turns.get(turn_key)
+                if cached_response is not None:
+                    return dict(cached_response)
         # Non-interactive turns (API server, cron, batch, webhook, Kanban
         # worker) skip routing before discovery, scanning, or any request.
         gate = two_stage if two_stage is not None else TwoStageConfig()
@@ -2912,11 +2943,7 @@ def build_pre_llm_call_hook(
             setattr(on_pre_llm_call, "last_metadata", dict(metadata))
             setattr(on_pre_llm_call, "last_routing_metadata", dict(metadata))
             response = {"metadata": metadata}
-            if turn_key is not None:
-                consumed_turns[turn_key] = dict(response)
-                while len(consumed_turns) > DEFAULT_CACHE_SIZE:
-                    consumed_turns.popitem(last=False)
-            return response
+            return publish(session_id, turn_key, response)
         # Hermes' conversation_history does not include the cached system prompt
         # that advertises skills. Discover the active profile registry directly.
         # Light-turn bypass runs inside recommend() *after* routing_mode==off and
@@ -2971,14 +2998,15 @@ def build_pre_llm_call_hook(
                     logger.debug("skill_view record failed for %s", name, exc_info=True)
             if session_key is not None:
                 with preload_lock:
-                    skills = preloaded.setdefault(session_key, OrderedDict())
-                    preloaded.move_to_end(session_key)
-                    skills[name] = digest
-                    skills.move_to_end(name)
-                    while len(skills) > _PRELOAD_SKILLS_PER_SESSION:
-                        skills.popitem(last=False)
-                    while len(preloaded) > _PRELOAD_SESSION_LIMIT:
-                        preloaded.popitem(last=False)
+                    if session_key not in retired_sessions:
+                        skills = preloaded.setdefault(session_key, OrderedDict())
+                        preloaded.move_to_end(session_key)
+                        skills[name] = digest
+                        skills.move_to_end(name)
+                        while len(skills) > _PRELOAD_SKILLS_PER_SESSION:
+                            skills.popitem(last=False)
+                        while len(preloaded) > _PRELOAD_SESSION_LIMIT:
+                            preloaded.popitem(last=False)
             return "loaded", framed
 
         if (
@@ -3038,11 +3066,7 @@ def build_pre_llm_call_hook(
                     )
                     setattr(on_pre_llm_call, name, snapshot)
                 response = {"metadata": metadata}
-                if turn_key is not None:
-                    consumed_turns[turn_key] = dict(response)
-                    while len(consumed_turns) > DEFAULT_CACHE_SIZE:
-                        consumed_turns.popitem(last=False)
-                return response
+                return publish(session_id, turn_key, response)
         catalog_candidates = (
             ()
             if configured or recommender.routing_mode == "off"
@@ -3116,11 +3140,7 @@ def build_pre_llm_call_hook(
             setattr(on_pre_llm_call, "last_metadata", dict(metadata))
             setattr(on_pre_llm_call, "last_routing_metadata", dict(metadata))
             response = {"metadata": metadata}
-            if turn_key is not None:
-                consumed_turns[turn_key] = dict(response)
-                while len(consumed_turns) > DEFAULT_CACHE_SIZE:
-                    consumed_turns.popitem(last=False)
-            return response
+            return publish(session_id, turn_key, response)
 
         # Keep explicit instructions visible above, even for skills that need
         # setup. Remove them before staging and ranking, including cached picks.
@@ -3178,11 +3198,7 @@ def build_pre_llm_call_hook(
             setattr(on_pre_llm_call, "last_metadata", dict(metadata))
             setattr(on_pre_llm_call, "last_routing_metadata", dict(metadata))
             response = {"metadata": metadata}
-            if turn_key is not None:
-                consumed_turns[turn_key] = dict(response)
-                while len(consumed_turns) > DEFAULT_CACHE_SIZE:
-                    consumed_turns.popitem(last=False)
-            return response
+            return publish(session_id, turn_key, response)
 
         # Exclude skills whose SKILL.md is already live in conversation_history
         # during hosted load-mode routing so loaded skills cannot steal softmax
@@ -3515,11 +3531,7 @@ def build_pre_llm_call_hook(
             snapshot = dict(getattr(on_pre_llm_call, name, None) or {})
             _mark_persist_failure(snapshot, bool(metadata.get(RECEIPT_PERSIST_FAILED_KEY)))
             setattr(on_pre_llm_call, name, snapshot)
-        if turn_key is not None:
-            consumed_turns[turn_key] = dict(response)
-            while len(consumed_turns) > DEFAULT_CACHE_SIZE:
-                consumed_turns.popitem(last=False)
-        return response
+        return publish(session_id, turn_key, response)
 
     def on_post_tool_call(
         *,
@@ -3535,9 +3547,12 @@ def build_pre_llm_call_hook(
             return None
         if not (isinstance(session_id, str) and session_id and isinstance(turn_id, str) and turn_id):
             return None
+        if is_retired(session_id):
+            return None
         try:
-            with observed_lock:
-                state = observed_turns.get((session_id, turn_id))
+            with observation_write_lock:
+                with observed_lock:
+                    state = None if is_retired(session_id) else observed_turns.get((session_id, turn_id))
                 if state is None:
                     return None
                 payload = result
@@ -3566,11 +3581,27 @@ def build_pre_llm_call_hook(
                     _with_view_observation(state["receipt"], views + [name]),
                     session_id=session_id,
                     turn_id=turn_id,
-                ):
+                ) and not is_retired(session_id):
                     views.append(name)
         except Exception:  # observation must never break a tool call
             logger.debug("skill_view observation was not recorded", exc_info=True)
         return None
 
+    def dispose_sessions(session_ids: frozenset[str]) -> None:
+        """Drop per-session routing caches for deleted sessions without altering receipts."""
+        with preload_lock:
+            retired_sessions.update(session_ids)
+            for sid in session_ids:
+                preloaded.pop(sid, None)
+            for key in [k for k in setup_blocks if k[1] in session_ids]:
+                setup_blocks.pop(key, None)
+        with observed_lock:
+            for key in [k for k in observed_turns if k[0] in session_ids]:
+                observed_turns.pop(key, None)
+        with consumed_lock:
+            for key in [k for k in consumed_turns if k[0] in session_ids]:
+                consumed_turns.pop(key, None)
+
     setattr(on_pre_llm_call, "post_tool_call", on_post_tool_call)
+    setattr(on_pre_llm_call, "dispose_sessions", dispose_sessions)
     return on_pre_llm_call

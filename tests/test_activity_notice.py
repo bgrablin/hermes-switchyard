@@ -496,7 +496,7 @@ class ActivityNoticeTests(HermesHomeTestCase):
         for callback in ctx.unload_callbacks:
             self.addCleanup(callback)
 
-        self.assertEqual(ctx.hooks, ["pre_llm_call", "post_tool_call"])
+        self.assertEqual(ctx.hooks, ["pre_llm_call", "post_tool_call", "on_session_delete"])
         self.assertEqual(ctx.middleware, [])
 
         scope = dict(session_id="local-no-card", platform="tui", turn_id="turn-1")

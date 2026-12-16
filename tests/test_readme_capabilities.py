@@ -34,6 +34,8 @@ _NUMBER_WORDS = {
     8: "eight",
     9: "nine",
     10: "ten",
+    11: "eleven",
+    12: "twelve",
 }
 
 
@@ -257,6 +259,7 @@ class ReadmeCapabilityInventoryTests(unittest.TestCase):
     def test_opting_out_of_default_on_features_adds_no_listeners(self):
         context = _RecordingContext(config={
             "predictive_field_projection": False,
+            "activity_notice_enabled": False,
             "automatic_skill_recommendation": False,
             "predictive_skill_staging": False,
             "cache_locked_compaction": False,
