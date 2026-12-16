@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.1
+
 ### Added
 
 - **Opt-in extended `web_extract_v1` documentation chrome trimming (`predictive_field_projection_doc_chrome`, default `false`) (Refs #301).** Extends `web_extract_v1` `page_chrome` stripping during `predictive_field_projection` to trim unambiguous duplicated docs navigation-link clusters, unbroken leading nav-link sidebars up to 400 lines (failing closed intact on over-limit leading link blocks and post-prose reference lists), duplicated header or linked breadcrumbs, inline or `#anchor`-only `On this page` TOC chrome, code-fence-adjacent `Copy` widgets, and standalone `#anchor` stubs while preserving fenced code, line endings, Hermes truncation notices, and tested prose/list/warning patterns. Reuses existing schemas, thresholds, `0 B` tool-result egress, and private `0600` local archives; verified on offline synthetic fixtures only (no live A/B benchmark; broader #301 scope remains open).

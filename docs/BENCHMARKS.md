@@ -1,5 +1,7 @@
 # Hermes Switchyard benchmark results
 
+The last live scorecard was collected for **v0.7.0**. It was not re-collected for **v0.7.1**. The recorded Switchyard commits were `b97c4617d4114a8e3aff5f22e265273dc672e28d` (Phase 3 and the text tools), `3605e3967034b6e12ee7d2e4ec05f26f32ce7b1d` (initial Phase 4 runs), and `fcb514520ebd3df9bf8183cb951db23c03b96cc9` (follow-up measurements). The Phase 4 and 5 tables also identify runs by source hash. The historical browser result dates to v0.5.0 at `a8dae196b0b9892eeb627829d97363ec3d4bb9c9`.
+
 ## Proven vs. Stock Hermes v1.0.0? (live whole-turn A/B)
 
 On December 8, 2026, Switchyard commit `b97c4617d4114a8e3aff5f22e265273dc672e28d` ran **177 live whole-turn Hermes Agent v1.0.0 turns across 165 hermetic sessions** (161 single-turn skill sessions and four 4-turn effort sessions; **336 main-model API calls**, **0 errors**, **100% complete token/cache usage**) through `evaluation/benchmark/native_ab.py --live` in temporary homes (`HERMES_DISABLE_LAZY_INSTALLS=1`, provider `nous` / model `openai/gpt-6.2-sol`, `reasoning_effort: high`, Jev via OpenRouter `typesafe/jev-1.13`).

@@ -1,7 +1,7 @@
 ---
 name: hermes-switchyard-operations
 description: Use when explicitly operating Switchyard or Jev tools.
-version: 0.7.0
+version: 0.7.1
 author: bgrablin
 license: MIT
 platforms: [linux, macos, windows]

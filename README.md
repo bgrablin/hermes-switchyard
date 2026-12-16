@@ -1,6 +1,6 @@
 # Hermes Switchyard
 
-Version: 0.7.0
+Version: 0.7.1
 
 **Hermes Switchyard trims bulky tool results and skips extra skill lookups for [Hermes Agent](https://github.com/NousResearch/hermes-agent) using a fast helper model ([Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev)).**
 
@@ -403,7 +403,13 @@ More diagnostics (including `--browser` startup probes and Windows PowerShell qu
 
 ## What's in this release & measured benchmarks
 
-**v0.7.0:** Aligns Switchyard with Hermes Agent **v1.0.0** (zero private core imports in the release archive), introduces off-critical-path predictive field projection (including `web_extract` page-chrome stripping), post-turn predictive skill staging (with a 40-skill small-catalog floor, IDF rare-token local prefiltering, already-loaded session skill context, and `expose_operations_skill: false`), the `switchyard-cache-locked` `ContextEngine` (with one-step `compaction` CLI/setup activation and persisted `compaction-history.jsonl`), opt-in single-pass skill routing, opt-in local activity notices (`ctx.post_message`), opt-in speculative verification, opt-in cohort subagent routing, shared Jev TLS connection pooling, multiplexed `ContextVar` background scoping, `tool-history.jsonl` tracking for explicit `jev_*` tools, zero-refetch skill pre-loading, Windows CRLF/DACL hardening, and promotes features individually proven net-positive on live Hermes v1.0.0 feature-specific A/B suites to **on by default** with zero default middleware (each promoted feature was benchmarked in its own isolated arm rather than as a combined all-defaults run; [CHANGELOG.md](CHANGELOG.md)).
+**v0.7.1** shows a local notice when Switchyard does work. Use `/switchyard wow` to see which skills loaded and how much context was trimmed. Set `activity_notice_enabled: false` for a quieter session.
+
+Two opt-in features help you decide when to switch models. With matching usage and pricing data, `cache_cost_protection` estimates the cost of losing a warm cache. With an approved registry and `approved_model_desktop_apply`, you can accept a recommendation in Desktop for the current session. Your default model stays the same. [All changes](CHANGELOG.md#071)
+
+### How to read the benchmarks
+
+The last live scorecard was collected for **v0.7.0**. It was not re-collected for **v0.7.1**. The recorded Switchyard commits were `b97c4617d4114a8e3aff5f22e265273dc672e28d` (Phase 3 and the text tools), `3605e3967034b6e12ee7d2e4ec05f26f32ce7b1d` (initial Phase 4 runs), and `fcb514520ebd3df9bf8183cb951db23c03b96cc9` (follow-up measurements). The Phase 4 and 5 tables also identify runs by source hash. The historical browser result dates to v0.5.0 at `a8dae196b0b9892eeb627829d97363ec3d4bb9c9`. [Measurement details](docs/BENCHMARKS.md)
 
 **Excluded after failing evaluation:** Research Navigator (F1, [PR #132](https://github.com/bgrablin/hermes-switchyard/pull/132)) and DOM Progress & Recovery (F2, [PR #135](https://github.com/bgrablin/hermes-switchyard/pull/135)), as well as combined initial turn triage (PR #188), remain **Not included** after failing their frozen end-to-end admission gates. Do not install those closed PRs or copy their settings (see [Issue #139](https://github.com/bgrablin/hermes-switchyard/issues/139)).
 
