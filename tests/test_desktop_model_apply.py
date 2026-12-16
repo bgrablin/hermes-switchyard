@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -86,6 +87,7 @@ class _FakeDesktopContext:
         self.emitted: list[tuple[str, str, dict]] = []
         self.rpcs: dict[str, object] = {}
         self.tools: dict[str, object] = {}
+        self.schemas: dict[str, dict] = {}
         self.hooks: list[str] = []
         self.middleware: list[str] = []
         self.unload_callbacks: list[object] = []
@@ -128,8 +130,9 @@ class _FakeDesktopContext:
     def register_middleware(self, name, _callback, **_kwargs):
         self.middleware.append(name)
 
-    def register_tool(self, *, name, handler, **_kwargs):
+    def register_tool(self, *, name, handler, schema, **_kwargs):
         self.tools[name] = handler
+        self.schemas[name] = schema
 
     def register_context_engine(self, _engine):
         return None
@@ -169,6 +172,33 @@ class DesktopModelApplyBackendTests(unittest.TestCase):
             "registry_version": "2026-12",
             "abstention_reason": None,
         }
+
+    def test_approved_tool_exposes_and_uses_the_routing_deadline(self):
+        ctx = _FakeDesktopContext(self.base_config)
+        budgets = []
+
+        class Client(_FakeJevClient):
+            def request_budget(self, max_requests, *, deadline_seconds):
+                budgets.append(deadline_seconds)
+                return nullcontext()
+
+        with patch("hermes_switchyard._secret", return_value="test-key"), patch(
+            "hermes_switchyard.DecisionClient", return_value=Client()
+        ):
+            hermes_switchyard.register(ctx)
+            name = "jev_model_route_approved"
+            schema = ctx.schemas[name]["parameters"]
+            with self.subTest("schema"):
+                self.assertEqual(
+                    schema["properties"].get("deadline_seconds"),
+                    ctx.schemas["jev_model_route"]["parameters"]["properties"]["deadline_seconds"],
+                )
+                self.assertNotIn("deadline_seconds", schema["required"])
+            for extra in ({}, {"deadline_seconds": 0.25}, {"deadline_seconds": 600}):
+                result = json.loads(ctx.tools[name]({"task": "Summarize a public change", **extra}))
+                self.assertEqual(result["status"], "selected")
+                self.assertFalse(result["applied"])
+        self.assertEqual(budgets, [60.0, 0.25, 600])
 
     def test_default_off_registers_no_rpcs_and_emits_nothing(self):
         ctx = _FakeDesktopContext({**self.base_config, "approved_model_desktop_apply": False})

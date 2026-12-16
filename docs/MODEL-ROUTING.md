@@ -11,6 +11,8 @@ There are two tools:
 
 The registry is empty by default, so `jev_model_route_approved` recommends nothing until you configure it.
 
+Both routing tools accept an optional `deadline_seconds` for all Jev batches in a recommendation. The default is 60 seconds. Use a positive number up to 600. If the approved route times out, it returns `provider_unavailable` and leaves the active model unchanged.
+
 `jev_model_route_approved` evaluates only the active profile's locally configured, explicitly approved model registry. It is an advisory routing point: the result never changes the active Hermes model, provider, account, configuration, or fallback chain.
 
 ## Why this exists

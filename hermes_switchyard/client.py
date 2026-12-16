@@ -88,6 +88,7 @@ MAX_DECISION_REQUESTS = 64
 MAX_TOTAL_QUESTIONS = MAX_QUESTIONS_PER_REQUEST * MAX_DECISION_REQUESTS
 MAX_OPERATION_REQUESTS = 256
 DEFAULT_OPERATION_DEADLINE_SECONDS = 60.0
+MAX_OPERATION_DEADLINE_SECONDS = 600
 # Automatic pre_llm_call advice must finish before a typical Hermes plugin
 # callback budget (~30s). Keep this comfortably below that host timeout and
 # separate from explicit decision / computer-use deadlines (60s).

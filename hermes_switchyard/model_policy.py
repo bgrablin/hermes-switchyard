@@ -5,7 +5,7 @@ import math
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from .client import PartialAccountingError
+from .client import DEFAULT_OPERATION_DEADLINE_SECONDS, MAX_OPERATION_DEADLINE_SECONDS, PartialAccountingError
 from .routing import DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD, route_model
 
 _ALLOWED_KEYS = frozenset({
@@ -118,6 +118,7 @@ def recommend_approved_model(
     client: Any = None,
     client_factory: Callable[[], Any] | None = None,
     public_or_sanitized_data_ack: bool = False,
+    deadline_seconds: float = DEFAULT_OPERATION_DEADLINE_SECONDS,
     capability_fit_threshold: float = DEFAULT_MODEL_CAPABILITY_FIT_THRESHOLD,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -127,6 +128,8 @@ def recommend_approved_model(
     this function build one only after the registry checks pass and close it after
     the route call. A factory error propagates unchanged to the caller.
     """
+    if type(deadline_seconds) not in (int, float) or not 0 < deadline_seconds <= MAX_OPERATION_DEADLINE_SECONDS:
+        raise ValueError("deadline_seconds is outside the allowed range")
     version = registry_version if type(registry_version) is str else ""
     if not version.strip():
         return _base("invalid_registry", version, "registry_version_missing")
@@ -149,6 +152,7 @@ def recommend_approved_model(
             candidates=candidates,
             requirements=requirements,
             client=client,
+            deadline_seconds=deadline_seconds,
             capability_fit_threshold=capability_fit_threshold,
             public_or_sanitized_data_ack=public_or_sanitized_data_ack,
         )
@@ -163,7 +167,7 @@ def recommend_approved_model(
             result["partial_accounting"] = partial
             result["total_usage_incomplete"] = True
         return result
-    except RuntimeError:
+    except (RuntimeError, TimeoutError):
         return _base("provider_unavailable", version, "jev_provider_unavailable")
     except (TypeError, ValueError):
         # A syntactically valid but malformed Jev response is a provider-response
