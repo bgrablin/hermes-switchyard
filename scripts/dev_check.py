@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,18 @@ _TEST_SUMMARY_RE = re.compile(
     r"not run under a skipped setUpClass/setUpModule (\d+)[ \t\r]*$",
     re.M,
 )
+_LOOPBACK_SCENARIOS = frozenset({
+    "two_turn_notice_isolation",
+    "abstention_and_no_skill_gate",
+    "jev_fault_injection_fail_closed",
+    "adaptive_effort_wire_off_and_on",
+})
+_LOOPBACK_FAILURE_CODES = frozenset({
+    "runtime_unavailable", "baseline_dirty", "assertion_failed", "child_failed",
+    "timeout", "isolation_leak", "unexpected_error",
+})
+_SOURCE_DIRS = frozenset({"desktop", "docs", "evaluation", "hermes_switchyard", "scripts", "tests"})
+_SOURCE_SUFFIXES = frozenset({".cjs", ".js", ".md", ".mjs", ".ps1", ".py", ".sh"})
 
 FAILURE_REASONS = frozenset(
     {
@@ -51,13 +64,20 @@ FAILURE_REASONS = frozenset(
         "hermes_sha_mismatch",
         "missing_fixture_skill",
         "preflight_failed",
+        "source_snapshot_failed",
         "step_failed",
         "step_timed_out",
         "validate_output_invalid",
+        "doctor_check_failed",
+        "doctor_output_invalid",
+        "loopback_check_failed",
+        "loopback_output_invalid",
+        "loopback_scenarios_invalid",
+        "loopback_teardown_invalid",
         "test_summary_missing",
         "test_summary_invalid",
         "eval_output_invalid",
-    }
+    } | {f"loopback_{code}" for code in _LOOPBACK_FAILURE_CODES}
 )
 
 _PREFLIGHT_SCRIPT = r"""
@@ -526,10 +546,148 @@ def _seed_fixture_skill(repo_root: Path, hermes_home: Path) -> None:
     shutil.copyfile(source, target)
 
 
+def _working_source_root(
+    repo_root: Path, scratch: Path, env: Mapping[str, str], runner: CommandRunner
+) -> Path:
+    """Give dirty runs a clean private Git tree with the current source bytes."""
+    git_env = {**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    snapshot = scratch / "source"
+
+    def git(cwd: Path, *args: str) -> str:
+        result = runner(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args], git_env, cwd, 30.0)
+        if result.returncode != 0:
+            raise OSError("snapshot Git command failed")
+        return result.stdout
+
+    try:
+        if not git(repo_root, "status", "--porcelain=v1", "--untracked-files=all", "-z"):
+            return repo_root
+        repo_root = repo_root.resolve()
+        tracked = set(git(repo_root, "ls-files", "--cached", "-z").split("\0")) - {""}
+        untracked = git(repo_root, "ls-files", "--others", "--exclude-standard", "-z").split("\0")
+        sources = {Path(name) for name in tracked}
+        for name in filter(None, untracked):
+            path = Path(name)
+            if (path.parts[0] in _SOURCE_DIRS and path.suffix in _SOURCE_SUFFIXES) or (
+                path.parts[:2] == (".github", "workflows") and path.suffix in {".yaml", ".yml"}
+            ):
+                sources.add(path)
+
+        snapshot.mkdir()
+        for path in sorted(sources):
+            if path.anchor or ".." in path.parts:
+                raise OSError("invalid snapshot source path")
+            source = repo_root / path
+            try:
+                entry = source.lstat()
+            except FileNotFoundError:
+                continue
+            if (
+                not stat.S_ISREG(entry.st_mode) or source.parent.resolve() != source.parent
+                or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or entry.st_nlink != 1
+            ):
+                if path.as_posix() in tracked:
+                    raise OSError("unsafe tracked snapshot source")
+                continue
+            target = snapshot / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(source, flags), "rb") as original, target.open("xb") as copy:
+                opened = os.fstat(original.fileno())
+                if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(entry, opened):
+                    raise OSError("snapshot source changed before copy")
+                shutil.copyfileobj(original, copy)
+            target.chmod(0o600 | (entry.st_mode & stat.S_IXUSR))
+
+        git(snapshot, "init", "--quiet", "--template=")
+        # Keep working bytes, including CRLF edits, identical to the private Git blobs.
+        info = snapshot / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_text("* -text\n", encoding="utf-8")
+        git(snapshot, "add", "--force", "--all")
+        git(snapshot, "-c", "user.name=Switchyard developer check", "-c", "user.email=dev-check@example.invalid",
+            "commit", "--quiet", "--no-gpg-sign", "-m", "Working source snapshot")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise DevCheckError("source_snapshot_failed", step="source_snapshot", exit_code=1) from exc
+    return snapshot
+
+
+def _matches_report(report: Any, fields: Mapping[str, Any]) -> bool:
+    """Match required values without treating booleans as integer counts."""
+    return isinstance(report, dict) and all(
+        type(report.get(key)) is type(value) and report[key] == value for key, value in fields.items()
+    )
+
+
+def _doctor_failure(proc: subprocess.CompletedProcess[str], pinned_sha: str) -> str | None:
+    if proc.returncode != 0:
+        return "doctor_check_failed"
+    try:
+        report = json.loads(proc.stdout)
+    except (ValueError, RecursionError):
+        return "doctor_output_invalid"
+    if not _matches_report(report, {
+        "schema_version": 1,
+        "ok": True,
+        "doctor_ok": True,
+        "plugin": "hermes-switchyard",
+        "manifest_identity_ok": True,
+        "pinned_hermes_sha": pinned_sha,
+        "hermes_source_sha_matches_pin": True,
+        "module_origin_verified": True,
+        "error_count": 0,
+        "unexpected_warning_count": 0,
+        "failure_codes": [],
+    }):
+        return "doctor_output_invalid"
+    return None
+
+
+def _loopback_failure(proc: subprocess.CompletedProcess[str], report_path: Path) -> str | None:
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        report = None
+    if proc.returncode != 0:
+        if _matches_report(report, {"suite": "tier1_loopback_e2e", "ok": False, "status": "failed"}):
+            code = report.get("error_code")
+            if isinstance(code, str) and code in _LOOPBACK_FAILURE_CODES:
+                return f"loopback_{code}"
+        return "loopback_check_failed"
+    if not _matches_report(report, {
+        "suite": "tier1_loopback_e2e", "ok": True, "status": "passed", "error_code": "passed",
+        "runs": 1, "passed": 1, "skips": 0, "retries": 0, "external_provider_calls": 0,
+        "synthetic_canary_matches": 0, "receipt_markers_in_model_history": 0,
+    }):
+        return "loopback_output_invalid"
+    scenarios = report.get("scenarios")
+    if not isinstance(scenarios, dict) or scenarios.keys() != _LOOPBACK_SCENARIOS:
+        return "loopback_scenarios_invalid"
+    for scenario in scenarios.values():
+        if not _matches_report(scenario, {"ok": True}):
+            return "loopback_scenarios_invalid"
+        requests = scenario.get("http_requests")
+        if type(requests) is not int or requests < 1:
+            return "loopback_scenarios_invalid"
+    teardown = {
+        "linux_process_cleanup_checked": True, "worktree_clean": True,
+        "leaked_processes": 0, "marker_leak_matches": 0,
+    }
+    if not all(_matches_report(item.get("teardown"), teardown) for item in (report, *scenarios.values())):
+        return "loopback_teardown_invalid"
+    return None
+
+
 def _validate_step_result(
-    name: str, proc: subprocess.CompletedProcess[str], eval_report: Path
+    name: str, proc: subprocess.CompletedProcess[str], eval_report: Path,
+    loopback_report: Path, pinned_sha: str,
 ) -> tuple[str | None, dict[str, int] | None]:
     """Check exit code and structured output invariants for one completed step."""
+    if name == "doctor":
+        return _doctor_failure(proc, pinned_sha), None
+    if name == "loopback_e2e":
+        return _loopback_failure(proc, loopback_report), None
     parsed_tests = _parse_test_summary(proc.stdout) if name == "unit_tests" else None
     if proc.returncode != 0:
         return "step_failed", parsed_tests
@@ -606,8 +764,9 @@ def run_dev_checks(
             failure_reason=reason,
         )
 
-    scratch = Path(tempfile.mkdtemp(prefix="switchyard-dev-check-"))
-    try:
+    # TemporaryDirectory retries removal of read-only Git objects on Windows.
+    with tempfile.TemporaryDirectory(prefix="switchyard-dev-check-") as directory:
+        scratch = Path(directory)
         preflight_started = time.monotonic()
         try:
             pinned_sha, pinned_python, ruff_version = read_repo_pins(repo_root)
@@ -646,11 +805,18 @@ def run_dev_checks(
             }
         )
 
+        snapshot_started = time.monotonic()
+        try:
+            repo_root = _working_source_root(repo_root, scratch, isolated_env, runner)
+        except DevCheckError as exc:
+            return fail_step(exc.step, exc.exit_code, snapshot_started, exc.reason)
+
         unit_cmd = [str(python_exe), "-B", "scripts/run_tests_parallel.py"]
         if workers is not None:
             unit_cmd.extend(["--workers", str(workers)])
 
         eval_report = scratch / "synthetic-results.json"
+        loopback_report = scratch / "loopback-report.json"
         plan: list[tuple[str, list[str], float]] = [
             (
                 "compileall",
@@ -660,7 +826,15 @@ def run_dev_checks(
             ("portability", [str(python_exe), "-B", "scripts/check_portability.py"], 120.0),
             ("ruff", [*ruff_cmd, "check", "--no-cache", "."], 120.0),
             ("validate", [str(hermes_cli), "plugins", "validate", "--json", str(repo_root)], 120.0),
-            ("doctor", [str(hermes_cli), "plugins", "doctor", "--ci", str(repo_root)], 120.0),
+            (
+                "doctor",
+                [
+                    str(python_exe), "-B", "scripts/ci/check_plugin_doctor.py",
+                    "--plugin-root", str(repo_root), "--upstream-root", str(resolved_upstream),
+                    "--upstream-sha", pinned_sha, "--no-raw-output",
+                ],
+                120.0,
+            ),
             (
                 "native_hermes",
                 [
@@ -691,20 +865,26 @@ def run_dev_checks(
                 ],
                 120.0,
             ),
+        ]
+        if sys.platform == "linux":
+            # Five sequential children own their timeouts and teardown. The outer cap
+            # leaves room for setup, reaping, and the final receipt.
+            plan.append((
+                "loopback_e2e",
+                [
+                    str(python_exe), "-B", "tests/e2e/loopback_scenarios.py",
+                    "--python", str(python_exe), "--timeout", "90", "--report", str(loopback_report),
+                ],
+                600.0,
+            ))
+        plan.extend([
             ("unit_tests", unit_cmd, 900.0),
             (
                 "eval_validate",
-                [
-                    str(python_exe),
-                    "-B",
-                    "evaluation/evaluate.py",
-                    "--validate",
-                    "--output",
-                    str(eval_report),
-                ],
+                [str(python_exe), "-B", "evaluation/evaluate.py", "--validate", "--output", str(eval_report)],
                 120.0,
             ),
-        ]
+        ])
 
         hermes_home = Path(isolated_env["HERMES_HOME"])
         for name, cmd, timeout in plan:
@@ -722,7 +902,7 @@ def run_dev_checks(
             except OSError:
                 return fail_step(name, 1, step_started, "step_failed")
 
-            step_reason, parsed_tests = _validate_step_result(name, proc, eval_report)
+            step_reason, parsed_tests = _validate_step_result(name, proc, eval_report, loopback_report, pinned_sha)
             if parsed_tests is not None:
                 tests_summary = parsed_tests
             if step_reason is not None:
@@ -747,8 +927,6 @@ def run_dev_checks(
             steps=steps,
             tests=tests_summary,
         )
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _build_summary(

@@ -71,6 +71,16 @@ def _base_env(**extra: str) -> dict[str, str]:
     return env
 
 
+def _fixture_git(root: Path, *args: str) -> bytes:
+    home = root.parent / "git-fixture-home"
+    home.mkdir(exist_ok=True)
+    env = _base_env(
+        PATH=os.environ.get("PATH", ""), HOME=str(home), USERPROFILE=str(home),
+        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+    )
+    return subprocess.check_output(["git", *args], cwd=root, env=env, timeout=15)
+
+
 def _same_cmd_exe(actual: str, expected: Path) -> bool:
     """Compare executable paths case-insensitively on Windows and exact on POSIX."""
     return os.path.normcase(actual) == os.path.normcase(str(expected))
@@ -81,6 +91,45 @@ def _completed(cmd: list[str], returncode: int = 0, stdout: str = "", stderr: st
     return subprocess.CompletedProcess(args=cmd, returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+def _doctor_stdout(sha: str, **changes: object) -> str:
+    return json.dumps({
+        "schema_version": 1,
+        "ok": True,
+        "doctor_ok": True,
+        "plugin": "hermes-switchyard",
+        "manifest_identity_ok": True,
+        "pinned_hermes_sha": sha,
+        "hermes_source_sha_matches_pin": True,
+        "module_origin_verified": True,
+        "error_count": 0,
+        "unexpected_warning_count": 0,
+        "failure_codes": [],
+        **changes,
+    })
+
+
+def _loopback_report() -> dict:
+    teardown = {
+        "linux_process_cleanup_checked": True, "worktree_clean": True,
+        "leaked_processes": 0, "marker_leak_matches": 0,
+    }
+    return {
+        "ok": True, "suite": "tier1_loopback_e2e", "status": "passed", "error_code": "passed",
+        "runs": 1, "passed": 1, "skips": 0, "retries": 0, "external_provider_calls": 0,
+        "synthetic_canary_matches": 0, "receipt_markers_in_model_history": 0,
+        "scenarios": {name: {"ok": True, "http_requests": 2, "teardown": teardown.copy()} for name in (
+            "two_turn_notice_isolation", "abstention_and_no_skill_gate",
+            "jev_fault_injection_fail_closed", "adaptive_effort_wire_off_and_on",
+        )},
+        "teardown": teardown,
+    }
+
+
+def _write_loopback_report(cmd: list[str], report: dict) -> subprocess.CompletedProcess[str]:
+    Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps(report), encoding="utf-8")
+    return _completed(cmd)
+
+
 class DevCheckTests(unittest.TestCase):
     """Contract tests for offline runner isolation, failure modes, and output redaction."""
 
@@ -89,6 +138,46 @@ class DevCheckTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="switchyard-dev-check-test-")
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
+
+    def _run_fixture_checks(self, repo: Path, observe, *, real_git: bool = False):
+        python_exe, hermes_cli = _make_fake_venv(self.base)
+        uvx = _make_fake_tool(python_exe.parent, "uvx")
+        sha = "a" * 40
+
+        def runner(cmd, env, cwd, timeout):
+            result = observe(cmd, env, cwd)
+            if result is not None:
+                return result
+            if real_git and cmd[0] == "git":
+                return dev_check._default_run_command(cmd, env, cwd, timeout)
+            if _same_cmd_exe(cmd[0], uvx) and "--version" in cmd:
+                return _completed(cmd, stdout="ruff 0.11.13\n")
+            if cmd[1:3] == ["-B", "-c"]:
+                return _completed(cmd, stdout=json.dumps({"ok": True, "hermes_sha": sha, "upstream_root": str(self.base)}))
+            if _same_cmd_exe(cmd[0], hermes_cli) and cmd[1:3] == ["plugins", "validate"]:
+                return _completed(cmd, stdout='{"ok": true}')
+            if cmd[2:3] == ["scripts/ci/check_plugin_doctor.py"]:
+                return _completed(cmd, stdout=_doctor_stdout(sha))
+            if cmd[2:3] == ["scripts/run_tests_parallel.py"]:
+                return _completed(cmd, stdout=(
+                    "Collected 1 tests; ran 1, skipped 0, failures 0, errors 0, "
+                    "not run under a skipped setUpClass/setUpModule 0\n"
+                ))
+            if cmd[2:3] == ["tests/e2e/loopback_scenarios.py"]:
+                return _write_loopback_report(cmd, _loopback_report())
+            if cmd[2:3] == ["evaluation/evaluate.py"]:
+                Path(cmd[cmd.index("--output") + 1]).write_text(
+                    '{"status": "ok", "policy_pass": true}', encoding="utf-8"
+                )
+            return _completed(cmd)
+
+        tool_path = str(python_exe.parent)
+        if real_git:
+            tool_path = os.pathsep.join((tool_path, os.environ.get("PATH", "")))
+        with mock.patch.object(sys, "platform", "linux"):
+            return dev_check.run_dev_checks(
+                repo_root=repo, python_executable=python_exe, runner=runner, base_env=_base_env(PATH=tool_path)
+            )
 
     def test_rejects_non_venv_interpreter(self) -> None:
         """Reject a plain system Python interpreter with exit code 2."""
@@ -324,12 +413,11 @@ class DevCheckTests(unittest.TestCase):
 
         fake_upstream = scratch / "fake-upstream"
         fake_upstream.mkdir()
-        subprocess.run(["git", "-C", str(fake_upstream), "init", "--quiet"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(fake_upstream), "config", "user.name", "Fixture User"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(fake_upstream), "config", "user.email", "fixture@example.invalid"], check=True, capture_output=True)
+        _fixture_git(fake_upstream, "init", "--quiet", "--template=")
         (fake_upstream / "README.md").write_text("fixture\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(fake_upstream), "add", "README.md"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(fake_upstream), "commit", "--no-gpg-sign", "--quiet", "-m", "fixture"], check=True, capture_output=True)
+        _fixture_git(fake_upstream, "add", "README.md")
+        _fixture_git(fake_upstream, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "commit", "--no-gpg-sign", "--quiet", "-m", "fixture")
         proc_sha = subprocess.run(
             [
                 sys.executable,
@@ -393,6 +481,8 @@ class DevCheckTests(unittest.TestCase):
                 )
             if _same_cmd_exe(cmd[0], hermes_cli) and cmd[1:3] == ["plugins", "validate"]:
                 return _completed(cmd, stdout=json.dumps({"ok": True}))
+            if cmd[2:3] == ["scripts/ci/check_plugin_doctor.py"]:
+                return _completed(cmd, stdout=_doctor_stdout(pinned_sha))
             if len(cmd) >= 3 and cmd[2] == "scripts/run_tests_parallel.py":
                 self.assertEqual(cmd[3:], ["--workers", "2"])
                 self.assertEqual(env.get("SWITCHYARD_REQUIRE_HERMES"), "1")
@@ -410,6 +500,8 @@ class DevCheckTests(unittest.TestCase):
                 out_path = Path(cmd[cmd.index("--output") + 1])
                 out_path.write_text(json.dumps({"status": "ok", "policy_pass": True}), encoding="utf-8")
                 return _completed(cmd)
+            if cmd[2:3] == ["tests/e2e/loopback_scenarios.py"]:
+                return _write_loopback_report(cmd, _loopback_report())
             return _completed(cmd)
 
         code, summary = dev_check.run_dev_checks(
@@ -424,6 +516,12 @@ class DevCheckTests(unittest.TestCase):
         self.assertEqual(preflight_cmd[5], pinned_sha)
         self.assertEqual(preflight_cmd[6], str(Path(os.path.abspath("relative-upstream"))))
         self.assertEqual(code, 0)
+        self.assertIn(
+            [str(python_exe), "-B", "scripts/ci/check_plugin_doctor.py", "--plugin-root", str(repo),
+             "--upstream-root", str(upstream), "--upstream-sha", pinned_sha, "--no-raw-output"],
+            seen_steps,
+        )
+        self.assertFalse(any(cmd[1:3] == ["plugins", "doctor"] for cmd in seen_steps))
         self.assertTrue(fixture_seeded_before_units)
         self.assertTrue(summary["ok"])
         self.assertEqual(summary["hermes_sha"], pinned_sha)
@@ -440,9 +538,7 @@ class DevCheckTests(unittest.TestCase):
                 "doctor",
                 "native_hermes",
                 "native_tool_invocation",
-                "unit_tests",
-                "eval_validate",
-            ],
+            ] + (["loopback_e2e"] if sys.platform == "linux" else []) + ["unit_tests", "eval_validate"],
         )
         self.assertTrue(all(step["ok"] and step["exit_code"] == 0 and step["duration_ms"] >= 0 for step in summary["steps"]))
         self.assertEqual(
@@ -564,6 +660,10 @@ class DevCheckTests(unittest.TestCase):
                 return handled
             if _same_cmd_exe(cmd[0], hermes_cli) and cmd[1:3] == ["plugins", "validate"]:
                 return _completed(cmd, stdout=json.dumps({"ok": True}))
+            if cmd[2:3] == ["scripts/ci/check_plugin_doctor.py"]:
+                return _completed(cmd, stdout=_doctor_stdout(pinned_sha))
+            if cmd[2:3] == ["tests/e2e/loopback_scenarios.py"]:
+                return _write_loopback_report(cmd, _loopback_report())
             if len(cmd) >= 3 and cmd[2] == "scripts/run_tests_parallel.py":
                 return _completed(cmd, stdout="OK without collected counts\n")
             return _completed(cmd)
@@ -577,6 +677,131 @@ class DevCheckTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(summary["failed_step"], "unit_tests")
         self.assertEqual(summary["failure_reason"], "test_summary_missing")
+
+    def test_doctor_rejects_corrupt_or_unbound_success_reports(self) -> None:
+        repo = _make_fake_repo(self.base / "repo")
+        sha = "a" * 40
+        cases = (
+            (0, "", "doctor_output_invalid"),
+            (0, "private-doctor-detail", "doctor_output_invalid"),
+            (0, '{"ok": true}', "doctor_output_invalid"),
+            (0, _doctor_stdout(sha, pinned_hermes_sha="b" * 40), "doctor_output_invalid"),
+            (0, _doctor_stdout(sha, module_origin_verified=False), "doctor_output_invalid"),
+            (0, _doctor_stdout(sha, unexpected_warning_count=1), "doctor_output_invalid"),
+            (1, _doctor_stdout(sha, ok=False, failure_codes=["unexpected_warning"]), "doctor_check_failed"),
+        )
+
+        for doctor_code, doctor_stdout, expected_reason in cases:
+            def observe(cmd, _env, _cwd):
+                if cmd[2:3] == ["scripts/ci/check_plugin_doctor.py"]:
+                    return _completed(cmd, doctor_code, doctor_stdout, "private-doctor-detail")
+                return None
+
+            with self.subTest(code=doctor_code, reason=expected_reason):
+                code, summary = self._run_fixture_checks(repo, observe)
+                self.assertEqual(code, 1)
+                self.assertEqual(summary["failed_step"], "doctor")
+                self.assertEqual(summary["failure_reason"], expected_reason)
+                self.assertNotIn("private-doctor-detail", json.dumps(summary))
+
+    def test_linux_loopback_requires_one_complete_and_isolated_run(self) -> None:
+        repo = _make_fake_repo(self.base / "repo")
+        good = _loopback_report()
+        wrong = dict(good["scenarios"])
+        wrong["private-scenario-detail"] = wrong.pop("adaptive_effort_wire_off_and_on")
+        failing = dict(good["scenarios"], two_turn_notice_isolation={"ok": False})
+        leaking = dict(good["teardown"], leaked_processes=1)
+        cases = (
+            ("valid", json.dumps(good), 0, None),
+            ("missing", None, 0, "loopback_output_invalid"),
+            ("malformed", "private-scenario-detail", 0, "loopback_output_invalid"),
+            ("skipped", json.dumps(dict(good, skips=1)), 0, "loopback_output_invalid"),
+            ("empty", json.dumps(dict(good, scenarios={})), 0, "loopback_scenarios_invalid"),
+            ("wrong", json.dumps(dict(good, scenarios=wrong)), 0, "loopback_scenarios_invalid"),
+            ("failing", json.dumps(dict(good, scenarios=failing)), 0, "loopback_scenarios_invalid"),
+            ("leaking", json.dumps(dict(good, teardown=leaking)), 0, "loopback_teardown_invalid"),
+            ("child failure", json.dumps(dict(good, ok=False, status="failed", error_code="child_failed")),
+             1, "loopback_child_failed"),
+        )
+        for label, content, returncode, reason in cases:
+            def observe(cmd, env, _cwd):
+                if cmd[2:3] == ["tests/e2e/loopback_scenarios.py"]:
+                    self.assertEqual(cmd[cmd.index("--python") + 1], cmd[0])
+                    self.assertNotIn("OPENROUTER_API_KEY", env)
+                    if content is not None:
+                        Path(cmd[cmd.index("--report") + 1]).write_text(content, encoding="utf-8")
+                    return _completed(cmd, returncode, stderr="private-scenario-detail")
+                return None
+
+            with self.subTest(case=label):
+                code, summary = self._run_fixture_checks(repo, observe)
+                self.assertEqual(code, 0 if reason is None else 1)
+                self.assertEqual(summary.get("failure_reason"), reason)
+                self.assertIn("loopback_e2e", [step["name"] for step in summary["steps"]])
+                if reason is not None:
+                    self.assertEqual(summary["failed_step"], "loopback_e2e")
+                self.assertNotIn("private-scenario-detail", json.dumps(summary))
+
+    def test_dirty_checkout_checks_working_bytes_in_private_clean_git_snapshot(self) -> None:
+        repo = _make_fake_repo(self.base / "repo")
+        test_dir = repo / "tests"
+        test_dir.mkdir()
+        edited = test_dir / "test_edited.py"
+        deleted = test_dir / "test_deleted.py"
+        edited.write_bytes(b"# original\n")
+        deleted.write_bytes(b"# original\n")
+        (repo / ".gitignore").write_text("test_ignored.py\n", encoding="utf-8")
+
+        _fixture_git(repo, "init", "--quiet", "--template=")
+        _fixture_git(repo, "add", "--all")
+        _fixture_git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "commit", "--quiet", "--no-gpg-sign", "-m", "fixture")
+        edited.write_bytes(b"# staged\n")
+        _fixture_git(repo, "add", "tests/test_edited.py")
+        edited.write_bytes(b"# working\r\n")
+        deleted.unlink()
+        (test_dir / "test_new.py").write_bytes(b"# new test\n")
+        (test_dir / "test_ignored.py").write_bytes(b"# ignored content\n")
+        (repo / "credentials.json").write_bytes(b'"private-untracked-detail"\n')
+        outside = self.base / "outside.py"
+        outside.write_bytes(b"# private outside content\n")
+        try:
+            (test_dir / "test_link.py").symlink_to(outside)
+        except (NotImplementedError, OSError):
+            pass
+        original_status = _fixture_git(repo, "status", "--porcelain", "--untracked-files=all")
+        original_index = _fixture_git(repo, "show", ":tests/test_edited.py")
+        checked_roots: list[Path] = []
+
+        def observe(cmd, _env, cwd):
+            if cmd[2:3] in (["scripts/run_tests_parallel.py"], ["tests/e2e/loopback_scenarios.py"]):
+                checked_roots.append(cwd)
+                self.assertNotEqual(cwd, repo)
+                self.assertEqual(_fixture_git(cwd, "status", "--porcelain", "--untracked-files=all"), b"")
+                self.assertEqual(_fixture_git(cwd, "show", "HEAD:tests/test_edited.py"), b"# working\r\n")
+                self.assertEqual(_fixture_git(cwd, "show", "HEAD:tests/test_new.py"), b"# new test\n")
+                for omitted in ("tests/test_deleted.py", "tests/test_link.py", "tests/test_ignored.py", "credentials.json"):
+                    self.assertFalse(os.path.lexists(cwd / omitted))
+                if cmd[2] == "scripts/run_tests_parallel.py":
+                    # Git objects are read-only on Windows. A non-writable parent
+                    # reproduces the same unlink failure for ordinary POSIX users.
+                    objects = cwd / ".git" / "objects"
+                    probe = objects / "cleanup-probe"
+                    probe.mkdir()
+                    marker = probe / "readonly"
+                    marker.write_bytes(b"fixture")
+                    marker.chmod(0o400)
+                    if os.name == "posix":
+                        probe.chmod(0o500)
+            return None
+
+        code, summary = self._run_fixture_checks(repo, observe, real_git=True)
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(len(checked_roots), 2)
+        self.assertEqual(len(set(checked_roots)), 1)
+        self.assertFalse(checked_roots[0].exists())
+        self.assertEqual(_fixture_git(repo, "status", "--porcelain", "--untracked-files=all"), original_status)
+        self.assertEqual(_fixture_git(repo, "show", ":tests/test_edited.py"), original_index)
 
     def test_unit_test_summary_invariants_guard_false_success_and_allow_skips(self) -> None:
         """Reject exit-zero summaries with ran=0, broken totals, or failures while allowing class and method skips."""
@@ -610,12 +835,16 @@ class DevCheckTests(unittest.TestCase):
                     )
                 if _same_cmd_exe(cmd[0], hermes_cli) and cmd[1:3] == ["plugins", "validate"]:
                     return _completed(cmd, stdout=json.dumps({"ok": True}))
+                if cmd[2:3] == ["scripts/ci/check_plugin_doctor.py"]:
+                    return _completed(cmd, stdout=_doctor_stdout(pinned_sha))
                 if len(cmd) >= 3 and cmd[2] == "scripts/run_tests_parallel.py":
                     return _completed(cmd, stdout=unit_stdout)
                 if len(cmd) >= 3 and cmd[2] == "evaluation/evaluate.py":
                     out_path = Path(cmd[cmd.index("--output") + 1])
                     out_path.write_text(json.dumps({"status": "ok", "policy_pass": True}), encoding="utf-8")
                     return _completed(cmd)
+                if cmd[2:3] == ["tests/e2e/loopback_scenarios.py"]:
+                    return _write_loopback_report(cmd, _loopback_report())
                 return _completed(cmd)
 
             return dev_check.run_dev_checks(
@@ -723,6 +952,8 @@ class DevCheckTests(unittest.TestCase):
                 )
             if _same_cmd_exe(cmd[0], hermes_cli) and cmd[1:3] == ["plugins", "validate"]:
                 return _completed(cmd, stdout=json.dumps({"ok": True}))
+            if cmd[2:3] == ["scripts/ci/check_plugin_doctor.py"]:
+                return _completed(cmd, stdout=_doctor_stdout(pinned_sha))
             if len(cmd) >= 3 and cmd[2] == "scripts/run_tests_parallel.py":
                 self.assertEqual(env.get("SWITCHYARD_REQUIRE_HERMES"), "1")
                 return _completed(
@@ -738,7 +969,7 @@ class DevCheckTests(unittest.TestCase):
                 return _completed(cmd)
             return _completed(cmd)
 
-        with mock.patch.object(dev_check, "_is_windows", return_value=True):
+        with mock.patch.object(dev_check, "_is_windows", return_value=True), mock.patch.object(sys, "platform", "win32"):
             code, summary = dev_check.run_dev_checks(
                 repo_root=repo,
                 python_executable=python_exe,
@@ -752,6 +983,7 @@ class DevCheckTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(summary["ok"])
         self.assertEqual(summary["tests"]["ran"], 98)
+        self.assertNotIn("loopback_e2e", [step["name"] for step in summary["steps"]])
 
     def test_main_json_and_human_output_paths(self) -> None:
         """Verify CLI output formatting and exit codes for JSON and human modes."""
