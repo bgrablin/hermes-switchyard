@@ -179,6 +179,90 @@ class SecondSkillTests(HermesHomeTestCase):
         self.assertNotIn("also_loaded", duplicate["metadata"]["skill_recommendation"])
 
 
+class HybridNeedTests(HermesHomeTestCase):
+    def setUp(self):
+        super().setUp()
+        egress_redaction._reset_for_tests(lambda text: text, loaded=True)
+        self.addCleanup(egress_redaction._reset_for_tests)
+
+    def _turn(self, *, need=0.51, confidence=0.97, choice=SKILL, recheck=0.89, second_choice=None,
+              hybrid=True, winning=0.97):
+        catalog = [
+            {"name": SKILL, "description": "Manage Docker containers, images, volumes, and Compose."},
+            *({"name": f"report-{i}", "description": f"Prepare weekly report {i}"} for i in range(39)),
+        ]
+        stager = mock.Mock()
+        stager.resolve_for_turn.return_value = ("shortlist", None, tuple(catalog[:24]))
+        stager.last_resolution.return_value = {
+            "mode": "shortlist", "reason": "hybrid_shortlist_hit", "narrowed_count": 24,
+            "fallback_reason": "outside_outscored",
+        }
+        calls = []
+
+        def transport(payload):
+            calls.append(payload)
+            if len(calls) > 1 and recheck is None:
+                raise TimeoutError("synthetic recheck timeout")
+            questions = payload["questions"]
+            key = next(k for k in questions if k != "needs_skill")
+            options = questions[key]["criteria"]
+            pick = second_choice if len(calls) == 2 and second_choice else choice
+            probs = {k: winning if k == pick else (1 - winning) / (len(options) - 1) for k in options}
+            return {
+                "model": EXPECTED_MODEL, "latency_ms": 10, "usage": {"total_tokens": 20},
+                "answers": {
+                    key: {"choice": pick, "confidence": confidence, "probabilities": probs},
+                    "needs_skill": {"noul": need if len(calls) == 1 else recheck},
+                },
+            }
+
+        hook = _hook(
+            configured_candidates=catalog if hybrid else catalog[:24], predictive_stager=stager if hybrid else None,
+            routing_mode="hosted_sanitized",
+            client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
+            two_stage=TwoStageConfig(single_pass=not hybrid), cache_seconds=0,
+        )
+        result = hook(
+            user_message="How do I inspect a stopped Docker container's logs, check its mounted volumes, "
+                         "and restart the Compose service cleanly?",
+            session_id="hybrid", turn_id="t2",
+        )
+        return calls, result, hook.last_receipt
+
+    def test_hybrid_rechecks_only_the_agreed_winner_before_preloading(self):
+        calls, result, receipt = self._turn()
+        self.assertEqual(receipt["staging"]["reason"], "hybrid_shortlist_hit")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(set(calls[1]["questions"]["skill"]["criteria"]), {SKILL, NONE})
+        self.assertEqual(result["context"], format_preloaded_skill(SKILL, BODIES[SKILL]))
+        self.assertEqual(receipt["request_count"], 2)
+        self.assertEqual(receipt["total_usage"]["total_tokens"], 40)
+        self.assertEqual(calls[0]["state"]["task"], calls[1]["state"]["task"])
+        self.assertEqual(calls[1]["state"]["skills"][0]["description"],
+                         calls[0]["questions"]["skill_chunk_0"]["criteria"][SKILL])
+
+    def test_single_pass_and_other_abstentions_stay_at_one_request(self):
+        for kwargs in ({"hybrid": False}, {"need": 0.5}, {"need": 0.1}, {"choice": NONE},
+                       {"confidence": 0.79}, {"winning": 0.79}, {"choice": "report-2"}):
+            with self.subTest(**kwargs):
+                calls, result, receipt = self._turn(**kwargs)
+                self.assertEqual(len(calls), 1)
+                self.assertIsNone(receipt["selected"])
+                self.assertFalse(result.get("context"))
+        calls, _, receipt = self._turn(need=0.8)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(receipt["selected"], SKILL)
+
+    def test_failed_or_abstaining_recheck_cannot_authorize_a_load_or_a_catalog_retry(self):
+        for kwargs in ({"recheck": 0.79}, {"recheck": None}, {"second_choice": NONE}):
+            with self.subTest(**kwargs):
+                calls, result, receipt = self._turn(**kwargs)
+                self.assertEqual(len(calls), 2)
+                self.assertIsNone(receipt["selected"])
+                self.assertFalse(result.get("context"))
+                self.assertEqual(receipt["request_count"], 1 if kwargs.get("recheck", 1) is None else 2)
+
+
 class SessionLoadedExclusionTests(HermesHomeTestCase):
     def setUp(self):
         super().setUp()

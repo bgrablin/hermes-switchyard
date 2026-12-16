@@ -22,7 +22,8 @@ With opt-in ``single_pass`` (``automatic_skill_single_pass``), ``descriptions``
 detail, and single-skill selection, a pool of at most
 ``MAX_SINGLE_PASS_SKILLS`` skills is planned as one ``compact_descriptions``
 request instead of a names-only stage 1 plus a stage-2 recheck. Without a
-Hermes redactor the usual two-stage plan runs.
+Hermes redactor the usual two-stage plan runs. A hybrid staging pool can
+reserve a second request to confirm one locally corroborated winner.
 
 Detail text is opt-in. Each detail field is scanned locally with the same
 restricted-pattern scan that gates task text. A field that fails the scan is
@@ -391,6 +392,7 @@ class TwoStagePlan:
     # without an entry is sent bare.
     snippets: Mapping[str, str] | None = None
     snippets_withheld: int = 0
+    hybrid_nominee: str | None = None
 
     @property
     def stage1_requests(self) -> int:
@@ -512,14 +514,16 @@ def _partition_names(
 
 
 def plan_two_stage(
-    task: str, candidates: Sequence[Any], config: TwoStageConfig, *, already_loaded: tuple[str, ...] = ()
+    task: str, candidates: Sequence[Any], config: TwoStageConfig, *, already_loaded: tuple[str, ...] = (),
+    hybrid_nominee: str | None = None,
 ) -> TwoStagePlan:
     """Plan partitions and the request bound without sending anything.
 
     A single partition with ``names`` or ``compact_descriptions`` detail needs
     no stage 2: its stage-1 choice already covers every offered skill. The
     opt-in single pass plans a small ``descriptions`` pool that way too, and
-    the plan's ``hosted_detail`` then names what is sent.
+    the plan's ``hosted_detail`` then names what is sent. A hybrid nominee
+    reserves one conditional recheck in addition to that single partition.
     """
     if type(task) is not str:
         raise ValueError("task must be a string")
@@ -560,7 +564,11 @@ def plan_two_stage(
         or detail not in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
         or (config.max_preloaded_skills > 1 and len(names) > 1)
     )
-    total = len(partitions) + (1 if stage2 else 0)
+    # Reserve one optional recheck only for a staged hybrid pool. Reuse the
+    # approved snippet verbatim, never fetch more detail for a withheld row.
+    if stage2 or not single_pass_enabled(config) or not snippets or hybrid_nominee not in snippets:
+        hybrid_nominee = None
+    total = len(partitions) + int(stage2 or hybrid_nominee is not None)
     if total > MAX_PLANNED_REQUESTS:
         raise ValueError("two-stage plan exceeds the bounded request budget")
     return TwoStagePlan(
@@ -572,6 +580,7 @@ def plan_two_stage(
         recheck_top_k=config.recheck_top_k,
         snippets=snippets,
         snippets_withheld=withheld,
+        hybrid_nominee=hybrid_nominee,
     )
 
 
@@ -1076,6 +1085,10 @@ def _gate(
     return (None if reasons else choice), reasons
 
 
+class HybridRecheckError(PartialAccountingError):
+    """The first response abstained. A failed recheck cannot authorize a local load."""
+
+
 def run_two_stage(
     *,
     task: str,
@@ -1090,6 +1103,7 @@ def run_two_stage(
     winning_probability_threshold: float = DEFAULT_SKILL_WINNING_PROBABILITY_THRESHOLD,
     public_or_sanitized_data_ack: bool = True,
     already_loaded: tuple[str, ...] = (),
+    hybrid_nominee: str | None = None,
 ) -> dict[str, Any]:
     """Select an advisory skill with the two-stage pattern.
 
@@ -1110,7 +1124,7 @@ def run_two_stage(
     thresholds = _thresholds(
         choice_confidence_threshold, needs_skill_threshold, winning_probability_threshold
     )
-    plan = plan_two_stage(task, candidates, config, already_loaded=already_loaded)
+    plan = plan_two_stage(task, candidates, config, already_loaded=already_loaded, hybrid_nominee=hybrid_nominee)
     candidates_by_name: dict[str, Mapping[str, Any]] = {
         (item if isinstance(item, str) else item["name"]): (
             {"name": item} if isinstance(item, str) else item
@@ -1279,32 +1293,38 @@ def _run_planned(
                 )
 
             if not plan.stage2_enabled:
-                # Single names-only partition: stage 1 already saw every name.
                 names = plan.partitions[0]
                 selected, reasons = _gate(
                     first.choice, first.confidence, first.probabilities, needs_stage1, thresholds
                 )
-                return _finish(
-                    base, calls, started, rounds,
-                    selected=selected, reasons=reasons, needs=needs_stage1,
-                    policy=SHORTLIST_POLICY_TWO_STAGE_SINGLE,
-                    probabilities={name: first.probabilities[name] for name in names},
-                    confidence=first.confidence,
+                if not (
+                    first.choice == plan.hybrid_nominee
+                    and reasons == ["needs_skill_below_threshold"]
+                    and needs_stage1 is not None and needs_stage1 > 0.5
+                ):
+                    return _finish(
+                        base, calls, started, rounds,
+                        selected=selected, reasons=reasons, needs=needs_stage1,
+                        policy=SHORTLIST_POLICY_TWO_STAGE_SINGLE,
+                        probabilities={name: first.probabilities[name] for name in names},
+                        confidence=first.confidence,
+                    )
+                finalists, local_nominees = [first.choice], 1
+                base["hybrid_recheck"] = True
+            else:
+                finalists, local_nominees = select_stage2_finalists(
+                    stage1,
+                    task=task,
+                    candidates_by_name=candidates_by_name,
+                    hosted_detail=plan.hosted_detail,
+                    top_k=plan.recheck_top_k,
+                    min_probability=config.stage1_min_probability,
+                    local_promote_score=(
+                        DEFAULT_STAGE2_LOCAL_MIN_SCORE if local_guard else DEFAULT_STAGE2_LOCAL_PROMOTE_SCORE
+                    ),
                 )
-
-            finalists, local_nominees = select_stage2_finalists(
-                stage1,
-                task=task,
-                candidates_by_name=candidates_by_name,
-                hosted_detail=plan.hosted_detail,
-                top_k=plan.recheck_top_k,
-                min_probability=config.stage1_min_probability,
-                local_promote_score=(
-                    DEFAULT_STAGE2_LOCAL_MIN_SCORE if local_guard else DEFAULT_STAGE2_LOCAL_PROMOTE_SCORE
-                ),
-            )
             if (
-                len(plan.partitions) == 1
+                plan.stage2_enabled and len(plan.partitions) == 1
                 and plan.hosted_detail in (HOSTED_DETAIL_NAMES, HOSTED_DETAIL_COMPACT_DESCRIPTIONS)
                 and len(finalists) < 2
             ):
@@ -1327,19 +1347,20 @@ def _run_planned(
                     selected=None, reasons=["no_stage1_candidate"], needs=needs_stage1,
                     policy=SHORTLIST_POLICY_TWO_STAGE,
                 )
-            rows, withheld = build_stage2_skills(
-                finalists,
-                candidates_by_name,
-                plan.hosted_detail,
-                excerpt_loader=excerpt_loader,
-                snippets=plan.snippets,
-            )
-            fit = config.max_preloaded_skills > 1 and len(rows) > 1
-            rows, trimmed = _fit_stage2(task, rows, fit=fit, already_loaded=already_loaded)
-            state, questions = stage2_request_parts(task, rows, fit=fit, already_loaded=already_loaded)
             stage2_metadata: dict[str, Any] | None = None
             fit_scores: list[float] = []
+            failure = HybridRecheckError if plan.hybrid_nominee else PartialAccountingError
             try:
+                rows, withheld = build_stage2_skills(
+                    finalists,
+                    candidates_by_name,
+                    plan.hosted_detail,
+                    excerpt_loader=excerpt_loader,
+                    snippets=plan.snippets,
+                )
+                fit = config.max_preloaded_skills > 1 and len(rows) > 1
+                rows, trimmed = _fit_stage2(task, rows, fit=fit, already_loaded=already_loaded)
+                state, questions = stage2_request_parts(task, rows, fit=fit, already_loaded=already_loaded)
                 operation_remaining_deadline()
                 ledger.claim()
                 result = client.decide(state, questions, public_or_sanitized_data_ack=True)
@@ -1361,14 +1382,14 @@ def _run_planned(
                         raise TypeError("Jev stage-2 response is missing a fit answer")
                     fit_scores.append(_bounded_number(fit_answer.get("noul"), f"fit_{index}.noul"))
             except PartialAccountingError as exc:
-                raise PartialAccountingError(
+                raise failure(
                     "Jev two-stage recheck failed after stage 1", partial=calls + exc.partial
                 ) from exc
             except Exception as exc:
-                if _is_budget_error(exc):
+                if not plan.hybrid_nominee and _is_budget_error(exc):
                     raise
                 observed = calls + ([stage2_metadata] if stage2_metadata is not None else [])
-                raise PartialAccountingError(
+                raise failure(
                     "Jev two-stage recheck failed after stage 1", partial=observed
                 ) from exc
             rounds += 1

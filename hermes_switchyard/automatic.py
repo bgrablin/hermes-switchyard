@@ -91,6 +91,7 @@ from .trivial_turn import (  # noqa: F401 -- the limits stay importable from aut
     is_trivial_turn,
 )
 from .two_stage_routing import (
+    HybridRecheckError,
     MAX_PRELOADED_SKILLS,
     MAX_SINGLE_PASS_SKILLS,
     TwoStageConfig,
@@ -1604,6 +1605,7 @@ class AutomaticSkillRecommender:
                                 active_two_stage.parallel_requests - 1
                             ),
                             config=active_two_stage,
+                            hybrid_nominee=local_selected if single_pass_pool else None,
                             already_loaded=already_loaded,
                             excerpt_loader=self.excerpt_loader,
                             deadline_seconds=deadline,
@@ -1618,6 +1620,9 @@ class AutomaticSkillRecommender:
                             already_loaded=already_loaded,
                         )
             except PartialAccountingError as exc:
+                if isinstance(exc, HybridRecheckError):
+                    local_selected = None
+                    result.update(status="abstained", selected=None, source="none", abstention_reason="hosted_abstention")
                 logger.debug("automatic Jev skill recommendation unavailable: %s", type(exc).__name__)
                 result["hosted_error"] = _hosted_error_code(exc)
                 result["hosted_error_code"] = result["hosted_error"]
@@ -1634,6 +1639,8 @@ class AutomaticSkillRecommender:
                 hosted = None
             if isinstance(hosted, dict):
                 _copy_redacted_jev_metadata(result, hosted)
+                if hosted.get("hybrid_recheck"):
+                    result["hybrid_recheck"] = True
             if prefilter_policy == SHORTLIST_POLICY_PREFILTER:
                 offered = len(hosted_candidates)
                 excluded = len(candidate_set) - offered
@@ -2008,6 +2015,8 @@ def _result_value(result: Mapping[str, Any], name: str) -> Any:
 
 
 def _shortlist_has_unmet_need(result: Mapping[str, Any], needs_threshold: float) -> bool:
+    if result.get("hybrid_recheck"):
+        return False
     if result.get("selected") or result.get("hosted_attempted") is not True or result.get("hosted_error"):
         return False
     gate = _result_value(result, "hosted_gate")
