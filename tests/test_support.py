@@ -11,6 +11,21 @@ import hermes_switchyard as switchyard
 from hermes_switchyard import receipt_state
 
 
+def load_yaml(text: str):
+    """Parse YAML 1.1 config text with ruamel.yaml, else PyYAML; a missing or broken library fails, never skips."""
+    try:
+        from ruamel.yaml import YAML
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"ruamel", "ruamel.yaml"}:
+            raise
+        import yaml
+
+        return yaml.safe_load(text)
+    parser = YAML(typ="safe", pure=True)
+    parser.version = (1, 1)
+    return parser.load(text)
+
+
 class HermesHomeTestCase(unittest.TestCase):
     """Give each test an owned home and refuse receipt writes to a real home."""
 

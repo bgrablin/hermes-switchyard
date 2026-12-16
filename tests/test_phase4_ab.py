@@ -17,9 +17,9 @@ from hermes_switchyard.predictive_projection import schema_for_tool
 from hermes_switchyard.speculative_verification import parse_recipes
 
 try:
-    import yaml
-except ImportError:  # pragma: no cover - PyYAML ships with Hermes
-    yaml = None
+    from test_support import load_yaml
+except ImportError:  # run as ``python -m unittest tests/test_phase4_ab.py``
+    from tests.test_support import load_yaml
 
 
 def run_dry(*extra: str, runner=None) -> tuple[int, dict | None, str]:
@@ -137,12 +137,11 @@ class FixtureTests(unittest.TestCase):
             os.utime(calc, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
             self.assertTrue(p4.calc_tests_pass(ws))
 
-    @unittest.skipIf(yaml is None, "PyYAML unavailable")
     def test_configs_use_the_hermes_schema(self):
         ws = Path(tempfile.gettempdir()) / "phase4-ws"
 
         def config(arm):
-            return yaml.safe_load(p4.render_config(arm, workspace=ws, provider="nous", model="m", max_turns=6))
+            return load_yaml(p4.render_config(arm, workspace=ws, provider="nous", model="m", max_turns=6))
         stock, cohort = (config(arm) for arm in p4.cohort_arms("nous", "m", 6))
         self.assertFalse(stock["security"]["allow_lazy_installs"])
         self.assertEqual(stock["plugins"]["enabled"], ["e2e-observer"])
