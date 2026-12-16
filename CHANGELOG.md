@@ -24,6 +24,8 @@
 
 ### Fixed
 
+- `lint-skills` can recover blank plugin descriptions from matching local skill headers. It also compares mixed descriptions with exact runs of uncased letters alongside specific ASCII terms.
+- The opt-in hybrid skill shortlist can recheck one matching local and hosted choice when only the need score falls short. The extra call reuses the same sanitized snippet and keeps the original selection thresholds.
 - Discard a session's staged skill recommendation and pending staging work when routing is disabled or denied, so an old prediction cannot return after routing resumes.
 - After `/switchyard effort auto`, the status and summary show a pending cap until the next request sets it.
 - `jev_model_route_approved` now honors the same optional `deadline_seconds` as `jev_model_route`. The default stays at 60 seconds.
