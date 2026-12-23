@@ -154,7 +154,7 @@ Since v0.5.5, a message is **scrubbed, not blocked**, unless it contains somethi
 
 **If Hermes' redactor isn't available:** no task text is sent. The hosted call is skipped with `redaction_unavailable`, and local routing still applies.
 
-Skill names and stage-two descriptions are your own catalog text. They still use the older, stricter blocklist. None of this is a DLP engine.
+Skill names and stage-two descriptions are your own catalog text. They still use the older, stricter blocklist. A skill whose name fails it is withheld and Jev is asked about the rest. The turn stays local when no name is clean or the local match is a flagged skill. None of this is a DLP engine.
 
 ### Which turns ask Jev
 
