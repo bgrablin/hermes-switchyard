@@ -22,6 +22,9 @@ from hermes_switchyard.automatic import (
     build_routing_receipt,
 )
 from hermes_switchyard.client import DecisionClient, JevRequestError
+from hermes_switchyard.receipt_output import format_routing_receipt
+from hermes_switchyard.routing import _SKILL_NONE
+from hermes_switchyard.two_stage_routing import TwoStageConfig
 from test_support import HermesHomeTestCase
 
 
@@ -610,6 +613,102 @@ class ReceiptEndToEndTests(HermesHomeTestCase):
         self.assertFalse(result["hosted_attempted"])
         self.assertEqual(result["hosted_skipped"], "local_scan_restricted_data")
         self.assertNotIn("PRIVATE_DESCRIPTION_MARKER", json.dumps(result, sort_keys=True))
+
+    def _recommend_with_flagged_name(self, task, *, clean_count, fail_from_call=None, **options):
+        payloads = []
+
+        def transport(payload):
+            payloads.append(payload)
+            if fail_from_call is not None and len(payloads) >= fail_from_call:
+                raise TimeoutError("synthetic transport failure")
+            answers = {}
+            for key, question in payload["questions"].items():
+                if question["type"] == "noul":
+                    answers[key] = {"noul": 0.99}
+                    continue
+                criteria = question["criteria"]
+                selected = "public-skill-1" if "public-skill-1" in criteria else _SKILL_NONE
+                self.assertIn(selected, criteria)
+                answers[key] = {
+                    "choice": selected,
+                    "confidence": 0.99,
+                    "probabilities": {name: (1.0 if name == selected else 0.0) for name in criteria},
+                }
+            return {"model": "typesafe/jev-1.13", "answers": answers}
+
+        recommender = AutomaticSkillRecommender(
+            configured_candidates=[
+                {"name": "password-recovery", "description": "FLAGGED_SKILL_DESCRIPTION"},
+                *(
+                    {"name": f"public-skill-{index}", "description": "public skill description"}
+                    for index in range(clean_count)
+                ),
+            ],
+            hosted_enabled=True,
+            hosted_mode="always",
+            public_or_sanitized_data_ack=True,
+            client_factory=lambda: DecisionClient(api_key="fixture-key", transport=transport),
+            **options,
+        )
+        result = recommender.recommend(task, turn_egress_policy=_allowed_policy(task))
+        return result, json.dumps(payloads, sort_keys=True), payloads, recommender.last_receipt
+
+    def test_flagged_candidate_name_is_withheld_without_blocking_the_clean_catalog(self):
+        modes = {
+            "single_stage": None,
+            "names": TwoStageConfig(hosted_detail="names"),
+            "descriptions": TwoStageConfig(hosted_detail="descriptions"),
+            "descriptions_single_pass": TwoStageConfig(hosted_detail="descriptions", single_pass=True),
+        }
+        for mode, two_stage in modes.items():
+            for clean_count in (2, 40, 300):
+                with self.subTest(mode=mode, clean_count=clean_count):
+                    result, wire, payloads, receipt = self._recommend_with_flagged_name(
+                        "find a public skill",
+                        clean_count=clean_count,
+                        two_stage=two_stage,
+                        honor_no_skill_gate=False,
+                    )
+                    self.assertTrue(result["hosted_attempted"])
+                    self.assertIsNone(result.get("hosted_skipped"))
+                    self.assertEqual((result["selected"], result["source"]), ("public-skill-1", "jev"))
+                    self.assertTrue(payloads)
+                    self.assertNotIn("password-recovery", wire)
+                    self.assertNotIn("FLAGGED_SKILL_DESCRIPTION", wire)
+                    self.assertEqual(receipt["candidate_count"], clean_count + 1)
+                    self.assertEqual(receipt["offered_count"] + receipt["excluded_count"], clean_count + 1)
+                    self.assertGreaterEqual(receipt["excluded_count"], 1)
+                    self.assertIn(f"({receipt['excluded_count']} excluded)", format_routing_receipt(receipt))
+
+    def test_failed_hosted_call_still_counts_the_withheld_name(self):
+        for two_stage in (None, TwoStageConfig(hosted_detail="names")):
+            for clean_count, fail_from_call in ((2, 1), (300, 1), (300, 2)):
+                with self.subTest(two_stage=two_stage, clean_count=clean_count, fail_from_call=fail_from_call):
+                    result, wire, payloads, receipt = self._recommend_with_flagged_name(
+                        "find a public skill",
+                        clean_count=clean_count,
+                        fail_from_call=fail_from_call,
+                        two_stage=two_stage,
+                        honor_no_skill_gate=False,
+                        prefilter_shortlist_size=1024,
+                    )
+                    self.assertGreaterEqual(len(payloads), fail_from_call)
+                    self.assertEqual(result["hosted_error"], "transport_or_execution_failure")
+                    self.assertNotIn("password-recovery", wire)
+                    self.assertEqual(
+                        (receipt["candidate_count"], receipt["offered_count"], receipt["excluded_count"]),
+                        (clean_count + 1, clean_count, 1),
+                    )
+                    self.assertIn(
+                        f"Candidates: {clean_count} offered of {clean_count + 1} (1 excluded)",
+                        format_routing_receipt(receipt),
+                    )
+
+    def test_local_match_on_a_flagged_name_is_not_overridden_by_a_partial_hosted_catalog(self):
+        result, _, payloads, _ = self._recommend_with_flagged_name("use password-recovery", clean_count=2)
+        self.assertEqual(payloads, [])
+        self.assertEqual((result["selected"], result["source"]), ("password-recovery", "local"))
+        self.assertEqual(result["hosted_skipped"], "local_scan_restricted_data")
 
     def test_exact_hosted_wire_contains_only_accepted_task_and_candidate_identifiers(self):
         payloads = []

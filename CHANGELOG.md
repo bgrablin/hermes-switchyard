@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **One flagged skill name no longer blocks hosted routing for the whole catalog.** Automatic skill routing withholds a skill whose name fails the local catalog scan and still asks Jev about the rest. The flagged name stays on-device and can still match locally. The turn stays local when no name is clean or the local match is the flagged skill.
+
 ## 0.7.1
 
 ### Added

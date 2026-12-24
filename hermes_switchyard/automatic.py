@@ -481,6 +481,20 @@ def _hosted_payload_scan_reason(task: str, candidates: list[dict[str, str]]) -> 
     return None
 
 
+def _hosted_candidate_pool(
+    candidates: tuple[dict[str, str], ...], local_selected: str | None
+) -> tuple[dict[str, str], ...]:
+    """Withhold candidates whose names fail the catalog scan from hosted routing.
+
+    Returns every candidate, so the outbound scan still blocks, when no name is
+    clean or the local match itself is a flagged name.
+    """
+    clean = tuple(item for item in candidates if _catalog_scan_reason(item["name"], item["name"]) is None)
+    if not clean or (local_selected is not None and all(item["name"] != local_selected for item in clean)):
+        return candidates
+    return clean
+
+
 def _validate_candidates(raw: Any, *, limit: int | None) -> tuple[dict[str, str], ...]:
     if not isinstance(raw, (list, tuple)) or not raw or (limit is not None and len(raw) > limit):
         bound = f"1 to {limit}" if limit is not None else "at least 1"
@@ -1423,7 +1437,12 @@ class AutomaticSkillRecommender:
             result.update(evaluation.metadata)
 
         should_host = self.hosted_mode == "always" or local_selected is None
-        hosted_candidates = [{"name": item["name"]} for item in candidate_set]
+        hosted_pool = _hosted_candidate_pool(candidate_set, local_selected) if should_host else candidate_set
+        hosted_ranked = ranked
+        if len(hosted_pool) != len(candidate_set):
+            hosted_names = {item["name"] for item in hosted_pool}
+            hosted_ranked = [entry for entry in ranked if entry[2]["name"] in hosted_names]
+        hosted_candidates = [{"name": item["name"]} for item in hosted_pool]
         prefilter_policy = SHORTLIST_POLICY_FULL_FAN_OUT
         if should_host and self.routing_mode == "hosted_sanitized":
             from .routing import MAX_ALREADY_LOADED_CONTEXT
@@ -1450,7 +1469,7 @@ class AutomaticSkillRecommender:
                 self.adoption_capable is False
                 or (evaluation is not None and not evaluation.allowed)
                 or (
-                    (not ranked or ranked[0][0] < self.prefilter_no_skill_threshold)
+                    (not hosted_ranked or hosted_ranked[0][0] < self.prefilter_no_skill_threshold)
                     and (self.hosted_mode != "always" or self.honor_no_skill_gate)
                 )
             ):
@@ -1470,7 +1489,7 @@ class AutomaticSkillRecommender:
                             len(hosted_candidates) <= _SKILL_PARTITION_SIZE
                             and len(
                                 plan_two_stage(
-                                    fit_task, candidate_set, config=active_two_stage, already_loaded=already_loaded
+                                    fit_task, hosted_pool, config=active_two_stage, already_loaded=already_loaded
                                 ).partitions
                             )
                             == 1
@@ -1486,8 +1505,8 @@ class AutomaticSkillRecommender:
                     # Sizing errors fail safe to permitting shortlist trimming.
                     single_request_fits = False
             prefilter_policy, prefilter_subset = plan_hosted_prefilter(
-                ranked,
-                catalog_size=len(candidate_set),
+                hosted_ranked,
+                catalog_size=len(hosted_pool),
                 no_skill_threshold=self.prefilter_no_skill_threshold,
                 shortlist_size=self.prefilter_shortlist_size,
                 min_score=self.prefilter_min_score,
@@ -1654,6 +1673,14 @@ class AutomaticSkillRecommender:
                     item["name"]
                     for item in hosted_candidates[: receipt_state.MAX_OFFERED_NAMES]
                 ]
+            elif len(hosted_pool) != len(candidate_set):
+                # Selectors never see the withheld names, and a failed call reports no counts.
+                offered = len(hosted_pool)
+                excluded = len(candidate_set) - offered
+                result["offered_count"] = offered
+                result["excluded_count"] = excluded
+                result["jev_offered_count"] = offered
+                result["jev_excluded_count"] = excluded
             offered_names = {item["name"] for item in hosted_candidates}
             if isinstance(hosted, dict) and hosted.get("selected") in offered_names:
                 result.update(
