@@ -1673,10 +1673,13 @@ class AutomaticSkillRecommender:
                     item["name"]
                     for item in hosted_candidates[: receipt_state.MAX_OFFERED_NAMES]
                 ]
-            elif isinstance(hosted, dict) and len(hosted_pool) != len(candidate_set):
-                # Selectors count only the pool they received; add the withheld names.
-                excluded = int(result.get("jev_excluded_count") or 0) + len(candidate_set) - len(hosted_pool)
+            elif len(hosted_pool) != len(candidate_set):
+                # Selectors never see the withheld names, and a failed call reports no counts.
+                offered = len(hosted_pool)
+                excluded = len(candidate_set) - offered
+                result["offered_count"] = offered
                 result["excluded_count"] = excluded
+                result["jev_offered_count"] = offered
                 result["jev_excluded_count"] = excluded
             offered_names = {item["name"] for item in hosted_candidates}
             if isinstance(hosted, dict) and hosted.get("selected") in offered_names:

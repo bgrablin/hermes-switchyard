@@ -614,11 +614,13 @@ class ReceiptEndToEndTests(HermesHomeTestCase):
         self.assertEqual(result["hosted_skipped"], "local_scan_restricted_data")
         self.assertNotIn("PRIVATE_DESCRIPTION_MARKER", json.dumps(result, sort_keys=True))
 
-    def _recommend_with_flagged_name(self, task, *, clean_count, **options):
+    def _recommend_with_flagged_name(self, task, *, clean_count, fail_from_call=None, **options):
         payloads = []
 
         def transport(payload):
             payloads.append(payload)
+            if fail_from_call is not None and len(payloads) >= fail_from_call:
+                raise TimeoutError("synthetic transport failure")
             answers = {}
             for key, question in payload["questions"].items():
                 if question["type"] == "noul":
@@ -677,6 +679,30 @@ class ReceiptEndToEndTests(HermesHomeTestCase):
                     self.assertEqual(receipt["offered_count"] + receipt["excluded_count"], clean_count + 1)
                     self.assertGreaterEqual(receipt["excluded_count"], 1)
                     self.assertIn(f"({receipt['excluded_count']} excluded)", format_routing_receipt(receipt))
+
+    def test_failed_hosted_call_still_counts_the_withheld_name(self):
+        for two_stage in (None, TwoStageConfig(hosted_detail="names")):
+            for clean_count, fail_from_call in ((2, 1), (300, 1), (300, 2)):
+                with self.subTest(two_stage=two_stage, clean_count=clean_count, fail_from_call=fail_from_call):
+                    result, wire, payloads, receipt = self._recommend_with_flagged_name(
+                        "find a public skill",
+                        clean_count=clean_count,
+                        fail_from_call=fail_from_call,
+                        two_stage=two_stage,
+                        honor_no_skill_gate=False,
+                        prefilter_shortlist_size=1024,
+                    )
+                    self.assertGreaterEqual(len(payloads), fail_from_call)
+                    self.assertEqual(result["hosted_error"], "transport_or_execution_failure")
+                    self.assertNotIn("password-recovery", wire)
+                    self.assertEqual(
+                        (receipt["candidate_count"], receipt["offered_count"], receipt["excluded_count"]),
+                        (clean_count + 1, clean_count, 1),
+                    )
+                    self.assertIn(
+                        f"Candidates: {clean_count} offered of {clean_count + 1} (1 excluded)",
+                        format_routing_receipt(receipt),
+                    )
 
     def test_local_match_on_a_flagged_name_is_not_overridden_by_a_partial_hosted_catalog(self):
         result, _, payloads, _ = self._recommend_with_flagged_name("use password-recovery", clean_count=2)
