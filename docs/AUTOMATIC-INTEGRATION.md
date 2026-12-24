@@ -39,7 +39,7 @@ It never uses earlier user or assistant messages, or the cached system prompt, a
 A hosted call sends only:
 
 - the authorized bounded text: the envelope's `allowed_payload`, or the scanned and scrubbed message under standing acknowledgement;
-- the exact candidate names.
+- the exact candidate names that pass the local catalog scan. Flagged names are withheld, and the turn stays local when no name is clean or the local match is a flagged skill.
 
 By default (`automatic_skill_hosted_detail: descriptions`), stage-two finalist selection and predictive-staging facet fingerprinting send bounded, locally scanned descriptions for shortlisted skills (never `SKILL.md` bodies). Set `automatic_skill_hosted_detail: names` to keep all candidate descriptions local, `excerpt` to add bounded ≤1,200-character stage-two `SKILL.md` excerpts (note that a short, clean `SKILL.md` body fitting within 1,200 characters can be sent in full aside from whitespace normalization), or `compact_descriptions` to send one scanned, redacted ≤120-character snippet per offered skill in stage one (see [The two-stage selector](#the-two-stage-selector)). Conversation history always stays local, and `SKILL.md` bodies stay local under `names`, `descriptions`, and `compact_descriptions`.
 
@@ -350,7 +350,7 @@ A selected route is an auditable recommendation. It never changes the Hermes run
 
 **The local path** sends nothing to Jev. Your task still goes to your chosen Hermes model as part of the normal turn, so local matching isn't a DLP control.
 
-**The hosted path** sends the authorized bounded task text, exact candidate names, and — by default (`automatic_skill_hosted_detail=descriptions`) — bounded, locally scanned descriptions for stage-two finalists and predictive-staging shortlists/facets to your Jev endpoint.
+**The hosted path** sends the authorized bounded task text, the exact candidate names that pass the local catalog scan, and — by default (`automatic_skill_hosted_detail=descriptions`) — bounded, locally scanned descriptions for stage-two finalists and predictive-staging shortlists/facets to your Jev endpoint.
 
 - `automatic_skill_hosted_detail=names` restricts hosted skill metadata to bare skill names only.
 - `excerpt` also adds bounded ≤1,200-character `SKILL.md` excerpts for stage-two finalists (note that a short, clean `SKILL.md` body fitting within 1,200 characters can be sent in full aside from whitespace normalization).

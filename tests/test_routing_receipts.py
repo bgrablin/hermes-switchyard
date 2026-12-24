@@ -22,6 +22,8 @@ from hermes_switchyard.automatic import (
     build_routing_receipt,
 )
 from hermes_switchyard.client import DecisionClient, JevRequestError
+from hermes_switchyard.receipt_output import format_routing_receipt
+from hermes_switchyard.routing import _SKILL_NONE
 from hermes_switchyard.two_stage_routing import TwoStageConfig
 from test_support import HermesHomeTestCase
 
@@ -623,7 +625,8 @@ class ReceiptEndToEndTests(HermesHomeTestCase):
                     answers[key] = {"noul": 0.99}
                     continue
                 criteria = question["criteria"]
-                selected = "public-skill-1" if "public-skill-1" in criteria else next(iter(criteria))
+                selected = "public-skill-1" if "public-skill-1" in criteria else _SKILL_NONE
+                self.assertIn(selected, criteria)
                 answers[key] = {
                     "choice": selected,
                     "confidence": 0.99,
@@ -646,7 +649,7 @@ class ReceiptEndToEndTests(HermesHomeTestCase):
             **options,
         )
         result = recommender.recommend(task, turn_egress_policy=_allowed_policy(task))
-        return result, json.dumps(payloads, sort_keys=True), payloads
+        return result, json.dumps(payloads, sort_keys=True), payloads, recommender.last_receipt
 
     def test_flagged_candidate_name_is_withheld_without_blocking_the_clean_catalog(self):
         modes = {
@@ -658,7 +661,7 @@ class ReceiptEndToEndTests(HermesHomeTestCase):
         for mode, two_stage in modes.items():
             for clean_count in (2, 40, 300):
                 with self.subTest(mode=mode, clean_count=clean_count):
-                    result, wire, payloads = self._recommend_with_flagged_name(
+                    result, wire, payloads, receipt = self._recommend_with_flagged_name(
                         "find a public skill",
                         clean_count=clean_count,
                         two_stage=two_stage,
@@ -670,10 +673,13 @@ class ReceiptEndToEndTests(HermesHomeTestCase):
                     self.assertTrue(payloads)
                     self.assertNotIn("password-recovery", wire)
                     self.assertNotIn("FLAGGED_SKILL_DESCRIPTION", wire)
-                    self.assertEqual(result["candidate_count"], clean_count + 1)
+                    self.assertEqual(receipt["candidate_count"], clean_count + 1)
+                    self.assertEqual(receipt["offered_count"] + receipt["excluded_count"], clean_count + 1)
+                    self.assertGreaterEqual(receipt["excluded_count"], 1)
+                    self.assertIn(f"({receipt['excluded_count']} excluded)", format_routing_receipt(receipt))
 
     def test_local_match_on_a_flagged_name_is_not_overridden_by_a_partial_hosted_catalog(self):
-        result, _, payloads = self._recommend_with_flagged_name("use password-recovery", clean_count=2)
+        result, _, payloads, _ = self._recommend_with_flagged_name("use password-recovery", clean_count=2)
         self.assertEqual(payloads, [])
         self.assertEqual((result["selected"], result["source"]), ("password-recovery", "local"))
         self.assertEqual(result["hosted_skipped"], "local_scan_restricted_data")
